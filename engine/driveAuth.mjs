@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { mergeAppState, mergeShared, readSharedMerkliste } from '../shared/merklisteMerge.mjs'
 
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file'
 
@@ -127,6 +128,17 @@ function tryDecryptWindowsDpapiSondraToken(sondraDir) {
   return null
 }
 
+/** Die Datenbank der Sondra-App. Sie heißt `Sondra.sqlite`; der alte Name kommt aus früheren Fassungen und Exporten. */
+const LOCAL_DATABASES = ['Sondra.sqlite', 'Sondra-Merkliste.sqlite']
+/** So beginnt die Datei, wenn in Sondra eine PIN eingerichtet ist. */
+const SEALED_MARK = Buffer.from('SondraSperre1\0\0\0', 'latin1')
+
+const findLocalDatabase = (dir) =>
+  LOCAL_DATABASES.map((name) => path.join(dir, name)).find((file) => fs.existsSync(file)) ?? null
+
+export const LOCKED_DATABASE_HINT =
+  'Ihre Merkliste ist in Sondra mit einer PIN verschlüsselt und lässt sich deshalb nicht direkt vom Rechner übernehmen. Verbinden Sie Sondra und Sondra AD mit demselben Google-Konto, dann kommt sie über Google Drive. Ohne Drive schalten Sie die PIN in Sondra kurz aus und wiederholen die Übernahme.'
+
 export function detectLocalSondra(customDir = '') {
   for (const dir of candidateSondraDirs(customDir)) {
     if (!fs.existsSync(dir)) continue
@@ -136,7 +148,7 @@ export function detectLocalSondra(customDir = '') {
     const hasDlSettings = fs.existsSync(dlSettingsFile)
     const hasDriveKey = fs.existsSync(keyFile)
     const hasYtdlp = fs.existsSync(ytdlpBin)
-    if (hasDlSettings || hasDriveKey || hasYtdlp || fs.existsSync(path.join(dir, 'sondra.log'))) {
+    if (hasDlSettings || hasDriveKey || hasYtdlp || findLocalDatabase(dir) || fs.existsSync(path.join(dir, 'sondra.log'))) {
       let dlSettings = {}
       if (hasDlSettings) {
         try {
@@ -607,24 +619,39 @@ export function createDriveAuth({
       }
     }
 
-    const merkJsonPath = path.join(detected.dataDir, 'Sondra-Merkliste.sqlite')
-    if (fs.existsSync(merkJsonPath)) {
+    const databaseFile = findLocalDatabase(detected.dataDir)
+    if (databaseFile) {
       try {
-        const { readSharedMerkliste, mergeShared } = await import('../shared/merklisteMerge.mjs')
-        const parsed = readSharedMerkliste(new Uint8Array(fs.readFileSync(merkJsonPath)))
-        if (parsed) {
+        const bytes = fs.readFileSync(databaseFile)
+        if (bytes.subarray(0, SEALED_MARK.length).equals(SEALED_MARK)) {
+          imported.merklisteLocked = true
+          imported.merklisteHint = LOCKED_DATABASE_HINT
+        } else {
+          const parsed = readSharedMerkliste(new Uint8Array(bytes))
+          if (!parsed) throw new Error('Unbekanntes Format')
           const merged = mergeShared(store.getMerkItems(), store.getMerkRemoved(), parsed)
-          store.saveMerkliste(merged.items, merged.removed, parsed.appState)
+          store.saveMerkliste(merged.items, merged.removed, mergeAppState(store.getMerkAppState(), parsed.appState))
           imported.merklisteImported = true
+          imported.merklisteCount = parsed.items.length
         }
-      } catch {}
+      } catch (err) {
+        imported.merklisteHint = `Die Merkliste in ${databaseFile} konnte nicht gelesen werden (${String(err?.message ?? err)}).`
+      }
     }
 
     store.addLog({
       category: 'system',
       title: 'Mit lokaler Sondra-Installation verbunden',
-      message: `Übernommen aus ${detected.dataDir}${imported.driveTokenImported ? ' (inkl. Google-Drive-Anmeldung)' : ''}.`,
+      message: `Übernommen aus ${detected.dataDir}${imported.driveTokenImported ? ' (inkl. Google-Drive-Anmeldung)' : ''}${imported.merklisteImported ? `, ${imported.merklisteCount} Einträge der Merkliste` : ''}.`,
     })
+    if (imported.merklisteHint) {
+      store.addLog({
+        category: 'sync',
+        level: 'warn',
+        title: imported.merklisteLocked ? 'Merkliste ist mit einer PIN geschützt' : 'Merkliste nicht übernommen',
+        message: imported.merklisteHint,
+      })
+    }
     return imported
   }
 

@@ -6,7 +6,7 @@ const OVERFLOW_CHUNK_SIZE = PAGE_SIZE - 4;
 const SONDRA_TABLES = {
     merkliste_items: {
         name: "merkliste_items",
-        createSql: "CREATE TABLE merkliste_items (id TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, language TEXT NOT NULL, season INTEGER NOT NULL, episode INTEGER, mode TEXT NOT NULL, audio_format TEXT NOT NULL, video_pref TEXT NOT NULL, audio_pref TEXT NOT NULL, auto_transcribe INTEGER NOT NULL, updated_at INTEGER NOT NULL, status TEXT, last_opened_at INTEGER, cover TEXT, cover_frame_json TEXT, tile_format TEXT, notes TEXT, rating REAL, episode_duration INTEGER, film_duration INTEGER, durations_json TEXT, tags_json TEXT, online_available_json TEXT, opening REAL, intros_json TEXT, goal_json TEXT, sort_order INTEGER NOT NULL)",
+        createSql: "CREATE TABLE merkliste_items (id TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, language TEXT NOT NULL, season INTEGER NOT NULL, episode INTEGER, mode TEXT NOT NULL, audio_format TEXT NOT NULL, video_pref TEXT NOT NULL, audio_pref TEXT NOT NULL, auto_transcribe INTEGER NOT NULL, updated_at INTEGER NOT NULL, status TEXT, last_opened_at INTEGER, cover TEXT, cover_frame_json TEXT, tile_format TEXT, notes TEXT, rating REAL, episode_duration INTEGER, film_duration INTEGER, durations_json TEXT, tags_json TEXT, online_available_json TEXT, opening REAL, intros_json TEXT, goal_json TEXT, sort_order INTEGER NOT NULL, extra_json TEXT)",
         columns: [
             "id",
             "url",
@@ -35,7 +35,8 @@ const SONDRA_TABLES = {
             "opening",
             "intros_json",
             "goal_json",
-            "sort_order"
+            "sort_order",
+            "extra_json"
         ]
     },
     merkliste_seasons: {
@@ -661,6 +662,27 @@ function safeJsonParse(raw) {
         return void 0;
     }
 }
+/** Felder eines Merklisten-Eintrags, die in `extra_json` reisen (keine eigene Spalte). */
+const ITEM_EXTRA = ["archive", "airing"];
+/**
+ * Alles aus `extra_json`, das Sondra AD nicht kennt, hängt unter `item.extra` und wird
+ * unverändert zurückgeschrieben: Eine neuere Sondra-App darf dort Dinge ablegen, die
+ * dieser Stand noch nicht versteht.
+ */
+function itemExtra(item) {
+    const extra = item.extra && typeof item.extra === "object" ? { ...item.extra } : {};
+    for (const field of ITEM_EXTRA) {
+        if (item[field] !== undefined && item[field] !== null)
+            extra[field] = item[field];
+    }
+    return Object.keys(extra).length > 0 ? JSON.stringify(extra) : null;
+}
+/** Tabellen, die Sondra AD nicht gehören (z. B. „Lesen“), so wie sie gelesen wurden. */
+function foreignTables(tables) {
+    return (tables ?? [])
+        .filter((table) => table?.name && table.createSql && !SONDRA_TABLES[table.name])
+        .map((table) => ({ definition: { name: table.name, createSql: table.createSql, columns: [] }, rows: table.rows ?? [] }));
+}
 function serializeSondraSqlite(snapshot) {
     const itemRows = [];
     const seasonRows = [];
@@ -697,7 +719,8 @@ function serializeSondraSqlite(snapshot) {
             typeof item.opening === "number" ? item.opening : null,
             Array.isArray(item.intros) ? JSON.stringify(item.intros) : null,
             item.goal ? JSON.stringify(item.goal) : null,
-            itemIdx
+            itemIdx,
+            itemExtra(item)
         ]);
         if (Array.isArray(item.seasons)) {
             item.seasons.forEach((rawSeason, sIdx) => {
@@ -753,7 +776,8 @@ function serializeSondraSqlite(snapshot) {
             { definition: SONDRA_TABLES.merkliste_seasons, rows: seasonRows },
             { definition: SONDRA_TABLES.merkliste_history, rows: historyRows },
             { definition: SONDRA_TABLES.merkliste_removals, rows: removalRows },
-            { definition: SONDRA_TABLES.app_state, rows: appStateRows }
+            { definition: SONDRA_TABLES.app_state, rows: appStateRows },
+            ...foreignTables(snapshot.otherTables)
         ]
     });
 }
@@ -858,6 +882,18 @@ function deserializeSondraSqlite(input) {
         const goal = safeJsonParse(row[26]);
         if (goal)
             item.goal = goal;
+        const extra = safeJsonParse(row[28]);
+        if (extra && typeof extra === "object" && !Array.isArray(extra)) {
+            const unknown = {};
+            for (const [field, value] of Object.entries(extra)) {
+                if (ITEM_EXTRA.includes(field))
+                    item[field] = value;
+                else
+                    unknown[field] = value;
+            }
+            if (Object.keys(unknown).length > 0)
+                item.extra = unknown;
+        }
         const seasonEntries = seasonsByItem.get(id);
         if (seasonEntries && seasonEntries.length > 0) {
             seasonEntries.sort((a, b) => a.sortOrder - b.sortOrder);
@@ -888,6 +924,11 @@ function deserializeSondraSqlite(input) {
             updatedAt: typeof row[2] === "number" ? row[2] : 0
         };
     }
-    return { items, removed, appState };
+    const otherTables = [];
+    for (const [name, table] of db.tables) {
+        if (!SONDRA_TABLES[name])
+            otherTables.push({ name, createSql: table.createSql, rows: table.rows });
+    }
+    return { items, removed, appState, otherTables };
 }
 export { SONDRA_TABLES, base64ToSqliteBytes, buildSqliteDatabase, coerceToSqliteBytes, decodeRecord, decodeVarint, deserializeSondraSqlite, encodeRecord, encodeVarint, isSqliteBytes, readSqliteDatabase, serializeSondraSqlite, sqliteBytesToBase64 };

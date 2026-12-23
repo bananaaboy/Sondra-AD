@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
+import { inParents, walkDrive } from './driveWalk.mjs'
 import { isNonMediaKind, sniffMediaBuffer } from './mediaCheck.mjs'
 import {
   deviceIdOf,
@@ -18,6 +19,7 @@ import {
   folderMatchKey,
   hintOf,
   hintProperties,
+  mergeAppState,
   mergeShared,
   readSharedMerkliste,
   seasonFolderName,
@@ -827,9 +829,15 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     }
   }
 
-  async function listTrashedFiles() {
+  /**
+   * Serienfolgen im Papierkorb. Google zeigt mit demselben Projekt auch gelöschte
+   * Galerie-Bilder, Lesen-Kapitel und Merklisten der Sondra-App – die gehen Sondra AD nichts
+   * an. Eine Folge erkennt man an ihrer Kennung (Serie, Staffel, Folge).
+   */
+  async function listTrashedEpisodes() {
     const files = []
     let pageToken = ''
+    let pages = 0
     do {
       const page = await callJson(
         `${apiBase()}/files?${new URLSearchParams({
@@ -837,58 +845,101 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
           fields: `nextPageToken,files(${FILE_FIELDS})`,
           orderBy: 'modifiedTime asc',
           spaces: 'drive',
-          pageSize: '200',
+          pageSize: '1000',
           ...(pageToken ? { pageToken } : {}),
         }).toString()}`,
       )
-      for (const raw of page.files ?? []) files.push(asFile(raw))
+      for (const raw of page.files ?? []) {
+        const file = asFile(raw)
+        const hint = hintOf(file.appProperties)
+        if (hint) files.push({ ...file, hint })
+      }
       pageToken = page.nextPageToken ?? ''
-    } while (pageToken && files.length < 2000)
+      pages += 1
+    } while (pageToken && pages < 25)
     return files
   }
 
-  async function listSondraTree() {
+  /** Die Ordner, um die sich Sondra AD kümmert. Alles andere (Lesen, Galerie …) gehört Sondra. */
+  const OWN_ROOTS = ['Serien', 'Archiv']
+
+  /** Vorhandene Unterordner nach Namen, ohne etwas anzulegen. */
+  async function findSubfolders(parentId, names) {
+    const page = await callJson(
+      `${apiBase()}/files?${new URLSearchParams({
+        q: `${quote(parentId)} in parents and mimeType = '${FOLDER_MIME}' and trashed = false and (${names.map((name) => `name = ${quote(name)}`).join(' or ')})`,
+        fields: `files(${FILE_FIELDS})`,
+        orderBy: 'createdTime',
+        spaces: 'drive',
+        pageSize: '100',
+      }).toString()}`,
+    )
+    return (page.files ?? []).map(asFile).filter((folder) => names.includes(folder.name))
+  }
+
+  async function listSondraTree({ roots = OWN_ROOTS } = {}) {
     const rootId = await ensureFolderPath([])
     const files = []
     const dirs = []
-    const queue = [{ id: rootId, path: '' }]
-    while (queue.length > 0) {
-      const current = queue.shift()
-      let pageToken = ''
-      do {
+    const asDir = (entry, relPath) => ({
+      id: entry.id,
+      name: entry.name,
+      path: relPath,
+      parents: entry.parents,
+      createdTime: entry.createdTime,
+    })
+    const start = (await findSubfolders(rootId, roots)).map((folder) => {
+      dirs.push(asDir({ ...folder, parents: folder.parents.length > 0 ? folder.parents : [rootId] }, folder.name))
+      return { id: folder.id, path: folder.name }
+    })
+    await walkDrive({
+      start,
+      parentsOf: (entry) => entry.parents,
+      list: async (ids, pageToken) => {
         const page = await callJson(
           `${apiBase()}/files?${new URLSearchParams({
-            q: `${quote(current.id)} in parents and trashed = false`,
+            q: `${inParents(ids, quote)} and trashed = false`,
             fields: `nextPageToken,files(${FILE_FIELDS})`,
             spaces: 'drive',
-            pageSize: '500',
+            pageSize: '1000',
             ...(pageToken ? { pageToken } : {}),
           }).toString()}`,
         )
-        for (const raw of page.files ?? []) {
-          const entry = asFile(raw)
-          const relPath = current.path ? `${current.path}/${entry.name}` : entry.name
-          if (entry.mimeType === FOLDER_MIME) {
-            dirs.push({
-              id: entry.id,
-              name: entry.name,
-              path: relPath,
-              parents: entry.parents,
-              createdTime: entry.createdTime,
-            })
-            queue.push({ id: entry.id, path: relPath })
-          } else {
-            files.push({
-              ...entry,
-              path: relPath,
-              hint: hintOf(entry.appProperties),
-            })
-          }
+        return { entries: (page.files ?? []).map(asFile), next: page.nextPageToken }
+      },
+      take: (entry, parentPath) => {
+        const relPath = `${parentPath}/${entry.name}`
+        if (entry.mimeType === FOLDER_MIME) {
+          dirs.push(asDir(entry, relPath))
+          return { id: entry.id, path: relPath }
         }
-        pageToken = page.nextPageToken ?? ''
-      } while (pageToken && files.length < 20_000)
-    }
+        files.push({ ...entry, path: relPath, hint: hintOf(entry.appProperties) })
+        return null
+      },
+    })
     return { rootId, files, dirs }
+  }
+
+  /** Liest eine der kleinen gemeinsamen Dateien; null, wenn es sie noch nicht gibt. */
+  async function readSharedFile(segments, fileName) {
+    let folderId = await ensureFolderPath([])
+    for (const name of segments) {
+      const [folder] = await findSubfolders(folderId, [name])
+      if (!folder) return null
+      folderId = folder.id
+    }
+    const file = await findFileInFolder(folderId, fileName)
+    if (!file) return null
+    return { ...file, folderId, text: new TextDecoder().decode(await readFileBytes(file.id)) }
+  }
+
+  /** Schreibt sie zurück – aber nur, wenn seit dem Lesen niemand anderes geschrieben hat. */
+  async function writeSharedFile(segments, fileName, text, readBefore = null) {
+    const folderId = readBefore?.folderId ?? (await ensureFolderPath(segments))
+    const now = await findFileInFolder(folderId, fileName)
+    if ((now?.id ?? null) !== (readBefore?.id ?? null) || (now && now.modifiedTime !== readBefore.modifiedTime)) return false
+    await putBytes(segments, fileName, Buffer.from(text, 'utf8'), { mime: 'application/json', folderId })
+    return true
   }
 
   let lastSyncedTree = null
@@ -915,105 +966,133 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     })
   }
 
-  async function syncMerkliste() {
-    warnIfForeignProject()
-    if (!driveAuth.isConnected()) return { ok: false, reason: 'not-connected' }
-    const merkFolderId = await ensureFolderPath(['Merkliste'])
-    let remoteFile = await findFileInFolder(merkFolderId, MERKLISTE_SQLITE)
-    let fromLegacy = false
-    if (!remoteFile) {
-      remoteFile = await findFileInFolder(merkFolderId, MERKLISTE_LEGACY)
-      if (remoteFile) fromLegacy = true
-    }
-
-    const localItems = store.getMerkItems()
-    const localRemoved = store.getMerkRemoved()
-    const localKey = sharedKey(localItems, localRemoved)
-
-    if (!remoteFile) {
-      if (localItems.length > 0 || Object.keys(localRemoved).length > 0) {
-        const bytes = sharedSqliteBytes(localItems, localRemoved, store.getMerkAppState())
-        await putBytes(['Merkliste'], MERKLISTE_SQLITE, bytes, { mime: 'application/vnd.sqlite3' })
-      }
-      store.updateMerkMeta({ lastSyncAt: Date.now() })
-      return { ok: true, items: localItems, added: 0, updated: 0, uploaded: localItems.length > 0 }
-    }
-
-    const rawBytes = await readFileBytes(remoteFile.id)
-    const parsedRemote = readSharedMerkliste(rawBytes)
-    if (!parsedRemote) {
-      throw new Error('Merkliste in Google Drive konnte nicht gelesen werden.')
-    }
-
-    const merged = mergeShared(localItems, localRemoved, parsedRemote)
-    const mergedAppState = { ...parsedRemote.appState, ...store.getMerkAppState() }
-    const nextKey = sharedKey(merged.items, merged.removed)
-
-    if (nextKey !== localKey) {
-      store.saveMerkliste(merged.items, merged.removed, mergedAppState)
-    }
-
-    let uploaded = false
-    if (fromLegacy || nextKey !== parsedRemote.key) {
-      const outBytes = sharedSqliteBytes(merged.items, merged.removed, mergedAppState)
-      await putBytes(['Merkliste'], MERKLISTE_SQLITE, outBytes, { mime: 'application/vnd.sqlite3' })
-      uploaded = true
-    }
-
-    let tree = await listSondraTree().catch(() => null)
-    if (tree) {
-      // Doppelte Serienordner (z. B. durch abweichende Schreibweise entstanden) zusammenführen.
-      const repaired = await repairDuplicateSeriesFolders(tree).catch((err) => {
-        store.addLog({
-          category: 'sync',
-          level: 'warn',
-          title: 'Ordner-Zusammenführung fehlgeschlagen',
-          message: String(err?.message ?? err),
-        })
-        return null
-      })
-      if (repaired && (repaired.moved > 0 || repaired.trashedFiles > 0 || repaired.trashedFolders > 0)) {
-        tree = (await listSondraTree().catch(() => null)) || tree
-      }
-      lastSyncedTree = tree
-      for (const f of tree.files) {
-        if (!f.hint) continue
-        if (f.path.startsWith('Serien/')) {
-          store.markEpisodeDownloaded(f.hint.series, f.hint.season, f.hint.episode, {
-            driveFileId: f.id,
-            fileName: f.name,
-            sizeBytes: f.size,
-            drivePath: f.path,
-            modifiedTime: f.modifiedTime,
-          })
-        } else if (f.path.startsWith('Archiv/')) {
-          store.markEpisodeArchived(f.hint.series, f.hint.season, f.hint.episode, {
-            driveFileId: f.id,
-            fileName: f.name,
-            sizeBytes: f.size,
-            drivePath: f.path,
-            modifiedTime: f.modifiedTime,
-          })
-        }
-      }
-    }
-
-    store.updateMerkMeta({ lastSyncAt: Date.now() })
-    return {
-      ok: true,
-      items: merged.items,
-      added: merged.added,
-      updated: merged.updated,
-      uploaded,
-    }
+  // Eine Merklisten-Runde nach der anderen: Zwei gleichzeitige würden sich gegenseitig überschreiben.
+  let merkChain = Promise.resolve()
+  function withMerkLock(fn) {
+    const run = merkChain.then(() => fn())
+    merkChain = run.catch(() => {})
+    return run
   }
 
+  /**
+   * Lesen, zusammenführen, nur bei Unterschied zurückschreiben. In der Datei stehen auch Dinge,
+   * die Sondra AD nicht kennt („Lesen“ und was Sondra künftig dazulegt): Sie kommen immer frisch
+   * aus Drive und werden unverändert zurückgeschrieben.
+   */
+  async function merklisteRound() {
+    const merkFolderId = await ensureFolderPath(['Merkliste'])
+    const mime = 'application/vnd.sqlite3'
+    let last = null
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const remoteFile = await findFileInFolder(merkFolderId, MERKLISTE_SQLITE)
+      const legacyFile = remoteFile ? null : await findFileInFolder(merkFolderId, MERKLISTE_LEGACY)
+      const source = remoteFile ?? legacyFile
+
+      if (!source) {
+        const items = store.getMerkItems()
+        const removed = store.getMerkRemoved()
+        const uploaded = items.length > 0 || Object.keys(removed).length > 0
+        if (uploaded) {
+          await putBytes(['Merkliste'], MERKLISTE_SQLITE, sharedSqliteBytes(items, removed, store.getMerkAppState()), {
+            mime,
+            folderId: merkFolderId,
+          })
+        }
+        store.updateMerkMeta({ lastSyncAt: Date.now(), extrasMerged: true })
+        return { ok: true, items, added: 0, updated: 0, uploaded }
+      }
+
+      const remote = readSharedMerkliste(await readFileBytes(source.id))
+      if (!remote) throw new Error('Merkliste in Google Drive konnte nicht gelesen werden.')
+
+      // Den eigenen Stand erst jetzt nehmen: Während des Lesens kann hier etwas geändert worden sein.
+      const localItems = store.getMerkItems()
+      const localRemoved = store.getMerkRemoved()
+      const localAppState = store.getMerkAppState()
+      const merged = mergeShared(localItems, localRemoved, remote, { fillOlder: !store.getMerkMeta().extrasMerged })
+      const appState = mergeAppState(localAppState, remote.appState)
+      const nextKey = sharedKey(merged.items, merged.removed)
+      const sameState = (other) =>
+        Object.keys(appState).length === Object.keys(other).length &&
+        Object.keys(appState).every((key) => JSON.stringify(appState[key]) === JSON.stringify(other[key]))
+      if (nextKey !== sharedKey(localItems, localRemoved) || !sameState(localAppState)) {
+        store.saveMerkliste(merged.items, merged.removed, appState)
+      }
+      last = {
+        ok: true,
+        items: merged.items,
+        added: (last?.added ?? 0) + merged.added,
+        updated: (last?.updated ?? 0) + merged.updated,
+        uploaded: false,
+      }
+
+      if (legacyFile || nextKey !== remote.key || !sameState(remote.appState)) {
+        const bytes = sharedSqliteBytes(merged.items, merged.removed, appState, remote.otherTables)
+        const now = await findFileInFolder(merkFolderId, MERKLISTE_SQLITE)
+        if ((now?.id ?? null) !== (remoteFile?.id ?? null) || (now && now.modifiedTime !== remoteFile.modifiedTime)) continue
+        await putBytes(['Merkliste'], MERKLISTE_SQLITE, bytes, { mime, folderId: merkFolderId })
+        last.uploaded = true
+      }
+      break
+    }
+    store.updateMerkMeta({ lastSyncAt: Date.now(), extrasMerged: true })
+    return last
+  }
+
+  const merklisteListeners = new Set()
+
+  /**
+   * @param tree `false` gleicht nur die Merkliste ab. Sonst wird zusätzlich gelesen, welche
+   *             Folgen in Drive liegen, und doppelte Serienordner werden zusammengeführt.
+   */
+  async function syncMerkliste({ tree: withTree = true } = {}) {
+    warnIfForeignProject()
+    if (!driveAuth.isConnected()) return { ok: false, reason: 'not-connected' }
+    const result = await withMerkLock(merklisteRound)
+    for (const listener of merklisteListeners) {
+      try {
+        listener(result)
+      } catch {}
+    }
+    if (withTree) await syncDriveTree()
+    return result
+  }
+
+  async function syncDriveTree() {
+    let tree = await listSondraTree().catch(() => null)
+    if (!tree) return null
+    // Doppelte Serienordner (z. B. durch abweichende Schreibweise entstanden) zusammenführen.
+    const repaired = await repairDuplicateSeriesFolders(tree).catch((err) => {
+      store.addLog({
+        category: 'sync',
+        level: 'warn',
+        title: 'Ordner-Zusammenführung fehlgeschlagen',
+        message: String(err?.message ?? err),
+      })
+      return null
+    })
+    if (repaired && (repaired.moved > 0 || repaired.trashedFiles > 0 || repaired.trashedFolders > 0)) {
+      tree = (await listSondraTree().catch(() => null)) || tree
+    }
+    lastSyncedTree = tree
+    store.syncDriveEpisodes(
+      tree.files
+        .filter((f) => f.hint)
+        .map((f) => ({
+          archived: f.path.startsWith('Archiv/'),
+          seriesId: f.hint.series,
+          season: f.hint.season,
+          episode: f.hint.episode,
+          info: { driveFileId: f.id, fileName: f.name, sizeBytes: f.size, drivePath: f.path, modifiedTime: f.modifiedTime },
+        })),
+    )
+    return tree
+  }
+
+  /** Eine Änderung von hier gleich nach Drive bringen (zusammengeführt, nie blind überschrieben). */
   async function pushMerkliste() {
-    if (!driveAuth.isConnected()) return false
-    const bytes = store.getMerkSqliteBytes()
-    await putBytes(['Merkliste'], MERKLISTE_SQLITE, bytes, { mime: 'application/vnd.sqlite3' })
-    store.updateMerkMeta({ lastSyncAt: Date.now() })
-    return true
+    const result = await syncMerkliste({ tree: false })
+    return result.ok
   }
 
   async function heartbeatDeviceRecord() {
@@ -1103,8 +1182,10 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     const usageTrashBytes = quota.usageInDriveTrash ? Number(quota.usageInDriveTrash) : 0
     const freeBytes = limitBytes > 0 ? Math.max(0, limitBytes - usageBytes) : null
 
-    const tree = await listSondraTree()
-    const trashed = await listTrashedFiles()
+    const [tree, trashed] = await Promise.all([
+      listSondraTree({ roots: [...OWN_ROOTS, 'Heruntergeladen'] }),
+      listTrashedEpisodes(),
+    ])
 
     let seriesBytes = 0
     let seriesFiles = 0
@@ -1169,7 +1250,10 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     downloadFileToLocal,
     moveDriveFile,
     deleteFilePermanently,
-    listTrashedFiles,
+    listTrashedEpisodes,
+    readSharedFile,
+    writeSharedFile,
+    onMerklisteSynced: (listener) => merklisteListeners.add(listener),
     listSondraTree,
     syncMerkliste,
     pushMerkliste,

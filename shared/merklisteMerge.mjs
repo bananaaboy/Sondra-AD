@@ -73,6 +73,29 @@ export function hintOf(properties) {
   return { series: String(series), season, episode }
 }
 
+const ANIWORLD_HOSTS = /^(?:(?:[a-z0-9-]+\.)*(?:aniworld\.(?:to|la)|s\.to|serienstream\.(?:to|sx))|186\.2\.175\.5)$/i
+
+const isTestHost = (hostname) =>
+  /^(?:127\.0\.0\.1|localhost)$/.test(hostname) && typeof process !== 'undefined' && process.env?.SONDRA_TEST_ALLOW_LOCAL === '1'
+
+/**
+ * Serienadresse von AniWorld/SerienStream. Beide Seiten haben umgebaut: neue Adressen
+ * heißen `/anime/<name>` bzw. `/serie/<name>`, die alten `/anime/stream/<name>`. Beide
+ * Formen gelten weiter – ohne `/stream/` aber nur auf den bekannten Domains, weil andere
+ * Seiten ebenfalls `/anime/…`-Pfade haben.
+ */
+export function aniworldSeriesPath(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl ?? '').trim())
+    const m = u.pathname.match(/^\/(anime|serie)(\/stream)?\/(?!stream(?:\/|$))([^/?#]+)/i)
+    if (!m) return null
+    if (!m[2] && !ANIWORLD_HOSTS.test(u.hostname) && !isTestHost(u.hostname)) return null
+    return { origin: u.origin, base: `/${m[1].toLowerCase()}${m[2] ? '/stream' : ''}/${m[3]}`, slug: m[3], legacy: Boolean(m[2]) }
+  } catch {
+    return null
+  }
+}
+
 export function parseLinkEpisodeInfo(rawUrl) {
   const s = String(rawUrl ?? '').trim()
   if (!s) return { season: 1, episode: 1 }
@@ -80,21 +103,22 @@ export function parseLinkEpisodeInfo(rawUrl) {
   if (filmMatch) return { season: 0, episode: Number(filmMatch[1]) || 1 }
   const seasonMatch = s.match(/\/staffel-(\d+)/i)
   const epMatch = s.match(/\/episode-(\d+)/i)
+  // „staffel-0“ sind auf den neuen Seiten die Filme.
   return {
-    season: seasonMatch ? Number(seasonMatch[1]) || 1 : 1,
+    season: seasonMatch ? Number(seasonMatch[1]) : /\/filme\/?$/i.test(s) ? 0 : 1,
     episode: epMatch ? Number(epMatch[1]) || 1 : 1,
   }
 }
 
 export function deriveLinkTitle(rawUrl) {
   try {
-    const u = new URL(rawUrl)
-    const slugMatch = u.pathname.match(/\/(?:anime|serie)\/stream\/([^/?#]+)/i)
-    if (slugMatch) {
-      return decodeURIComponent(slugMatch[1])
+    const series = aniworldSeriesPath(rawUrl)
+    if (series) {
+      return decodeURIComponent(series.slug)
         .replace(/-/g, ' ')
         .replace(/\b\w/g, (c) => c.toUpperCase())
     }
+    const u = new URL(rawUrl)
     const last = u.pathname.split('/').filter(Boolean).pop()
     if (last) return decodeURIComponent(last).replace(/[-_]+/g, ' ')
     return u.hostname
@@ -104,20 +128,34 @@ export function deriveLinkTitle(rawUrl) {
 }
 
 export function buildAniworldEpisodeUrl(rawUrl, season, episode) {
-  try {
-    const u = new URL(rawUrl)
-    const slugMatch = u.pathname.match(/\/(?:anime|serie)\/stream\/([^/?#]+)/i)
-    if (!slugMatch) return null
-    const baseType = u.pathname.includes('/serie/') ? 'serie' : 'anime'
-    const slug = slugMatch[1]
-    if (Number(season) === 0) {
-      return `${u.origin}/${baseType}/stream/${slug}/filme/film-${episode}`
-    }
-    return `${u.origin}/${baseType}/stream/${slug}/staffel-${season}/episode-${episode}`
-  } catch {
-    return null
+  const series = aniworldSeriesPath(rawUrl)
+  if (!series) return null
+  const { origin, base, legacy } = series
+  if (Number(season) === 0) return legacy ? `${origin}${base}/filme/film-${episode}` : `${origin}${base}/staffel-0/episode-${episode}`
+  return `${origin}${base}/staffel-${season}/episode-${episode}`
+}
+
+/** Sendetag einer Serie, wie Sondra ihn auf dem Merklisten-Eintrag ablegt (0 = Montag … 6 = Sonntag). */
+export function normalizeAiring(raw) {
+  if (!raw || typeof raw !== 'object') return undefined
+  const { weekday, time, remind } = raw
+  if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6) return undefined
+  const clock = typeof time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(time) ? time : undefined
+  return {
+    weekday,
+    ...(clock ? { time: clock } : {}),
+    ...(clock && Number.isInteger(remind) && remind >= 0 && remind <= 7 * 1440 ? { remind } : {}),
   }
 }
+
+/** Archiv-Markierung von Hand („in“ = archiviert, „out“ = bewusst herausgeholt). */
+export function normalizeArchiveMark(raw) {
+  if (!raw || typeof raw !== 'object') return undefined
+  const { state, at } = raw
+  return (state === 'in' || state === 'out') && typeof at === 'number' && Number.isFinite(at) ? { state, at } : undefined
+}
+
+export const isArchivedInSondra = (item) => item?.archive?.state === 'in'
 
 const uniqueSorted = (numbers) =>
   Array.from(new Set((Array.isArray(numbers) ? numbers : []).filter((n) => Number.isInteger(n) && n >= 1))).sort(
@@ -152,6 +190,9 @@ export function normalizeMerkItem(raw) {
         .sort((a, b) => (a.number === 0 ? 1 : b.number === 0 ? -1 : a.number - b.number))
     : undefined
 
+  const airing = normalizeAiring(raw?.airing)
+  const archive = normalizeArchiveMark(raw?.archive)
+
   return {
     id: raw?.id || `merk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     url: String(raw?.url ?? ''),
@@ -182,6 +223,9 @@ export function normalizeMerkItem(raw) {
     ...(typeof raw?.opening === 'number' ? { opening: raw.opening } : {}),
     ...(Array.isArray(raw?.intros) ? { intros: raw.intros } : {}),
     ...(raw?.goal && typeof raw.goal === 'object' ? { goal: raw.goal } : {}),
+    ...(airing ? { airing } : {}),
+    ...(archive ? { archive } : {}),
+    ...(raw?.extra && typeof raw.extra === 'object' ? { extra: raw.extra } : {}),
   }
 }
 
@@ -225,7 +269,28 @@ function withLocalPictures(item, local) {
   }
 }
 
-export function mergeMerkliste(current, incoming) {
+const EXTRA_FIELDS = ['airing', 'archive', 'extra']
+
+/** Füllt Sendetag, Archiv-Markierung & Co. aus der anderen Seite auf, wo sie hier fehlen. */
+function withMissingExtras(item, other) {
+  if (!EXTRA_FIELDS.some((field) => item[field] === undefined && other[field] !== undefined)) return item
+  const next = { ...item }
+  // Feste Reihenfolge, damit gleiche Einträge auch gleich aussehen (`sharedKey`).
+  for (const field of EXTRA_FIELDS) {
+    const value = item[field] ?? other[field]
+    delete next[field]
+    if (value !== undefined) next[field] = value
+  }
+  return next
+}
+
+/**
+ * Pro Serie gewinnt die zuletzt geänderte Fassung. Bei gleichem Stand wird ergänzt, was
+ * nur eine Seite hat: Ältere Sondra-AD-Versionen haben Sendetag und Archiv-Markierung
+ * beim Speichern verworfen, ohne den Zeitstempel zu ändern. `fillOlder` ergänzt beim
+ * ersten Abgleich nach dem Update auch dann, wenn hier bereits etwas geändert wurde.
+ */
+export function mergeMerkliste(current, incoming, { fillOlder = false } = {}) {
   const next = [...current]
   let added = 0
   let updated = 0
@@ -241,21 +306,27 @@ export function mergeMerkliste(current, incoming) {
       next[index] = { ...entry, id: next[index].id }
       updated += 1
     } else if (entry.updatedAt === next[index].updatedAt) {
+      const own = withMissingExtras(next[index], entry)
+      const online = entry.onlineAvailable
+      // Prüfungen ändern den Zeitstempel nicht: die jüngere gilt, sonst schreiben sich zwei Geräte ewig gegenseitig um.
+      next[index] =
+        (online?.checkedAt ?? 0) > (own.onlineAvailable?.checkedAt ?? 0) ? { ...own, onlineAvailable: online } : own
       same += 1
     } else {
+      if (fillOlder) next[index] = withMissingExtras(next[index], entry)
       kept += 1
     }
   }
   return { items: next, added, updated, same, kept }
 }
 
-export function mergeShared(current, currentRemoved, remote) {
+export function mergeShared(current, currentRemoved, remote, options = {}) {
   const removed = { ...currentRemoved }
   for (const [id, at] of Object.entries(remote.removed ?? {})) {
     if (typeof at === 'number' && !(removed[id] >= at)) removed[id] = at
   }
   const gone = (item) => removed[item.id] !== undefined && removed[item.id] >= item.updatedAt
-  const merged = mergeMerkliste(current, (remote.items ?? []).filter((item) => !gone(item)))
+  const merged = mergeMerkliste(current, (remote.items ?? []).filter((item) => !gone(item)), options)
   const items = merged.items
     .filter((item) => !gone(item))
     .map((item) => withLocalPictures(item, current.find((entry) => entry.id === item.id)))
@@ -263,15 +334,25 @@ export function mergeShared(current, currentRemoved, remote) {
   return { items, removed, added: merged.added, updated: merged.updated }
 }
 
+/** Pro Schlüssel gewinnt der neuere Eintrag. */
+export function mergeAppState(local = {}, remote = {}) {
+  const next = { ...remote }
+  for (const [key, entry] of Object.entries(local)) {
+    if (!next[key] || (entry?.updatedAt ?? 0) > (next[key]?.updatedAt ?? 0)) next[key] = entry
+  }
+  return next
+}
+
 export function sharedKey(list, removed) {
   return JSON.stringify({ items: list.map(travelling), removed })
 }
 
-export function sharedSqliteBytes(list, removed, appState = {}) {
+export function sharedSqliteBytes(list, removed, appState = {}, otherTables = []) {
   return serializeSondraSqlite({
     items: list.map(travelling),
     removed,
     appState,
+    otherTables,
   })
 }
 
@@ -282,7 +363,7 @@ export function readSharedMerkliste(input) {
       const snap = deserializeSondraSqlite(sqliteBytes)
       const items = (snap.items ?? []).map((item) => normalizeMerkItem(item))
       const removed = snap.removed ?? {}
-      return { items, removed, appState: snap.appState ?? {}, key: sharedKey(items, removed) }
+      return { items, removed, appState: snap.appState ?? {}, otherTables: snap.otherTables ?? [], key: sharedKey(items, removed) }
     } catch {
       return null
     }
@@ -296,7 +377,7 @@ export function readSharedMerkliste(input) {
       for (const [id, at] of Object.entries(parsed.removed)) if (typeof at === 'number') removed[id] = at
     }
     const items = parsed.items.filter((item) => Boolean(item) && typeof item === 'object').map((item) => normalizeMerkItem(item))
-    return { items, removed, appState: {}, key: sharedKey(items, removed) }
+    return { items, removed, appState: {}, otherTables: [], key: sharedKey(items, removed) }
   } catch {
     return null
   }

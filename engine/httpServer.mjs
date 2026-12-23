@@ -8,6 +8,7 @@ import { createMediaTools } from './mediaTools.mjs'
 import { createDownloaderWorker } from './downloaderWorker.mjs'
 import { createScheduler } from './scheduler.mjs'
 import { createCalendarStore } from './calendar.mjs'
+import { createSharedFiles } from './sharedFiles.mjs'
 import { dispatchPushNotifications } from './pushNotify.mjs'
 import { testWebdavConnection } from './webdavClient.mjs'
 
@@ -118,6 +119,13 @@ export async function createEngineServer({
     onNotify,
   })
   const calendarStore = createCalendarStore({ dataDir, store })
+  const sharedFiles = createSharedFiles({ store, driveAuth, driveService, calendarStore })
+  // Nach jedem Abgleich ist bekannt, welche Sendetage Sondra schon hat – dann ziehen alte Einträge um.
+  driveService.onMerklisteSynced(() => {
+    worker.cancelArchivedJobs()
+    if (calendarStore.moveAiringToSeries()) void driveService.pushMerkliste().catch(() => {})
+  })
+  if (!driveAuth.isConnected()) calendarStore.moveAiringToSeries()
   const scheduler = createScheduler({
     store,
     driveAuth,
@@ -125,6 +133,7 @@ export async function createEngineServer({
     mediaTools,
     worker,
     calendarStore,
+    sharedFiles,
     onNotify,
     ...(onPowerAction ? { onPowerAction } : {}),
   })
@@ -235,6 +244,7 @@ export async function createEngineServer({
           if (!seriesId) return sendJson(res, 400, { ok: false, error: 'seriesId fehlt' })
           const result = calendarStore.setAiring(seriesId, body.airing || null)
           if (body.airing && !result) return sendJson(res, 400, { ok: false, error: 'Ungültiger Sendetag.' })
+          if (driveAuth.isConnected()) void driveService.pushMerkliste().catch(() => {})
           return sendJson(res, 200, { ok: true, calendar: calendarStore.snapshot() })
         }
 
@@ -319,8 +329,10 @@ export async function createEngineServer({
 
         if (route === 'merkliste/sync' && req.method === 'POST') {
           const result = await driveService.syncMerkliste()
+          await sharedFiles.sync()
           return sendJson(res, 200, {
             ...result,
+            calendar: calendarStore.snapshot(),
             merkItems: store.getMerkItems(),
             merkMeta: store.getMerkMeta(),
             episodeIndex: store.getEpisodeIndex(),
@@ -359,6 +371,20 @@ export async function createEngineServer({
           if (driveAuth.isConnected()) {
             await driveService.pushMerkliste().catch(() => {})
           }
+          return sendJson(res, 200, { ok: true, merkItems: store.getMerkItems() })
+        }
+
+        // Eine in Sondra archivierte Serie wieder laden lassen – oder hier archivieren. Dieselbe
+        // Markierung wie in Sondra, sie gilt auf allen Geräten.
+        if (route === 'merkliste/archive' && req.method === 'POST') {
+          const id = String(body.id || '')
+          const items = store.getMerkItems()
+          if (!items.some((item) => item.id === id)) return sendJson(res, 404, { ok: false, error: 'Serie nicht gefunden.' })
+          const now = Date.now()
+          const archive = { state: body.archived ? 'in' : 'out', at: now }
+          store.saveMerkliste(items.map((item) => (item.id === id ? { ...item, archive, updatedAt: now } : item)))
+          if (body.archived) worker.cancelArchivedJobs()
+          if (driveAuth.isConnected()) void driveService.pushMerkliste().catch(() => {})
           return sendJson(res, 200, { ok: true, merkItems: store.getMerkItems() })
         }
 
@@ -672,6 +698,7 @@ export async function createEngineServer({
 
   const close = async () => {
     scheduler.stop()
+    sharedFiles.stop()
     clearInterval(sseHeartbeat)
     for (const c of sseClients) {
       try {
@@ -693,6 +720,8 @@ export async function createEngineServer({
     mediaTools,
     worker,
     scheduler,
+    calendarStore,
+    sharedFiles,
     close,
   }
 }

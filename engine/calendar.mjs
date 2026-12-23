@@ -5,13 +5,19 @@
  * und nur, solange sie geschaut werden, dazu eigene Termine mit Wiederholung,
  * Notiz und Erinnerung.
  *
- * Unterschied zu Sondra: Einträge und Sendetage liegen hier in `kalender.json`
- * im Datenordner von Sondra AD, und erinnert wird vom Hintergrunddienst – also
- * auch bei geschlossenem Fenster und auf einem Server.
+ * Mit Google Drive ist es derselbe Kalender: Eigene Termine gleicht `sharedFiles.mjs`
+ * über `Sondra/Kalender/Sondra-Kalender.json` ab, Sendetage stehen auf den Serien der
+ * Merkliste. Ohne Drive liegen die Termine nur in `kalender.json` im Datenordner.
+ *
+ * Unterschied zu Sondra: Erinnert wird vom Hintergrunddienst – also auch bei
+ * geschlossenem Fenster und auf einem Server.
  */
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { normalizeAiring } from '../shared/merklisteMerge.mjs'
+
+export { normalizeAiring }
 
 const pad = (n) => String(n).padStart(2, '0')
 
@@ -155,26 +161,52 @@ export function normalizeEvent(raw) {
   }
 }
 
-/** Sendetag einer Serie, wie `normalizeAiring` in Sondra (0 = Montag). */
-export function normalizeAiring(raw) {
-  if (!raw || typeof raw !== 'object') return undefined
-  const { weekday, time, remind } = raw
-  if (typeof weekday !== 'number' || !Number.isInteger(weekday) || weekday < 0 || weekday > 6) return undefined
-  const clock = isTime(time) ? time : undefined
-  return {
-    weekday,
-    ...(clock ? { time: clock } : {}),
-    ...(clock && typeof remind === 'number' && Number.isInteger(remind) && remind >= 0 && remind <= 7 * 1440
-      ? { remind }
-      : {}),
-  }
+const DAY_MS = 24 * 60 * 60_000
+/** So lange wird ein gelöschter Termin gemerkt, damit ihn kein anderes Gerät zurückbringt. */
+const REMOVED_KEPT_MS = 400 * DAY_MS
+
+function cleanRemoved(raw, now = Date.now()) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  return Object.fromEntries(
+    Object.entries(raw)
+      .filter(([id, at]) => typeof at === 'number' && Number.isFinite(at) && now - at < REMOVED_KEPT_MS && id.length <= 60)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, EVENTS_MAX * 2),
+  )
 }
 
-const DAY_MS = 24 * 60 * 60_000
+const calendarFile = (events, removed) => ({ v: 1, kind: 'sondra-kalender', events, removed })
+
+/** Kalenderdatei eines anderen Geräts, geprüft; null, wenn es keine ist. */
+export function readCalendarFile(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  if (raw.v !== 1 || raw.kind !== 'sondra-kalender' || !Array.isArray(raw.events)) return null
+  return calendarFile(raw.events.map(normalizeEvent).filter(Boolean).slice(0, EVENTS_MAX), cleanRemoved(raw.removed))
+}
+
+/** Zwei Kalender als einer – Zeichen für Zeichen dieselbe Regel wie `mergeCalendars` in Sondra. */
+export function mergeCalendars(a, b) {
+  const removed = { ...a.removed }
+  for (const [id, at] of Object.entries(b.removed)) removed[id] = Math.max(removed[id] ?? 0, at)
+  const byId = new Map()
+  for (const entry of [...a.events, ...b.events]) {
+    const had = byId.get(entry.id)
+    if (!had || entry.updatedAt > had.updatedAt || (entry.updatedAt === had.updatedAt && JSON.stringify(entry) > JSON.stringify(had))) {
+      byId.set(entry.id, entry)
+    }
+  }
+  const events = [...byId.values()]
+    .filter((entry) => !(removed[entry.id] !== undefined && removed[entry.id] >= entry.updatedAt))
+    .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0))
+    .slice(0, EVENTS_MAX)
+  for (const entry of events) delete removed[entry.id]
+  return calendarFile(events, cleanRemoved(removed))
+}
 
 export function createCalendarStore({ dataDir, store }) {
   const file = path.join(dataDir, 'kalender.json')
-  let state = { events: [], airing: {}, told: {}, migrated: false }
+  // `airing` hält nur noch Sendetage aus Versionen vor 1.1.0, bis sie auf den Serien stehen.
+  let state = { events: [], removed: {}, airing: {}, told: {}, migrated: false }
 
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -182,6 +214,7 @@ export function createCalendarStore({ dataDir, store }) {
       events: Array.isArray(parsed?.events)
         ? parsed.events.map(normalizeEvent).filter(Boolean).slice(0, EVENTS_MAX)
         : [],
+      removed: cleanRemoved(parsed?.removed),
       airing: Object.fromEntries(
         Object.entries(parsed?.airing && typeof parsed.airing === 'object' ? parsed.airing : {})
           .map(([id, a]) => [id, normalizeAiring(a)])
@@ -200,9 +233,10 @@ export function createCalendarStore({ dataDir, store }) {
       fs.renameSync(tmp, file)
     } catch {}
   }
-  const changed = () => {
+  /** `own`: hier geändert (nicht aus Drive übernommen) – das geht anschließend nach Drive. */
+  const changed = (own = true) => {
     save()
-    store.events.emit('change', { type: 'calendar' })
+    store.events.emit('change', { type: 'calendar', own })
   }
 
   // Einmalig: der fest eingestellte „Ausstrahlungstag“ des alten Wochenplans
@@ -225,12 +259,35 @@ export function createCalendarStore({ dataDir, store }) {
       id: item.id,
       title: item.title,
       status: item.status ?? 'watching',
-      ...(state.airing[item.id] ? { airing: state.airing[item.id] } : {}),
+      ...(item.airing ?? state.airing[item.id] ? { airing: item.airing ?? state.airing[item.id] } : {}),
     }))
   }
 
   function snapshot() {
-    return { events: state.events.map((e) => ({ ...e })), airing: { ...state.airing } }
+    return {
+      events: state.events.map((e) => ({ ...e })),
+      airing: Object.fromEntries(seriesList().filter((s) => s.airing).map((s) => [s.id, s.airing])),
+    }
+  }
+
+  /**
+   * Sendetage aus älteren Versionen auf die Serien übertragen. Hat eine Serie in Sondra
+   * bereits einen Sendetag, gilt der. Mit Drive erst nach dem ersten Abgleich aufrufen.
+   */
+  function moveAiringToSeries() {
+    if (Object.keys(state.airing).length === 0) return false
+    let moved = false
+    const items = store.getMerkItems()
+    const next = items.map((item) => {
+      const airing = state.airing[item.id]
+      if (!airing || item.airing) return item
+      moved = true
+      return { ...item, airing, updatedAt: item.updatedAt + 1 }
+    })
+    state.airing = Object.fromEntries(Object.entries(state.airing).filter(([id]) => !items.some((item) => item.id === id)))
+    save()
+    if (moved) store.saveMerkliste(next)
+    return moved
   }
 
   function saveEvent(raw) {
@@ -246,7 +303,9 @@ export function createCalendarStore({ dataDir, store }) {
   function deleteEvent(id) {
     const before = state.events.length
     state.events = state.events.filter((entry) => entry.id !== id)
-    if (state.events.length !== before) changed()
+    if (state.events.length === before) return
+    state.removed = cleanRemoved({ ...state.removed, [id]: Date.now() })
+    changed()
   }
 
   function setAiring(seriesId, raw) {
@@ -254,9 +313,17 @@ export function createCalendarStore({ dataDir, store }) {
     if (!id) return null
     const airing = raw ? normalizeAiring(raw) : undefined
     if (raw && !airing) return null
-    if (airing) state.airing[id] = airing
-    else delete state.airing[id]
-    changed()
+    const items = store.getMerkItems()
+    if (!items.some((item) => item.id === id)) return null
+    delete state.airing[id]
+    save()
+    store.saveMerkliste(
+      items.map((item) => {
+        if (item.id !== id) return item
+        const { airing: _before, ...rest } = item
+        return { ...rest, ...(airing ? { airing } : {}), updatedAt: Date.now() }
+      }),
+    )
     return airing ?? null
   }
 
@@ -271,5 +338,20 @@ export function createCalendarStore({ dataDir, store }) {
     return due
   }
 
-  return { snapshot, seriesList, saveEvent, deleteEvent, setAiring, takeDueReminders }
+  const local = () => mergeCalendars(calendarFile(state.events, state.removed), calendarFile([], {}))
+  const sharedDoc = {
+    path: ['Kalender'],
+    file: 'Sondra-Kalender.json',
+    local,
+    check: readCalendarFile,
+    merge: mergeCalendars,
+    apply: (merged) => {
+      state.events = merged.events
+      state.removed = merged.removed
+      changed(false)
+    },
+    empty: (value) => value.events.length === 0 && Object.keys(value.removed).length === 0,
+  }
+
+  return { snapshot, seriesList, saveEvent, deleteEvent, setAiring, moveAiringToSeries, takeDueReminders, sharedDoc }
 }

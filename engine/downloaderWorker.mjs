@@ -16,8 +16,10 @@ import {
   isSpotifyUrl,
 } from '../api/extractors.js'
 import {
+  aniworldSeriesPath,
   folderMatchKey,
   hintProperties,
+  isArchivedInSondra,
   localSeriesFolderName,
   seasonFolderName,
   seasonNumberFromFolderName,
@@ -88,9 +90,8 @@ export function getSeriesUsedBytes(store, seriesId) {
   return total
 }
 
-function streamSlugOf(rawUrl) {
-  const m = String(rawUrl || '').match(/\/(?:anime|serie)\/stream\/([^/?#]+)/i)
-  return m ? m[1].toLowerCase() : null
+function seriesSlugOf(rawUrl) {
+  return aniworldSeriesPath(rawUrl)?.slug.toLowerCase() ?? null
 }
 
 /**
@@ -644,10 +645,10 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       return item?.title && item.title !== job.seriesTitle ? { ...job, seriesTitle: item.title } : job
     }
     if (typeof job.season !== 'number' || typeof job.episode !== 'number') return job
-    const slug = streamSlugOf(job.url)
+    const slug = seriesSlugOf(job.url)
     const key = job.seriesTitle ? folderMatchKey(job.seriesTitle) : ''
     const match =
-      (slug && items.find((i) => streamSlugOf(i.url) === slug)) ||
+      (slug && items.find((i) => seriesSlugOf(i.url) === slug)) ||
       (key && items.find((i) => i.title && folderMatchKey(i.title) === key)) ||
       null
     return match ? { ...job, seriesId: match.id, seriesTitle: match.title || job.seriesTitle } : job
@@ -1178,7 +1179,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
 
       if (job.isUpgrade) {
         if (job.upgradeFromDriveFileId && driveFile?.id && job.upgradeFromDriveFileId !== driveFile.id && driveAuth.isConnected()) {
-          await driveService.deleteDriveFile(job.upgradeFromDriveFileId).catch(() => {})
+          await driveService.setTrashed(job.upgradeFromDriveFileId, true).catch(() => {})
         }
         if (job.upgradeFromLocalPath && job.upgradeFromLocalPath !== savedLocalPath) {
           try {
@@ -1609,6 +1610,27 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     return count
   }
 
+  /** Automatisch eingereihte Folgen archivierter Serien fallen aus der Warteschlange; von Hand gestartete laufen weiter. */
+  function cancelArchivedJobs() {
+    const archived = new Set(store.getMerkItems().filter(isArchivedInSondra).map((item) => item.id))
+    if (archived.size === 0) return 0
+    const jobs = store
+      .getQueue()
+      .filter((j) => j.seriesId && archived.has(j.seriesId) && !j.manualForce && ['queued', 'retrying', 'waiting_language'].includes(j.status))
+      .filter((j) => !activeControllers.has(j.id))
+    for (const job of jobs) {
+      store.patchQueueItem(job.id, { status: 'cancelled', nextRetryAt: null, error: 'In Sondra archiviert – wird nicht mehr automatisch geladen' }, true)
+    }
+    if (jobs.length > 0) {
+      store.addLog({
+        category: 'archive',
+        title: `${jobs.length} ${jobs.length === 1 ? 'Folge' : 'Folgen'} aus der Warteschlange genommen`,
+        message: 'Die Serie ist in Sondra archiviert. Wird sie dort aus dem Archiv geholt, lädt Sondra AD sie wieder.',
+      })
+    }
+    return jobs.length
+  }
+
   function removeJob(jobId) {
     cancelJob(jobId)
     const next = store.getQueue().filter((j) => j.id !== jobId)
@@ -1628,6 +1650,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     retryAllFailed,
     cancelJob,
     cancelAllJobs,
+    cancelArchivedJobs,
     removeJob,
     clearCompletedJobs,
     sendNotification,

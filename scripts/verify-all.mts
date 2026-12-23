@@ -17,12 +17,18 @@ import {
 } from '../engine/downloaderWorker.mjs'
 import { dispatchPushNotifications } from '../engine/pushNotify.mjs'
 import { testWebdavConnection, uploadFileToWebdav } from '../engine/webdavClient.mjs'
+import { checkAniworldOnlineUpdates, extractAniworld } from '../api/extractors.js'
 import { decryptPairingBundle, encryptPairingBundle } from '../engine/driveAuth.mjs'
 import { checkRecord } from '../shared/deviceIdentity.mjs'
+import { serializeSondraSqlite } from '../shared/sqlite.mjs'
 import {
+  buildAniworldEpisodeUrl,
+  deriveLinkTitle,
   folderMatchKey,
   localSeriesFolderName,
+  mergeAppState,
   mergeShared,
+  parseLinkEpisodeInfo,
   seriesFolderName,
   normalizeMerkItem,
   readSharedMerkliste,
@@ -36,6 +42,7 @@ import {
   itemsOn as calItemsOn,
   normalizeEvent as normalizeCalEvent,
   occursOn as calOccursOn,
+  readCalendarFile,
   weekdayOf as calWeekdayOf,
 } from '../engine/calendar.mjs'
 import { EventEmitter } from 'node:events'
@@ -44,6 +51,7 @@ import { buildTrayIconPng } from '../desktop/trayIcon.mjs'
 import { makeStoreTiles } from './store-tiles.mjs'
 
 function startMockEcosystem() {
+  const driveQueries = []
   const driveFiles = new Map()
   const uploadSessions = new Map()
   let nextId = 1
@@ -102,15 +110,17 @@ function startMockEcosystem() {
     if (u.pathname === '/drive/v3/files' && req.method === 'GET') {
       const q = u.searchParams.get('q') || ''
       const wantTrashed = q.includes('trashed = true')
-      const parentMatch = q.match(/'([^']+)' in parents/)
-      const nameMatch = q.match(/name = '([^']+)'/)
+      // Mehrere Ordner bzw. Namen in einer Frage („… or …“), wie Drive es erlaubt.
+      const parentIds = [...q.matchAll(/'([^']+)' in parents/g)].map((m) => m[1])
+      const names = [...q.matchAll(/name = '((?:[^'\\]|\\.)+)'/g)].map((m) => m[1].replace(/\\(.)/g, '$1'))
+      driveQueries.push(q)
       const wantFolder = q.includes("mimeType = 'application/vnd.google-apps.folder'")
       const wantNotFolder = q.includes("mimeType != 'application/vnd.google-apps.folder'")
 
       const matched = [...driveFiles.values()].filter((f) => {
         if (Boolean(f.trashed) !== wantTrashed) return false
-        if (parentMatch && !f.parents.includes(parentMatch[1])) return false
-        if (nameMatch && f.name !== nameMatch[1]) return false
+        if (parentIds.length > 0 && !f.parents.some((p) => parentIds.includes(p))) return false
+        if (names.length > 0 && !names.includes(f.name)) return false
         if (wantFolder && f.mimeType !== 'application/vnd.google-apps.folder') return false
         if (wantNotFolder && f.mimeType === 'application/vnd.google-apps.folder') return false
         return true
@@ -398,6 +408,55 @@ function startMockEcosystem() {
       return
     }
 
+    // Der Aufbau seit dem Umbau 2026: Adressen ohne /stream/, Knöpfe mit data-play-url, Filme als Staffel 0.
+    if (/^\/(?:anime|serie)\/stream\/solo-leveling/.test(u.pathname)) {
+      res.writeHead(301, { Location: `${origin}${u.pathname.replace('/stream/', '/')}` })
+      res.end()
+      return
+    }
+    const solo = u.pathname.match(/^\/anime\/solo-leveling(?:\/staffel-(\d+)(?:\/episode-(\d+))?)?$/)
+    if (solo) {
+      const season = solo[1] === undefined ? 1 : Number(solo[1])
+      const head = '<h1 class="series-hero__title fw-bold">Solo Leveling</h1>'
+      const nav = [0, 1].map((n) => `<a href="/anime/solo-leveling/staffel-${n}">Staffel ${n}</a>`).join('')
+      if (solo[2] === undefined) {
+        const rows = (season === 0 ? [1] : [1, 2])
+          .map(
+            (n) => `<tr class="episode-row " onclick="window.location='/anime/solo-leveling/staffel-${season}/episode-${n}'">
+              <th scope="row" class="episode-number-cell">${n}</th>
+              <td><strong class="d-block episode-title-ger"></strong><span class="episode-title-eng">Folge &#039;${n}&#039;</span></td></tr>`,
+          )
+          .join('')
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end(`${head}${nav}<table><tbody>${rows}</tbody></table>`)
+        return
+      }
+      const button = (id, target, hoster, track, lang) =>
+        `<button type="button" class="link-box" data-link-id="${id}" data-play-url="/r?t=${target}" data-provider-name="${hoster}" data-track-key="${track}" data-language-id="${lang}"></button>`
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': ['aniworld_session=probe; Path=/'] })
+      res.end(`<h1 class="episode-title"><span class="episode-title__context">Solo Leveling · Staffel ${season} · Episode ${solo[2]}</span>
+        <span class="episode-title__main">Ich bin es gewohnt</span></h1>
+        <h2 class="series-info-card__title"><a href="/anime/solo-leveling">Solo Leveling</a></h2>
+        ${button(1, 'sperre', 'VOE', 'ja+de', 3)}${button(2, 'fm', 'Filemoon', 'ja+de', 3)}${button(3, 'cookie', 'Filemoon', 'de', 1)}`)
+      return
+    }
+    if (u.pathname === '/r') {
+      const token = u.searchParams.get('t')
+      if (token === 'sperre') {
+        res.writeHead(200, { 'content-type': 'text/html' })
+        res.end(`<form id="player-prepare-form"><div class="cf-turnstile"></div></form><script>window.location='/falsch'</script>`)
+        return
+      }
+      if (token === 'cookie' && !String(req.headers.cookie || '').includes('aniworld_session=probe')) {
+        res.writeHead(403)
+        res.end()
+        return
+      }
+      res.writeHead(302, { Location: `${origin}/filemoon/embed` })
+      res.end()
+      return
+    }
+
     if (u.pathname.startsWith('/redirect/voe-')) {
       res.writeHead(302, { Location: `${origin}/voe/embed` })
       res.end()
@@ -449,6 +508,7 @@ function startMockEcosystem() {
       resolve({
         baseUrl: `http://127.0.0.1:${port}`,
         driveFiles,
+        driveQueries,
         setVoeFail: (val) => {
           voeShouldFail = val
         },
@@ -510,6 +570,43 @@ async function main() {
   }
   const merged = mergeShared([itemA], {}, newerRemote)
   assert.equal(merged.items[0].episode, 3)
+
+  // Sondras Datei: Sendetag, Archiv-Markierung, „Lesen“ und künftige Felder überleben Lesen und Schreiben.
+  const lesenRows = [['one-piece', 'One Piece', '{"neu":1}'], ['blob', null, 4.5]]
+  const lesenSql = 'CREATE TABLE lesen_serien (serien_key TEXT NOT NULL, name TEXT, extra_json TEXT)'
+  const sondraItem = {
+    id: 's-1', title: 'Dandadan', url: 'https://aniworld.to/anime/dandadan', season: 1, episode: 1, updatedAt: 5000,
+    airing: { weekday: 3, time: '18:00', remind: 10 }, archive: { state: 'in', at: 4000 }, extra: { zukunft: { a: 1 } },
+  }
+  const sondraBytes = serializeSondraSqlite({
+    items: [sondraItem], removed: {}, appState: { ordner: { value: ['a'], updatedAt: 10 } },
+    otherTables: [{ name: 'lesen_serien', createSql: lesenSql, rows: lesenRows }],
+  })
+  const readBack = readSharedMerkliste(sondraBytes)
+  assert.deepEqual(readBack.items[0].airing, sondraItem.airing)
+  assert.deepEqual(readBack.items[0].archive, sondraItem.archive)
+  assert.deepEqual(readBack.items[0].extra, sondraItem.extra)
+  const again = readSharedMerkliste(sharedSqliteBytes(readBack.items, readBack.removed, readBack.appState, readBack.otherTables))
+  assert.deepEqual(again.otherTables, [{ name: 'lesen_serien', createSql: lesenSql, rows: lesenRows }])
+  assert.deepEqual(again.appState, { ordner: { value: ['a'], updatedAt: 10 } })
+  assert.equal(again.key, readBack.key)
+  // Eine ältere Sondra-AD-Fassung hat die Angaben verloren: gleicher Stand → sie kommen zurück.
+  const { airing: _a, archive: _b, extra: _c, ...stripped } = readBack.items[0]
+  assert.deepEqual(mergeShared([stripped], {}, readBack).items[0], readBack.items[0])
+  const newerStripped = { ...stripped, updatedAt: 9000 }
+  assert.equal(mergeShared([newerStripped], {}, readBack).items[0].airing, undefined)
+  assert.deepEqual(mergeShared([newerStripped], {}, readBack, { fillOlder: true }).items[0].airing, sondraItem.airing)
+  assert.deepEqual(mergeAppState({ x: { value: 1, updatedAt: 5 } }, { x: { value: 2, updatedAt: 9 }, y: { value: 3, updatedAt: 1 } }), {
+    x: { value: 2, updatedAt: 9 }, y: { value: 3, updatedAt: 1 },
+  })
+
+  // Adressen der umgebauten Seiten (ohne /stream/) und die alten.
+  assert.equal(buildAniworldEpisodeUrl('https://aniworld.to/anime/dandadan/staffel-1/episode-3', 2, 4), 'https://aniworld.to/anime/dandadan/staffel-2/episode-4')
+  assert.equal(buildAniworldEpisodeUrl('https://s.to/serie/dark', 0, 2), 'https://s.to/serie/dark/staffel-0/episode-2')
+  assert.equal(buildAniworldEpisodeUrl('https://aniworld.to/anime/stream/frieren', 0, 2), 'https://aniworld.to/anime/stream/frieren/filme/film-2')
+  assert.equal(buildAniworldEpisodeUrl('https://beispiel.invalid/anime/frieren', 1, 1), null)
+  assert.equal(deriveLinkTitle('https://aniworld.to/anime/kaguya-sama-love-is-war/staffel-1'), 'Kaguya Sama Love Is War')
+  assert.deepEqual(parseLinkEpisodeInfo('https://s.to/serie/dark/staffel-0/episode-2'), { season: 0, episode: 2 })
 
   console.log('2. Prüfe verschlüsseltes Sondra-Kopplungspaket …')
   const bundle = encryptPairingBundle({ auth: { refreshToken: 'rt-123' }, config: { language: 'ger_sub' } }, 'geheim123')
@@ -934,7 +1031,7 @@ async function main() {
     const fakeStore = {
       events: new EventEmitter(),
       getConfig: () => ({ seriesOverrides: { alt: { airDay: 0 }, geschaetzt: {} } }),
-      getMerkItems: () => [],
+      getMerkItems: () => [{ id: 'alt', title: 'Alt', status: 'watching' }],
     }
     assert.deepEqual(createCalendarStore({ dataDir: migrateDir, store: fakeStore }).snapshot().airing, { alt: { weekday: 6 } })
     fs.rmSync(migrateDir, { recursive: true, force: true })
@@ -1301,6 +1398,172 @@ async function main() {
       const repairedBytes = await ds.readFileBytes(broken.id)
       assert.equal(sniffMediaBuffer(Buffer.from(repairedBytes).subarray(0, 4096)), 'mp4')
     }
+
+    console.log('14. Prüfe die umgebauten Seiten von AniWorld und SerienStream (ohne /stream/, Knöpfe statt Listen, Filme als Staffel 0) …')
+    for (const seriesUrl of [`${mock.baseUrl}/anime/solo-leveling`, `${mock.baseUrl}/anime/stream/solo-leveling`]) {
+      const online = await checkAniworldOnlineUpdates(seriesUrl, {})
+      assert.equal(online.title ?? online.seriesTitle, 'Solo Leveling')
+      assert.deepEqual([online.maxSeason, online.maxEpisode], [1, 2])
+    }
+    const soloSub = await extractAniworld(`${mock.baseUrl}/anime/solo-leveling/staffel-1/episode-1`, { language: 'ger_sub' })
+    assert.equal(soloSub.selectedLanguage, 'ger_sub')
+    assert.equal(soloSub.hoster, 'Filemoon')
+    assert.ok(soloSub.title.startsWith('Solo Leveling - S01E01 - Ich bin es gewohnt'))
+    const soloDub = await extractAniworld(`${mock.baseUrl}/anime/solo-leveling/staffel-1/episode-1`, { language: 'ger_dub' })
+    assert.equal(soloDub.selectedLanguage, 'ger_dub')
+    const soloEng = await extractAniworld(`${mock.baseUrl}/anime/solo-leveling/staffel-1/episode-1`, { language: 'eng_sub', strictLanguage: true })
+    assert.equal(soloEng.languageMissing, true)
+    const soloFilm = await extractAniworld(`${mock.baseUrl}/anime/solo-leveling/staffel-0/episode-1`, {})
+    assert.ok(soloFilm.title.startsWith('Solo Leveling - Film 1'))
+    // Und von vorn bis hinten: Serie steht mit neuer Adresse in der Merkliste, die Folgen landen in Drive.
+    engine.store.saveConfig({ enabled: true, language: 'ger_sub', languageFallback: 'none', newSeriesMode: 'all', maxSondraDriveGb: 0, seriesOverrides: { ...engine.store.getConfig().seriesOverrides, 'solo-id': { enabled: true, mode: 'all' } } })
+    engine.store.saveMerkliste([
+      ...engine.store.getMerkItems(),
+      normalizeMerkItem({ id: 'solo-id', title: 'Solo Leveling', url: `${mock.baseUrl}/anime/solo-leveling`, status: 'watching', season: 1, episode: 0 }),
+    ])
+    const soloCheck = await engine.scheduler.runCheckCycle({ reason: 'manual', seriesId: 'solo-id' })
+    assert.equal(soloCheck.checkedSeries, 1)
+    await waitUntil(() => {
+      const jobs = engine.store.getQueue().filter((j) => j.seriesId === 'solo-id')
+      return jobs.length > 0 && jobs.every((j) => j.status === 'completed')
+    })
+    const soloJobs = engine.store.getQueue().filter((j) => j.seriesId === 'solo-id')
+    assert.ok(soloJobs.every((j) => /\/anime\/solo-leveling\/staffel-1\/episode-\d$/.test(j.url)))
+    engine.store.saveConfig({ enabled: false })
+
+    console.log('15. Prüfe gemeinsame Daten mit Sondra: Lesen, Archiv, Kalender, Papierkorb, Tagebuch & lokale Übernahme …')
+    const post = (route, body) =>
+      fetch(`${engine.url}api/ad/${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }).then((r) => r.json())
+    const driveFileNamed = (name) => [...mock.driveFiles.values()].find((f) => f.name === name && !f.trashed)
+    const readRemote = () => readSharedMerkliste(new Uint8Array(driveFileNamed('Sondra-Merkliste.sqlite').data))
+
+    // Sondra schreibt: neue Serie mit Sendetag, dazu „Lesen“.
+    const before = readRemote()
+    const fromSondra = normalizeMerkItem({ ...sondraItem, updatedAt: Date.now() - 1000, archive: undefined, status: 'watching', url: 'https://example.invalid/dandadan' })
+    driveFileNamed('Sondra-Merkliste.sqlite').data = Buffer.from(
+      sharedSqliteBytes([...before.items, fromSondra], before.removed, { ordner: { value: ['b'], updatedAt: 20 } }, [
+        { name: 'lesen_serien', createSql: lesenSql, rows: lesenRows },
+      ]),
+    )
+    await post('merkliste/sync', {})
+    assert.deepEqual(engine.calendarStore.snapshot().airing['s-1'], sondraItem.airing)
+
+    // Sondra AD ändert genau diese Serie – nichts davon geht verloren.
+    await post('merkliste/upsert', { id: 's-1', title: 'Dandadan', url: 'https://example.invalid/dandadan', rating: 5, checkImmediately: false })
+    const afterEdit = readRemote()
+    const edited = afterEdit.items.find((i) => i.id === 's-1')
+    assert.equal(edited.rating, 5)
+    assert.deepEqual(edited.airing, sondraItem.airing)
+    assert.deepEqual(edited.extra, sondraItem.extra)
+    assert.deepEqual(afterEdit.otherTables, [{ name: 'lesen_serien', createSql: lesenSql, rows: lesenRows }])
+    assert.deepEqual(afterEdit.appState.ordner, { value: ['b'], updatedAt: 20 })
+
+    // Zweiter Abgleich ohne Änderung schreibt nichts.
+    const stamp = driveFileNamed('Sondra-Merkliste.sqlite').modifiedTime
+    await new Promise((r) => setTimeout(r, 5))
+    assert.equal((await ds.syncMerkliste()).uploaded, false)
+    assert.equal(driveFileNamed('Sondra-Merkliste.sqlite').modifiedTime, stamp)
+
+    // In Sondra archiviert → keine Downloads, wartende Folgen fallen aus der Warteschlange.
+    engine.store.saveConfig({ enabled: false, seriesOverrides: { 's-1': { enabled: true } } })
+    engine.worker.enqueueJob({ url: 'https://example.invalid/dandadan/1', seriesId: 's-1', seriesTitle: 'Dandadan', season: 1, episode: 1 })
+    const forced = engine.worker.enqueueJob({ url: 'https://example.invalid/dandadan/2', seriesId: 's-1', seriesTitle: 'Dandadan', season: 1, episode: 2 })
+    engine.store.patchQueueItem(forced.job.id, { status: 'retrying', nextRetryAt: Date.now() + 1e7, manualForce: true })
+    const now1 = readRemote()
+    driveFileNamed('Sondra-Merkliste.sqlite').data = Buffer.from(
+      sharedSqliteBytes(
+        now1.items.map((i) => (i.id === 's-1' ? { ...i, archive: { state: 'in', at: Date.now() }, updatedAt: Date.now() + 5 } : i)),
+        now1.removed, now1.appState, now1.otherTables,
+      ),
+    )
+    await ds.syncMerkliste()
+    const archivedJobs = engine.store.getQueue().filter((j) => j.seriesId === 's-1')
+    assert.deepEqual(archivedJobs.map((j) => j.status), ['cancelled', 'retrying'])
+    const archivedCheck = await engine.scheduler.runCheckCycle({ reason: 'manual', seriesId: 's-1' })
+    assert.equal(archivedCheck.checkedSeries, 0)
+    const back = await post('merkliste/archive', { id: 's-1', archived: false })
+    assert.equal(back.merkItems.find((i) => i.id === 's-1').archive.state, 'out')
+
+    // Kalender: Termine beider Seiten, Löschen wirkt überall, fremde Datei bleibt unangetastet.
+    await post('calendar/event', { event: { id: 'ad-1', title: 'Von Sondra AD', date: '2026-12-01', repeat: 'none' } })
+    await engine.sharedFiles.sync(['kalender'])
+    const calFile = driveFileNamed('Sondra-Kalender.json')
+    const calRemote = readCalendarFile(JSON.parse(calFile.data.toString('utf8')))
+    assert.deepEqual(calRemote.events.map((e) => e.id), ['ad-1'])
+    calRemote.events.push(normalizeCalEvent({ id: 'so-1', title: 'Von Sondra', date: '2026-12-02', repeat: 'weekly', updatedAt: Date.now() }))
+    calFile.data = Buffer.from(JSON.stringify(calRemote))
+    await engine.sharedFiles.sync(['kalender'])
+    assert.deepEqual(engine.calendarStore.snapshot().events.map((e) => e.id), ['ad-1', 'so-1'])
+    await post('calendar/event/delete', { id: 'so-1' })
+    await engine.sharedFiles.sync(['kalender'])
+    const calAfter = JSON.parse(calFile.data.toString('utf8'))
+    assert.deepEqual(calAfter.events.map((e) => e.id), ['ad-1'])
+    assert.ok(calAfter.removed['so-1'])
+    calFile.data = Buffer.from('{"etwas":"anderes"}')
+    await engine.sharedFiles.sync(['kalender'])
+    assert.equal(calFile.data.toString('utf8'), '{"etwas":"anderes"}')
+    assert.ok(engine.store.getLogs(20).some((l) => l.title === 'Kalender nicht abgeglichen'))
+
+    // Tagebuch: eigene Downloads kommen dazu, Einträge anderer Geräte und „Löschen“ bleiben gültig.
+    const actCount = engine.store.getDownloadActs().length
+    assert.ok(actCount > 0)
+    const wrappedId = await ds.ensureFolderPath(['Wrapped'])
+    const year = String(new Date().getFullYear())
+    await ds.putBytes([], 'Sondra-Tagebuch.json', Buffer.from(JSON.stringify({ v: 1, since: 1000, years: { [year]: [{ id: 'ep:x:1:1', t: Date.now(), k: 'ep' }] } })), { folderId: wrappedId })
+    await engine.sharedFiles.sync(['tagebuch'])
+    const journal = JSON.parse(driveFileNamed('Sondra-Tagebuch.json').data.toString('utf8'))
+    assert.equal(journal.since, 1000)
+    assert.equal(journal.years[year].filter((a) => a.k === 'dl').length, actCount)
+    assert.ok(journal.years[year].some((a) => a.id === 'ep:x:1:1'))
+    driveFileNamed('Sondra-Tagebuch.json').data = Buffer.from(JSON.stringify({ v: 1, since: Date.now() + 5, cleared: Date.now() + 5, years: {} }))
+    await engine.sharedFiles.sync(['tagebuch'])
+    assert.equal(engine.store.getDownloadActs().length, 0)
+
+    // Papierkorb: nur Serienfolgen, nie Galerie-Bilder oder Kapitel.
+    const galleryId = await ds.ensureFolderPath(['Galerie'])
+    const bin = async (name, appProperties) => {
+      const f = await ds.putBytes([], name, Buffer.alloc(4096), { folderId: galleryId, appProperties })
+      await ds.setTrashed(f.id, true)
+      return f.id
+    }
+    const pictureId = await bin('Bild.png')
+    const chapterId = await bin('Kapitel 1.cbz', { sondraKapitel: 'x' })
+    const episodeId = await bin('Alt - S01E01.mp4', { sondraSerie: 'alt', sondraStaffel: '1', sondraFolge: '1' })
+    const inspected = await ds.inspectStorage()
+    assert.ok(inspected.drive.trashed.some((f) => f.id === episodeId))
+    assert.ok(!inspected.drive.trashed.some((f) => f.id === pictureId || f.id === chapterId))
+    engine.store.saveConfig({ cleanupEnabled: true, maxSondraDriveGb: 1e-9, emptyDriveTrashFirst: true, deleteWatchedFirst: false, protectUnwatched: true })
+    await engine.scheduler.runStorageCleanup({ dryRun: false })
+    assert.equal(mock.driveFiles.has(episodeId), false)
+    assert.equal(mock.driveFiles.has(pictureId), true)
+    assert.equal(mock.driveFiles.has(chapterId), true)
+    engine.store.saveConfig({ maxSondraDriveGb: 0 })
+
+    // Abgleich: nur eigene Ordner, viele Ordner in wenigen Fragen.
+    for (let i = 0; i < 60; i += 1) await ds.ensureFolderPath(['Serien', `Massentest ${i}`])
+    const lesenFolderId = await ds.ensureFolderPath(['Lesen', 'One Piece'])
+    mock.driveQueries.length = 0
+    const bigTree = await ds.listSondraTree()
+    assert.equal(bigTree.dirs.filter((d) => d.name.startsWith('Massentest')).length, 60)
+    assert.ok(bigTree.dirs.every((d) => /^(?:Serien|Archiv)(?:\/|$)/.test(d.path)))
+    assert.ok(!mock.driveQueries.some((q) => q.includes(galleryId) || q.includes(lesenFolderId)))
+    assert.ok(mock.driveQueries.length < 25, `zu viele Anfragen: ${mock.driveQueries.length}`)
+
+    // Lokale Übernahme: Sondra.sqlite, mit PIN ein klarer Hinweis.
+    const localDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sondra-lokal-'))
+    fs.writeFileSync(path.join(localDir, 'Sondra.sqlite'), sharedSqliteBytes([normalizeMerkItem({ id: 'lokal-1', title: 'Nur lokal', url: 'https://example.invalid/l' })], {}))
+    const plainImport = await post('sondra/import', { customDir: localDir })
+    assert.equal(plainImport.imported.merklisteImported, true)
+    assert.ok(plainImport.merkItems.some((i) => i.id === 'lokal-1'))
+    fs.writeFileSync(path.join(localDir, 'Sondra.sqlite'), Buffer.concat([Buffer.from('SondraSperre1\0\0\0', 'latin1'), Buffer.alloc(300, 7)]))
+    const lockedImport = await post('sondra/import', { customDir: localDir })
+    assert.equal(lockedImport.imported.merklisteLocked, true)
+    assert.match(lockedImport.imported.merklisteHint, /PIN/)
+    fs.rmSync(localDir, { recursive: true, force: true })
 
     console.log('Alle Prüfungen erfolgreich bestanden.')
   } finally {

@@ -92,6 +92,8 @@ export function defaultConfig(dataDir) {
     pushoverUserKey: '',
     remoteAccessToken: '',
 
+    countInWrapped: true,
+
     scheduledShutdownEnabled: false,
     scheduledShutdownTime: '03:00',
     scheduledShutdownAction: 'shutdown',
@@ -127,6 +129,7 @@ export function createStore(dataDir) {
   const historyFile = path.join(dataDir, 'episodes-index.json')
   const merkSqliteFile = path.join(dataDir, 'Sondra-Merkliste.sqlite')
   const merkMetaFile = path.join(dataDir, 'merkliste-meta.json')
+  const actsFile = path.join(dataDir, 'wrapped-downloads.json')
   const logsFile = path.join(dataDir, 'logs.jsonl')
 
   const defaults = defaultConfig(dataDir)
@@ -206,13 +209,18 @@ export function createStore(dataDir) {
     return config
   }
 
+  const airingKey = (items) => JSON.stringify(items.map((item) => [item.id, item.title, item.status, item.airing ?? null]))
+
   const saveMerkliste = (items, removed = merkRemoved, appState = merkAppState) => {
+    const calendarBefore = airingKey(merkItems)
     merkItems = items.map((item) => normalizeMerkItem(item))
     merkRemoved = { ...removed }
     merkAppState = { ...appState }
     const bytes = sharedSqliteBytes(merkItems, merkRemoved, merkAppState)
     writeAtomic(merkSqliteFile, Buffer.from(bytes))
     events.emit('change', { type: 'merkliste', count: merkItems.length })
+    // Sendetage stehen auf den Serien: der Kalender zeigt sie an.
+    if (airingKey(merkItems) !== calendarBefore) events.emit('change', { type: 'calendar' })
     return merkItems
   }
 
@@ -295,6 +303,7 @@ export function createStore(dataDir) {
     if (immediate) flushQueue()
     else scheduleSaveQueue()
     if (updated) events.emit('job', updated)
+    if (updated && patch.status === 'completed') noteDownload(updated)
     return updated
   }
 
@@ -311,6 +320,64 @@ export function createStore(dataDir) {
     }
     delete episodeIndex.archived[key]
     saveEpisodeIndex()
+  }
+
+  /**
+   * Übernimmt den Stand aus Google Drive in einem Rutsch. Was nur Sondra AD weiß (Sprache,
+   * Hoster, lokale Kopie, Zeitpunkt), bleibt stehen; geschrieben wird nur bei Änderungen.
+   */
+  const syncDriveEpisodes = (entries) => {
+    let changed = false
+    const inSeries = new Set(entries.filter((e) => !e.archived).map((e) => episodeKey(e.seriesId, e.season, e.episode)))
+    for (const { archived, seriesId, season, episode, info } of entries) {
+      const key = episodeKey(seriesId, season, episode)
+      if (archived && inSeries.has(key)) continue
+      const bucket = archived ? episodeIndex.archived : episodeIndex.downloaded
+      const other = archived ? episodeIndex.downloaded : episodeIndex.archived
+      const before = bucket[key]
+      const next = {
+        ...(before ?? other[key] ?? {}),
+        seriesId,
+        season,
+        episode,
+        ...(archived ? { archivedAt: before?.archivedAt ?? Date.now() } : { at: before?.at ?? Date.now() }),
+        ...info,
+      }
+      if (!other[key] && before && JSON.stringify(before) === JSON.stringify(next)) continue
+      bucket[key] = next
+      delete other[key]
+      changed = true
+    }
+    if (changed) saveEpisodeIndex()
+    return changed
+  }
+
+  /* Eigene Downloads für Sondra Wrapped: je Auftrag ein Eintrag, die letzten drei Jahre. */
+  const actOf = (job) => ({
+    id: `dl:ad:${job.id}`,
+    t: job.completedAt,
+    k: 'dl',
+    ...(job.seriesTitle || job.title ? { s: String(job.seriesTitle || job.title).slice(0, 200) } : {}),
+    ...(job.totalBytes > 0 ? { n: job.totalBytes } : {}),
+  })
+  const countable = (job) => job.status === 'completed' && !job.isUpgrade && typeof job.completedAt === 'number'
+  const savedActs = readJsonSafe(actsFile, null)
+  // Beim ersten Start mit dieser Funktion zählen die noch in der Warteschlange stehenden fertigen Folgen mit.
+  let downloadActs = Array.isArray(savedActs) ? savedActs : queue.filter(countable).map(actOf)
+  if (!Array.isArray(savedActs) && downloadActs.length > 0) writeAtomic(actsFile, JSON.stringify(downloadActs))
+
+  const noteDownload = (job) => {
+    if (!countable(job) || downloadActs.some((act) => act.id === `dl:ad:${job.id}`)) return
+    const oldest = new Date(new Date().getFullYear() - 2, 0, 1).getTime()
+    downloadActs = [...downloadActs.filter((act) => act.t >= oldest), actOf(job)]
+    writeAtomic(actsFile, JSON.stringify(downloadActs))
+    events.emit('change', { type: 'download-act' })
+  }
+
+  const dropDownloadActsBefore = (at) => {
+    if (!at || !downloadActs.some((act) => act.t <= at)) return
+    downloadActs = downloadActs.filter((act) => act.t > at)
+    writeAtomic(actsFile, JSON.stringify(downloadActs))
   }
 
   const markEpisodeArchived = (seriesId, season, episode, info) => {
@@ -384,6 +451,9 @@ export function createStore(dataDir) {
     }),
     markEpisodeDownloaded,
     markEpisodeArchived,
+    syncDriveEpisodes,
+    getDownloadActs: () => [...downloadActs],
+    dropDownloadActsBefore,
     unmarkEpisode,
     removeDownloadHistoryEntry,
     clearDownloadHistory,

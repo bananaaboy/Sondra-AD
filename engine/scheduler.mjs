@@ -17,7 +17,10 @@ import {
 import {
   archiveSeasonPath,
   buildAniworldEpisodeUrl,
+  deriveLinkTitle,
+  aniworldSeriesPath,
   hintProperties,
+  isArchivedInSondra,
   isEpisodeWatched,
   lastActivityAt,
   seasonFolderName,
@@ -77,6 +80,7 @@ export function createScheduler({
   mediaTools,
   worker,
   calendarStore = null,
+  sharedFiles = null,
   onNotify = null,
   onPowerAction = defaultExecuteSystemPowerAction,
 }) {
@@ -87,6 +91,8 @@ export function createScheduler({
   let lastOnlineState = true
 
   function shouldWatchSeries(item, cfg) {
+    // In Sondra archiviert: keine automatischen Downloads mehr, auch nicht bei eigener Regel hier.
+    if (isArchivedInSondra(item)) return false
     const override = cfg.seriesOverrides?.[item.id]
     if (override && typeof override.enabled === 'boolean') return override.enabled
     if (!item.url) return false
@@ -102,7 +108,9 @@ export function createScheduler({
     const lookahead =
       typeof override.lookaheadLimit === 'number' ? override.lookaheadLimit : Number(cfg.lookaheadLimit) || 0
 
-    const prevOnline = item.onlineAvailable
+    // Was Sondra AD selbst zuletzt gesehen hat. Der Stand auf der Serie reicht nicht: Prüft Sondra
+    // auf einem anderen Gerät zuerst, stünde die neue Folge dort schon und gälte hier nie als neu.
+    const prevOnline = store.getMerkMeta().seenOnline?.[item.id] ?? item.onlineAvailable
     const status = item.status || 'watching'
     const curSeason = typeof item.season === 'number' ? item.season : 1
     const curEpisode = typeof item.episode === 'number' && item.episode > 0 ? item.episode : 1
@@ -180,27 +188,21 @@ export function createScheduler({
       })
       if (!online || !Array.isArray(online.seasons)) return { checked: false, queued: 0 }
 
-      const existingSeasons = Array.isArray(item.seasons) ? [...item.seasons] : []
-      const mergedSeasons = [...existingSeasons]
-      let metadataChanged = false
-
-      for (const remoteSeason of online.seasons) {
-        if (typeof remoteSeason.number !== 'number' || !remoteSeason.episodes) continue
-        const idx = mergedSeasons.findIndex((s) => s.number === remoteSeason.number)
-        if (idx === -1) {
-          mergedSeasons.push({
-            number: remoteSeason.number,
-            episodes: remoteSeason.episodes,
-            watched: [],
-          })
-          metadataChanged = true
-        } else if (
-          mergedSeasons[idx].episodes === null ||
-          remoteSeason.episodes > mergedSeasons[idx].episodes
-        ) {
-          mergedSeasons[idx] = { ...mergedSeasons[idx], episodes: remoteSeason.episodes }
-          metadataChanged = true
+      const withOnlineSeasons = (seasons) => {
+        const merged = Array.isArray(seasons) ? [...seasons] : []
+        let changed = false
+        for (const remoteSeason of online.seasons) {
+          if (typeof remoteSeason.number !== 'number' || !remoteSeason.episodes) continue
+          const idx = merged.findIndex((s) => s.number === remoteSeason.number)
+          if (idx === -1) {
+            merged.push({ number: remoteSeason.number, episodes: remoteSeason.episodes, watched: [] })
+            changed = true
+          } else if (merged[idx].episodes === null || remoteSeason.episodes > merged[idx].episodes) {
+            merged[idx] = { ...merged[idx], episodes: remoteSeason.episodes }
+            changed = true
+          }
         }
+        return { merged, changed }
       }
 
       const toDownload = selectEpisodesForSeries(item, online.seasons, cfg)
@@ -212,21 +214,31 @@ export function createScheduler({
         hasNew: toDownload.length > 0,
       }
 
-      const currentItems = store.getMerkItems()
-      const nextItems = currentItems.map((entry) => {
+      let metadataChanged = false
+      const nextItems = store.getMerkItems().map((entry) => {
         if (entry.id !== item.id) return entry
-        const reopenedStatus =
-          entry.status === 'done' && toDownload.length > 0 ? 'watching' : entry.status
+        // Den Stand von jetzt nehmen: Während der Prüfung kann ein Abgleich die Serie geändert haben.
+        const seasons = withOnlineSeasons(entry.seasons)
+        const reopen = entry.status === 'done' && toDownload.length > 0
+        const newCover = Boolean(online.coverUrl && !entry.cover)
+        metadataChanged = seasons.changed || reopen || newCover
         return {
           ...entry,
-          seasons: mergedSeasons,
+          seasons: seasons.merged,
           onlineAvailable: updatedOnlineInfo,
-          status: reopenedStatus,
-          ...(online.coverUrl && !entry.cover ? { cover: online.coverUrl } : {}),
-          ...(metadataChanged ? { updatedAt: Date.now() } : {}),
+          status: reopen ? 'watching' : entry.status,
+          ...(newCover ? { cover: online.coverUrl } : {}),
+          // Nur eine Winzigkeit neuer: Eine Änderung von Hand in Sondra muss immer gewinnen.
+          ...(metadataChanged ? { updatedAt: entry.updatedAt + 1 } : {}),
         }
       })
       store.saveMerkliste(nextItems)
+      store.updateMerkMeta({
+        seenOnline: {
+          ...(store.getMerkMeta().seenOnline ?? {}),
+          [item.id]: { maxSeason: online.maxSeason, maxEpisode: online.maxEpisode },
+        },
+      })
 
       for (const epInfo of toDownload) {
         const epUrl = buildAniworldEpisodeUrl(item.url, epInfo.season, epInfo.episode)
@@ -427,7 +439,7 @@ export function createScheduler({
 
       const items = store.getMerkItems()
       const targets = seriesId
-        ? items.filter((i) => i.id === seriesId && i.url)
+        ? items.filter((i) => i.id === seriesId && i.url && !isArchivedInSondra(i))
         : items.filter((i) => shouldWatchSeries(i, cfg))
 
       let checkedSeries = 0
@@ -589,25 +601,21 @@ export function createScheduler({
     let episodeNum = 1
     let seriesTitle = null
     try {
-      const u = new URL(cleanUrl)
-      const awMatch = u.pathname.match(/\/(?:anime|serie)\/stream\/([^/?#]+)(?:\/staffel-(\d+)\/episode-(\d+)|\/filme\/film-(\d+))?/i)
-      if (awMatch) {
-        const slugTitle = awMatch[1]
-          .split('-')
-          .filter(Boolean)
-          .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-          .join(' ')
-        seriesTitle = slugTitle || null
-        if (awMatch[4]) {
+      const series = aniworldSeriesPath(cleanUrl)
+      if (series) {
+        seriesTitle = deriveLinkTitle(cleanUrl) || null
+        initialTitle = seriesTitle || cleanUrl
+        // Filme stehen je nach Seite unter „filme/film-3“ oder „staffel-0/episode-3“.
+        const film = cleanUrl.match(/\/(?:filme\/film|staffel-0\/episode)-(\d+)/i)
+        const ep = cleanUrl.match(/\/staffel-(\d+)\/episode-(\d+)/i)
+        if (film) {
           seasonNum = 0
-          episodeNum = Number(awMatch[4]) || 1
-          initialTitle = `${slugTitle} - Film ${episodeNum}`
-        } else if (awMatch[2] && awMatch[3]) {
-          seasonNum = Number(awMatch[2]) || 1
-          episodeNum = Number(awMatch[3]) || 1
-          initialTitle = `${slugTitle} - S${String(seasonNum).padStart(2, '0')}E${String(episodeNum).padStart(2, '0')}`
-        } else {
-          initialTitle = slugTitle || cleanUrl
+          episodeNum = Number(film[1]) || 1
+          initialTitle = `${seriesTitle} - Film ${episodeNum}`
+        } else if (ep) {
+          seasonNum = Number(ep[1]) || 1
+          episodeNum = Number(ep[2]) || 1
+          initialTitle = `${seriesTitle} - S${String(seasonNum).padStart(2, '0')}E${String(episodeNum).padStart(2, '0')}`
         }
       }
     } catch {}
@@ -1344,7 +1352,7 @@ export function createScheduler({
       const currentIdx = prio.indexOf(rec.language)
       if (currentIdx <= 0) continue
       const item = itemsById.get(rec.seriesId)
-      if (!item || !isAniworldUrl(item.url)) continue
+      if (!item || isArchivedInSondra(item) || !isAniworldUrl(item.url)) continue
       const epUrl = buildAniworldEpisodeUrl(item.url, rec.season, rec.episode)
       if (!epUrl) continue
 
@@ -1432,13 +1440,18 @@ export function createScheduler({
       await worker.pumpQueue()
     }
 
-    if (!cfg.enabled || shutdownWaitingForDownloads || shutdownCountdownEndsAt) return
+    if (shutdownWaitingForDownloads || shutdownCountdownEndsAt) return
 
     const syncEveryMs = Math.max(1, Number(cfg.merkSyncIntervalMinutes) || 5) * 60_000
     if (driveAuth.isConnected() && now - lastSyncRun >= syncEveryMs) {
       lastSyncRun = now
-      await driveService.syncMerkliste().catch(() => {})
+      // Auch wenn das Laden pausiert ist: Der Kalender erinnert weiter und braucht den aktuellen
+      // Stand. Welche Folgen in Drive liegen, muss er dafür nicht wissen.
+      await driveService.syncMerkliste({ tree: cfg.enabled }).catch(() => {})
+      await sharedFiles?.sync().catch(() => {})
     }
+
+    if (!cfg.enabled) return
 
     if (driveAuth.isConnected() && now - lastHeartbeatRun >= 2 * 60_000) {
       lastHeartbeatRun = now

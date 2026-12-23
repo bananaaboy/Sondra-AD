@@ -1,3 +1,5 @@
+import type { SqliteAppStateEntry, SqliteForeignTable } from './sqlite.mjs'
+
 export type SavedLinkStatus = 'watching' | 'later' | 'paused' | 'done' | 'dropped'
 export type AniworldLanguagePref = 'auto' | 'ger_sub' | 'ger_dub' | 'eng_sub'
 export type AudioOutputFormat = 'original' | 'mp3' | 'wav' | 'm4a' | 'flac' | 'opus'
@@ -26,6 +28,18 @@ export interface OnlineAvailableInfo {
   hasNew?: boolean
 }
 
+export interface Airing {
+  /** 0 = Montag … 6 = Sonntag */
+  weekday: number
+  time?: string
+  remind?: number
+}
+
+export interface ArchiveMark {
+  state: 'in' | 'out'
+  at: number
+}
+
 export interface SavedLinkItem {
   id: string
   url: string
@@ -48,7 +62,13 @@ export interface SavedLinkItem {
   tags?: string[]
   history?: WatchHistoryEntry[]
   onlineAvailable?: OnlineAvailableInfo
+  airing?: Airing
+  archive?: ArchiveMark
+  /** Angaben einer neueren Sondra-App, die dieser Stand nicht kennt – werden nur durchgereicht. */
+  extra?: Record<string, unknown>
 }
+
+export type SharedAppState = Record<string, SqliteAppStateEntry>
 
 export interface EpisodeHint {
   series: string
@@ -65,6 +85,10 @@ export function seasonPath(title: string, season: number): string[]
 export function archiveSeasonPath(title: string, season: number): string[]
 export function hintProperties(hint: EpisodeHint): Record<string, string>
 export function hintOf(properties: Record<string, string> | undefined): EpisodeHint | null
+export function aniworldSeriesPath(rawUrl: string): { origin: string; base: string; slug: string; legacy: boolean } | null
+export function normalizeAiring(raw: unknown): Airing | undefined
+export function normalizeArchiveMark(raw: unknown): ArchiveMark | undefined
+export function isArchivedInSondra(item: Partial<SavedLinkItem> | null | undefined): boolean
 export function parseLinkEpisodeInfo(rawUrl: string): { season: number; episode: number }
 export function deriveLinkTitle(rawUrl: string): string
 export function buildAniworldEpisodeUrl(rawUrl: string, season: number, episode: number): string | null
@@ -73,17 +97,21 @@ export function mergeShared(
   current: SavedLinkItem[],
   currentRemoved: Record<string, number>,
   remote: { items: SavedLinkItem[]; removed: Record<string, number> },
+  options?: { fillOlder?: boolean },
 ): { items: SavedLinkItem[]; removed: Record<string, number>; added: number; updated: number }
+export function mergeAppState(local?: SharedAppState, remote?: SharedAppState): SharedAppState
 export function sharedKey(list: SavedLinkItem[], removed: Record<string, number>): string
 export function sharedSqliteBytes(
   list: SavedLinkItem[],
   removed: Record<string, number>,
-  appState?: Record<string, { valueJson: string; updatedAt: number }>,
+  appState?: SharedAppState,
+  otherTables?: SqliteForeignTable[],
 ): Uint8Array
 export function readSharedMerkliste(input: string | Uint8Array): {
   items: SavedLinkItem[]
   removed: Record<string, number>
-  appState: Record<string, { valueJson: string; updatedAt: number }>
+  appState: SharedAppState
+  otherTables: SqliteForeignTable[]
   key: string
 } | null
 export function isEpisodeWatched(item: SavedLinkItem, seasonNum: number, episodeNum: number): boolean
