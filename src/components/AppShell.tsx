@@ -1,21 +1,25 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { IN_ELECTRON_APP } from '../lib/downloads'
 import type { ThemeChoice } from '../lib/theme'
-import type { PanelId } from '../types'
 import { useAppStore } from '../state/appStore'
 import { AppUpdateButton } from './AppUpdate'
+import { OPEN_PALETTE_EVENT } from './CommandPalette'
+import { PANELS } from './panelMeta'
 import { APP_VERSION, openWhatsNew } from './WhatsNew'
 import { ThemeToggle } from './ThemeToggle'
 import { Badge, Button } from './ui/primitives'
 
+/** Das Zeichen von Sondra, die beiden unteren Balken in Bernstein: Sondra AD. */
 export function SondraMark({ className = 'h-[26px] w-[26px]' }: { className?: string }) {
   return (
     <svg viewBox="0 0 32 32" className={`shrink-0 fill-current ${className}`} aria-hidden>
       <rect x="9" y="5.35" width="13.99" height="3.3" rx="1.65" />
       <rect x="7.73" y="9.85" width="20.95" height="3.3" rx="1.65" />
       <rect x="4.6" y="14.35" width="22.8" height="3.3" rx="1.65" />
-      <rect x="3.33" y="18.85" width="20.95" height="3.3" rx="1.65" />
-      <rect x="9" y="23.35" width="13.99" height="3.3" rx="1.65" />
+      <g className="fill-accent">
+        <rect x="3.33" y="18.85" width="20.95" height="3.3" rx="1.65" />
+        <rect x="9" y="23.35" width="13.99" height="3.3" rx="1.65" />
+      </g>
     </svg>
   )
 }
@@ -52,7 +56,7 @@ export function Logo({ onClick }: { onClick?: () => void }) {
       >
         <SondraMark />
         <span className="font-wordmark text-[25px] font-light tracking-[-0.01em]">Sondra</span>
-        <Badge tone="forest">AD</Badge>
+        <Badge tone="accent">AD</Badge>
       </button>
       {IN_ELECTRON_APP ? null : (
         <button
@@ -67,16 +71,6 @@ export function Logo({ onClick }: { onClick?: () => void }) {
     </h1>
   )
 }
-
-export const PANELS: { id: PanelId; label: string; summary: string }[] = [
-  { id: 'uebersicht', label: 'Übersicht', summary: 'Status, nächste Prüfung, aktive Downloads und Speicherstand' },
-  { id: 'merkliste', label: 'Merkliste', summary: 'Serien überwachen, Stand abgleichen und Einzelregeln festlegen' },
-  { id: 'kalender', label: 'Kalender', summary: 'Die Woche auf einen Blick: Sendetage Ihrer Serien und eigene Termine mit Erinnerung' },
-  { id: 'warteschlange', label: 'Warteschlange', summary: 'Laufende Downloads, Wiederholungen und manuelle Adressen' },
-  { id: 'speicher', label: 'Speicher & Archiv', summary: 'Löschgrenzen, Google-Drive-Kontingent und Inaktivitäts-Archiv' },
-  { id: 'protokoll', label: 'Protokoll', summary: 'Lückenloses Verzeichnis aller Prüfungen, Hoster-Wechsel und Fehler' },
-  { id: 'einstellungen', label: 'Einstellungen', summary: 'Sondra-Verbindung, Windows-Autostart und Download-Vorgaben' },
-]
 
 const TAB_CLASS =
   'press relative shrink-0 whitespace-nowrap px-[12px] pb-[10px] pt-[8px] text-small transition-colors duration-[var(--dur-fast)]'
@@ -143,7 +137,7 @@ export function PanelTabs() {
           <span
             aria-hidden
             data-tabrule
-            className={`pointer-events-none absolute bottom-[-2px] left-0 h-[2px] w-[1px] origin-left bg-ink ${
+            className={`pointer-events-none absolute bottom-0 left-0 h-[3px] w-[1px] origin-left bg-accent ${
               rule.glide ? 'transition-transform duration-[var(--dur-slow)] ease-[var(--ease-settle)]' : ''
             }`}
             style={{ transform: `translateX(${rule.left}px) scaleX(${rule.width})` }}
@@ -151,6 +145,31 @@ export function PanelTabs() {
         ) : null}
       </div>
     </div>
+  )
+}
+
+const ON_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
+
+/** Öffnet die Schnellsuche; daneben steht das Kürzel, mit dem es ohne Maus geht. */
+function SearchButton() {
+  const ready = useAppStore((s) => s.ready && !s.authRequired)
+  if (!ready) return null
+  return (
+    <button
+      type="button"
+      data-open-search
+      onClick={() => window.dispatchEvent(new Event(OPEN_PALETTE_EVENT))}
+      title={`Schnellsuche (${ON_MAC ? '⌘K' : 'Strg+K'})`}
+      aria-label="Schnellsuche öffnen"
+      className="press flex h-[36px] min-w-[36px] shrink-0 items-center justify-center gap-[8px] rounded-nav text-small text-ink hover:bg-panel-soft sm:h-[34px] sm:px-[10px] lg:bg-panel-soft lg:hover:bg-panel-mid"
+    >
+      <svg viewBox="0 0 16 16" className="size-[15px]" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden>
+        <circle cx="7" cy="7" r="4.4" />
+        <path d="M10.4 10.4L14 14" />
+      </svg>
+      <span className="hidden lg:inline">Suchen</span>
+      <kbd className="value hidden rounded-[6px] bg-canvas px-[6px] py-[1px] text-micro text-prose lg:inline">{ON_MAC ? '⌘K' : 'Strg K'}</kbd>
+    </button>
   )
 }
 
@@ -164,18 +183,20 @@ export function Header({
   const drive = useAppStore((s) => s.drive)
   const checking = useAppStore((s) => s.checking)
   const checkNow = useAppStore((s) => s.checkNow)
-  const setPanel = useAppStore((s) => s.setPanel)
+  const openSettings = useAppStore((s) => s.openSettings)
 
   const driveConnected = Boolean(drive?.connected)
 
   return (
     <header className="sticky top-0 z-30 border-b-2 border-rule bg-canvas/95 backdrop-blur-md">
+      <div aria-hidden className="h-[3px] bg-accent" />
       <div className="shell flex items-center justify-between gap-[8px] pt-[10px] sm:gap-[16px] sm:pt-[12px]">
         <Logo />
-        <div className="flex min-w-0 items-center gap-[6px] sm:gap-[8px]">
+        <div className="flex min-w-0 items-center gap-[4px] sm:gap-[8px]">
+          <SearchButton />
           <button
             type="button"
-            onClick={() => setPanel('einstellungen')}
+            onClick={() => openSettings('verbindung')}
             title={
               driveConnected
                 ? `Google Drive verbunden${drive?.account?.email ? ` (${drive.account.email})` : ''}`

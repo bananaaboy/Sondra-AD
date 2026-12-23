@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useAppStore } from '../../state/appStore'
 import { episodeLabel, formatRelativeTime } from '../../lib/format'
 import { WEEKDAYS_LONG } from '../../lib/calendar'
@@ -11,6 +11,8 @@ import type {
   SeriesOverride,
   VideoFilePref,
 } from '../../types'
+import { PanelHead } from '../PageHead'
+import { ShapeMark, stateShape } from '../ShapeArt'
 import { Button, Card, Dialog, Field, SectionHead, Select, TextInput, Toggle } from '../ui/primitives'
 
 const STATUS_LABELS: Record<SavedLinkStatus, string> = {
@@ -21,23 +23,27 @@ const STATUS_LABELS: Record<SavedLinkStatus, string> = {
   dropped: 'Abgebrochen',
 }
 
+/** In Sondra ins Archiv gelegt: Sondra AD lässt die Serie dann in Ruhe. Nicht das Drive-Archiv unter „Speicher“. */
+const isArchived = (item: SavedLinkItem) => item.archive?.state === 'in'
+
 export function WatchlistPanel() {
   const config = useAppStore((s) => s.config)
   const drive = useAppStore((s) => s.drive)
   const checking = useAppStore((s) => s.checking)
   const merkItems = useAppStore((s) => s.merkItems)
   const episodeIndex = useAppStore((s) => s.episodeIndex)
-  const setPanel = useAppStore((s) => s.setPanel)
+  const merkFocus = useAppStore((s) => s.merkFocus)
 
   const syncMerkliste = useAppStore((s) => s.syncMerkliste)
   const checkNow = useAppStore((s) => s.checkNow)
   const upsertSeries = useAppStore((s) => s.upsertSeries)
   const removeSeries = useAppStore((s) => s.removeSeries)
   const setSeriesOverride = useAppStore((s) => s.setSeriesOverride)
+  const setSeriesArchived = useAppStore((s) => s.setSeriesArchived)
   const removeWatchHistory = useAppStore((s) => s.removeWatchHistory)
 
   const [search, setSearch] = useState('')
-  const [statusFilter, setStatusFilter] = useState<'all' | SavedLinkStatus>('all')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'archived' | SavedLinkStatus>('all')
   const [syncing, setSyncing] = useState(false)
   const [checkingId, setCheckingId] = useState<string | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -61,6 +67,18 @@ export function WatchlistPanel() {
   })
 
   const [overrideTarget, setOverrideTarget] = useState<SavedLinkItem | null>(null)
+
+  // Die Schnellsuche und der Kalender öffnen hier eine bestimmte Serie oder gleich das Formular.
+  useEffect(() => {
+    if (!merkFocus) return
+    if (merkFocus.query) {
+      setSearch(merkFocus.query)
+      setStatusFilter('all')
+    }
+    if (merkFocus.add) setAddOpen(true)
+    // Verbraucht: ein späterer Besuch der Merkliste beginnt wieder mit der ganzen Liste.
+    useAppStore.setState({ merkFocus: null })
+  }, [merkFocus])
 
   const countsBySeries = useMemo(() => {
     const map = new Map<string, { downloaded: number; archived: number }>()
@@ -105,17 +123,22 @@ export function WatchlistPanel() {
   if (!config) return null
 
   const filtered = merkItems.filter((item) => {
-    if (statusFilter !== 'all' && (item.status || 'watching') !== statusFilter) return false
+    if (statusFilter === 'archived') {
+      if (!isArchived(item)) return false
+    } else if (statusFilter !== 'all' && (item.status || 'watching') !== statusFilter) return false
     if (!search.trim()) return true
     const q = search.trim().toLowerCase()
     return item.title.toLowerCase().includes(q) || item.url.toLowerCase().includes(q)
   })
 
   const isSeriesAutoEnabled = (item: SavedLinkItem): boolean => {
+    if (isArchived(item)) return false
     const ov = config.seriesOverrides?.[item.id]
     if (ov && typeof ov.enabled === 'boolean') return ov.enabled
     return Boolean(item.url) && config.watchStatuses.includes(item.status || 'watching')
   }
+
+  const archivedCount = merkItems.filter(isArchived).length
 
   const openAddDialog = (existing?: SavedLinkItem) => {
     if (existing) {
@@ -177,35 +200,35 @@ export function WatchlistPanel() {
 
   return (
     <div className="flex flex-col gap-[24px]">
-      <div className="flex flex-col justify-between gap-[16px] sm:flex-row sm:items-end">
-        <div className="flex flex-col gap-[4px]">
-          <h2 className="display-md">Merkliste</h2>
-          <p className="max-w-[34em] text-small text-muted">
-            Gemeinsam mit Sondra über <span className="value">Sondra-Merkliste.sqlite</span> in Google Drive synchronisiert. Neue Staffeln und Episoden werden automatisch erkannt und geladen.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-[8px]">
-          <Button variant="quiet" size="sm" onClick={() => setPanel('kalender')}>
-            Kalender
-          </Button>
-          <Button variant="quiet" size="sm" onClick={() => setHistoryOpen(true)}>
-            {watchHistoryEntries.length > 0 ? `Verlauf (${watchHistoryEntries.length})` : 'Verlauf'}
-          </Button>
-          {drive?.connected ? (
-            <Button variant="quiet" size="sm" disabled={syncing} onClick={() => void handleSync()}>
-              {syncing ? 'Gleicht ab …' : 'Mit Drive abgleichen'}
+      <PanelHead
+        panel="merkliste"
+        line="Dieselbe Merkliste wie in Sondra. Erscheint zu einer dieser Serien eine neue Folge, lädt Sondra AD sie von selbst."
+        facts={[
+          { value: String(merkItems.length), label: merkItems.length === 1 ? 'Serie' : 'Serien' },
+          { value: String(merkItems.filter(isSeriesAutoEnabled).length), label: 'werden überwacht' },
+          ...(archivedCount > 0 ? [{ value: String(archivedCount), label: 'in Sondra archiviert' }] : []),
+        ]}
+        actions={
+          <>
+            <Button size="sm" onClick={() => openAddDialog()}>
+              Serie hinzufügen
             </Button>
-          ) : null}
-          <Button variant="quiet" size="sm" disabled={checking} onClick={() => void checkNow()}>
-            {checking ? 'Prüft …' : 'Alle prüfen'}
-          </Button>
-          <Button size="sm" onClick={() => openAddDialog()}>
-            Serie hinzufügen
-          </Button>
-        </div>
-      </div>
+            <Button variant="quiet" size="sm" disabled={checking} onClick={() => void checkNow()}>
+              {checking ? 'Prüft …' : 'Alle prüfen'}
+            </Button>
+            {drive?.connected ? (
+              <Button variant="quiet" size="sm" disabled={syncing} onClick={() => void handleSync()}>
+                {syncing ? 'Gleicht ab …' : 'Mit Drive abgleichen'}
+              </Button>
+            ) : null}
+            <Button variant="quiet" size="sm" onClick={() => setHistoryOpen(true)}>
+              {watchHistoryEntries.length > 0 ? `Verlauf (${watchHistoryEntries.length})` : 'Verlauf'}
+            </Button>
+          </>
+        }
+      />
 
-      <div className="flex flex-col justify-between gap-[12px] border-t-2 border-rule pt-[14px] sm:flex-row sm:items-center">
+      <div className="flex flex-col justify-between gap-[12px] sm:flex-row sm:items-center">
         <div className="flex flex-wrap gap-[6px]">
           {(
             [
@@ -214,6 +237,7 @@ export function WatchlistPanel() {
               ['later', 'Später'],
               ['done', 'Fertig'],
               ['paused', 'Pausiert'],
+              ...(archivedCount > 0 || statusFilter === 'archived' ? ([['archived', `Archiviert (${archivedCount})`]] as const) : []),
             ] as const
           ).map(([key, label]) => {
             const active = statusFilter === key
@@ -261,7 +285,7 @@ export function WatchlistPanel() {
           ) : null}
         </Card>
       ) : (
-        <ul className="rise-list flex flex-col">
+        <ul className="rise-list grid grid-cols-1 gap-x-[48px] min-[1900px]:grid-cols-2">
           {filtered.map((item) => {
             const autoOn = isSeriesAutoEnabled(item)
             const counts = countsBySeries.get(item.id) || { downloaded: 0, archived: 0 }
@@ -271,7 +295,7 @@ export function WatchlistPanel() {
             return (
               <li
                 key={item.id}
-                className="flex flex-col justify-between gap-[14px] border-t border-line py-[16px] first:border-t-0 lg:flex-row lg:items-center"
+                className="flex flex-col justify-between gap-[14px] border-t border-line py-[16px] lg:flex-row lg:items-center"
               >
                 <div className="flex min-w-0 items-start gap-[14px]">
                   {item.cover && !item.cover.startsWith('sondra:') ? (
@@ -289,9 +313,19 @@ export function WatchlistPanel() {
                   <div className="flex min-w-0 flex-col gap-[4px]">
                     <div className="flex flex-wrap items-center gap-[8px]">
                       <span className="text-body font-semibold text-ink">{item.title}</span>
-                      <span className="rounded-pill bg-panel-soft px-[8px] py-[2px] text-micro font-medium text-ink">
+                      <span className="inline-flex items-center gap-[6px] rounded-pill bg-panel-soft px-[8px] py-[2px] text-micro font-medium text-ink">
+                        <ShapeMark shape={stateShape(item.status || 'watching')} tint="bg-ink" className="size-[9px]" />
                         {STATUS_LABELS[item.status || 'watching']}
                       </span>
+                      {isArchived(item) ? (
+                        <span
+                          data-archived
+                          title="Sie haben diese Serie in Sondra archiviert. Sondra AD lädt deshalb nichts von ihr."
+                          className="rounded-pill px-[8px] py-[1px] text-micro font-medium text-ink ring-1 ring-inset ring-rule"
+                        >
+                          In Sondra archiviert
+                        </span>
+                      ) : null}
                       {ov ? (
                         <span className="rounded-pill bg-panel-mid px-[8px] py-[2px] text-micro font-medium text-ink">
                           Eigene Regel
@@ -320,16 +354,22 @@ export function WatchlistPanel() {
                 </div>
 
                 <div className="flex shrink-0 flex-wrap items-center gap-[10px]">
-                  <div className="w-[155px]">
-                    <Toggle
-                      label={autoOn ? 'Auto-Download an' : 'Auto-Download aus'}
-                      checked={autoOn}
-                      disabled={!item.url}
-                      onChange={(val) => void setSeriesOverride(item.id, { ...(ov || {}), enabled: val })}
-                    />
-                  </div>
+                  {isArchived(item) ? (
+                    <Button variant="quiet" size="sm" onClick={() => void setSeriesArchived(item.id, false)}>
+                      Aus dem Archiv holen
+                    </Button>
+                  ) : (
+                    <div className="w-[172px]">
+                      <Toggle
+                        label={autoOn ? 'Auto-Download an' : 'Auto-Download aus'}
+                        checked={autoOn}
+                        disabled={!item.url}
+                        onChange={(val) => void setSeriesOverride(item.id, { ...(ov || {}), enabled: val })}
+                      />
+                    </div>
+                  )}
 
-                  {item.url ? (
+                  {item.url && !isArchived(item) ? (
                     <Button
                       variant="quiet"
                       size="sm"
@@ -368,7 +408,7 @@ export function WatchlistPanel() {
               className="sm:col-span-2"
             >
               <TextInput
-                placeholder="https://aniworld.to/anime/stream/…"
+                placeholder="https://aniworld.to/anime/…"
                 value={formItem.url}
                 onChange={(e) => setFormItem({ ...formItem, url: e.target.value })}
                 autoFocus

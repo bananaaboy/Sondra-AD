@@ -54,9 +54,10 @@ Kein eigenes Konto, keine Werbung, kein Abo. Ihre Google-Anmeldung wird verschl�
 
 ```
 Laufende Produktpflege, neue Funktionen und Stabilitätsoptimierungen:
-- Neuer Kalender wie in Sondra Studio: Wochenansicht mit Sendetagen Ihrer Serien und eigenen Terminen samt Erinnerung – auch bei geschlossenem Fenster.
-- Folgen landen zuverlässig im bestehenden Serienordner: Ordnernamen werden genau wie in Sondra Studio gebildet, doppelt angelegte Ordner werden automatisch zusammengeführt.
-- Immer abspielbare Dateien: Folgen werden vor dem Hochladen geprüft und bei Bedarf verlustfrei in MP4 umgepackt; bereits hochgeladene, nicht abspielbare Folgen werden automatisch repariert.
+- Gleiche Farben wie Sondra Studio, mit eigenem Zeichen in Bernstein: So unterscheiden Sie beide Apps auf einen Blick.
+- Ein Kalender für beide Apps: Termine und Sendetage gleichen sich über Google Drive ab. In Sondra Studio archivierte Serien werden nicht mehr automatisch geladen.
+- Neue Gestaltung mit neu geordneten Einstellungen, voller Fensterbreite, Schnellsuche (Strg+K) und Festtagen.
+- Schnellerer Abgleich, und alle Angaben aus Sondra Studio bleiben in der gemeinsamen Merkliste erhalten.
 - Allgemeine Fehlerbehebungen und optimierte Ressourcennutzung.
 (Detaillierte Einblicke zu jeder Aktualisierung finden Sie jederzeit direkt in der App unter „Was ist neu“.)
 ```

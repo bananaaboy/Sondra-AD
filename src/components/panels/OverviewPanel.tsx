@@ -2,6 +2,9 @@ import { useEffect, useMemo, useState } from 'react'
 import { useAppStore } from '../../state/appStore'
 import { episodeLabel, formatBytes, formatEta, formatRelativeTime, formatSpeed } from '../../lib/format'
 import { Button, Card, Notice, Progress, RowMark, SectionHead, Stat } from '../ui/primitives'
+import { PanelHead } from '../PageHead'
+import { panelMeta } from '../panelMeta'
+import { TouchMark } from '../ShapeArt'
 import { itemsOn, merkItemsForCalendar, todayYmd } from '../../lib/calendar'
 
 export function OverviewPanel() {
@@ -19,6 +22,7 @@ export function OverviewPanel() {
   const checkNow = useAppStore((s) => s.checkNow)
   const toggleEngine = useAppStore((s) => s.toggleEngine)
   const setPanel = useAppStore((s) => s.setPanel)
+  const openSettings = useAppStore((s) => s.openSettings)
   const calendar = useAppStore((s) => s.calendar)
   // Wie die Kalender-Kachel auf der Startseite von Sondra.
   const todays = itemsOn(
@@ -97,6 +101,7 @@ export function OverviewPanel() {
   const archivedCount = Object.keys(episodeIndex.archived || {}).length
 
   const watchedSeriesCount = merkItems.filter((item) => {
+    if (item.archive?.state === 'in') return false
     const ov = config.seriesOverrides?.[item.id]
     if (ov && typeof ov.enabled === 'boolean') return ov.enabled
     return item.url && config.watchStatuses.includes(item.status || 'watching')
@@ -111,40 +116,41 @@ export function OverviewPanel() {
 
   return (
     <div className="flex flex-col gap-[28px]">
-      <Card tone="mint" className="flex flex-col justify-between gap-[20px] p-[20px] sm:flex-row sm:items-center sm:p-[24px]">
-        <div className="flex flex-col gap-[6px]">
-          <h2 className="display-md">
-            {checking
-              ? 'Merkliste wird auf neue Staffeln und Episoden geprüft'
-              : config.enabled
-                ? 'Bereit im Dauerbetrieb'
-                : 'Hintergrund-Überwachung ist pausiert'}
-          </h2>
-          <p className="max-w-[34em] text-body text-prose">
-            {drive?.connected
-              ? `Verbunden mit Google Drive${drive.account?.email ? ` (${drive.account.email})` : ''}. Neue Episoden landen direkt unter Sondra/Serien.`
-              : 'Verbinden Sie Google Drive oder übernehmen Sie Ihre lokale Sondra-Anmeldung, damit Merkliste und Serien automatisch synchron bleiben.'}
-          </p>
-          <p className="value text-small text-muted">
-            Letzte Prüfung: {formatRelativeTime(merkMeta.lastCheckAt, now)} · Nächster Lauf:{' '}
-            {config.enabled ? formatRelativeTime(merkMeta.nextCheckAt, now) : 'pausiert'} · Intervall: alle{' '}
-            {config.checkIntervalMinutes} Min.
-          </p>
-        </div>
-
-        <div className="flex shrink-0 flex-wrap items-center gap-[10px]">
-          {!drive?.connected ? (
-            <Button onClick={() => setPanel('einstellungen')}>Mit Sondra / Drive verbinden</Button>
-          ) : (
-            <Button disabled={checking} onClick={() => void checkNow()}>
-              {checking ? 'Prüfung läuft …' : 'Jetzt prüfen'}
+      <PanelHead
+        panel="uebersicht"
+        live
+        title={
+          checking
+            ? 'Merkliste wird auf neue Folgen geprüft'
+            : config.enabled
+              ? 'Bereit im Dauerbetrieb'
+              : 'Hintergrund-Überwachung ist pausiert'
+        }
+        line={
+          drive?.connected
+            ? `Verbunden mit Google Drive${drive.account?.email ? ` (${drive.account.email})` : ''}. Neue Folgen landen direkt unter Sondra/Serien.`
+            : 'Verbinden Sie Google Drive oder übernehmen Sie Ihre Sondra-Anmeldung, damit Merkliste und Serien automatisch gleich bleiben.'
+        }
+        facts={[
+          { value: formatRelativeTime(merkMeta.lastCheckAt, now), label: 'zuletzt geprüft' },
+          { value: config.enabled ? formatRelativeTime(merkMeta.nextCheckAt, now) : 'pausiert', label: 'nächste Prüfung' },
+          { value: `${config.checkIntervalMinutes} Min.`, label: 'Abstand' },
+        ]}
+        actions={
+          <>
+            {!drive?.connected ? (
+              <Button onClick={() => openSettings('verbindung')}>Mit Sondra / Drive verbinden</Button>
+            ) : (
+              <Button disabled={checking} onClick={() => void checkNow()}>
+                {checking ? 'Prüfung läuft …' : 'Jetzt prüfen'}
+              </Button>
+            )}
+            <Button variant="quiet" onClick={() => void toggleEngine()}>
+              {config.enabled ? 'Pausieren' : 'Fortsetzen'}
             </Button>
-          )}
-          <Button variant="quiet" onClick={() => void toggleEngine()}>
-            {config.enabled ? 'Pausieren' : 'Fortsetzen'}
-          </Button>
-        </div>
-      </Card>
+          </>
+        }
+      />
 
       {!drive?.connected && config.storageTarget !== 'local_only' && config.storageTarget !== 'webdav_only' ? (
         <Card tone="slate">
@@ -158,9 +164,14 @@ export function OverviewPanel() {
       <button
         type="button"
         onClick={() => setPanel('kalender')}
-        className="rise press flex min-w-0 items-center justify-between gap-[12px] rounded-card bg-panel-soft p-[14px] text-left ring-1 ring-inset ring-line transition-colors duration-[var(--dur-fast)] hover:bg-panel-mid"
+        className="rise press group flex min-w-0 items-center gap-[14px] rounded-card bg-panel-soft p-[14px] text-left transition-colors duration-[var(--dur-fast)] hover:bg-panel-mid"
       >
-        <span className="flex min-w-0 flex-col">
+        <TouchMark shape="cookie7" tint="bg-canvas">
+          <svg viewBox="0 0 24 24" className="size-[20px]" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+            {panelMeta('kalender').glyph}
+          </svg>
+        </TouchMark>
+        <span className="flex min-w-0 flex-1 flex-col">
           <span className="text-small font-semibold text-ink">Kalender</span>
           <span className="truncate text-small text-prose">{calendarLine}</span>
         </span>
@@ -169,7 +180,7 @@ export function OverviewPanel() {
         </span>
       </button>
 
-      <div className="grid grid-cols-1 gap-[28px] lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-x-[clamp(28px,3vw,56px)] gap-y-[28px] lg:grid-cols-2">
         <section className="flex flex-col">
           <SectionHead rule={false} className="border-t-2 border-rule pb-[8px] pt-[12px]">
             Kennzahlen

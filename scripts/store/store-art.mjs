@@ -15,8 +15,8 @@ const BARS = `
   <rect x="9.0" y="5.35" width="13.99" height="3.3" rx="1.65" />
   <rect x="7.73" y="9.85" width="20.95" height="3.3" rx="1.65" />
   <rect x="4.6" y="14.35" width="22.8" height="3.3" rx="1.65" />
-  <rect x="3.33" y="18.85" width="20.95" height="3.3" rx="1.65" />
-  <rect x="9.0" y="23.35" width="13.99" height="3.3" rx="1.65" />`
+  <rect x="3.33" y="18.85" width="20.95" height="3.3" rx="1.65" fill="#f0a13c" />
+  <rect x="9.0" y="23.35" width="13.99" height="3.3" rx="1.65" fill="#f0a13c" />`
 const icon = (size, { rounded = true } = {}) => `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="${size}" height="${size}">
   <rect width="32" height="32" rx="${rounded ? 7 : 0}" fill="#0f3e1c" />
@@ -38,7 +38,7 @@ body { font-family: 'Public Sans', sans-serif; color: #e4ede6; }
   radial-gradient(ellipse at 85% 90%, rgba(38, 120, 66, 0.35), transparent 60%),
   linear-gradient(160deg, #0f3e1c 0%, #0a1a10 55%, #0a110d 100%); }
 .word { font-family: 'Cormorant', serif; font-weight: 500; letter-spacing: -0.01em; color: #ffffff; }
-.ad { font-family: 'Public Sans'; font-weight: 700; background: #a6ecb9; color: #04100a; border-radius: 999px; }
+.ad { font-family: 'Public Sans'; font-weight: 700; background: #f0b35e; color: #221300; border-radius: 999px; }
 ${extraCss}
 </style></head><body><div class="bg"></div>${body}</body></html>`
 

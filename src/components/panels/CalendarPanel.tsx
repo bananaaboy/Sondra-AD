@@ -5,7 +5,7 @@
  *
  * Sieben Spalten am Rechner, eine Liste von Tagen auf dem Handy – dieselben Einträge,
  * derselbe Klick: ein Tag öffnet einen neuen Eintrag, ein Eintrag öffnet sich selbst.
- * Gespeichert und erinnert wird vom Hintergrunddienst von Sondra AD.
+ * Gespeichert, mit Sondra über Google Drive abgeglichen und erinnert wird vom Hintergrunddienst.
  */
 
 import { useEffect, useMemo, useState } from 'react'
@@ -30,6 +30,7 @@ import {
 } from '../../lib/calendar'
 import { useAppStore } from '../../state/appStore'
 import type { SavedLinkItem } from '../../types'
+import { PanelHead } from '../PageHead'
 import { Button, Dialog, Field, Select, TextInput } from '../ui/primitives'
 
 type CalendarSeries = SavedLinkItem & { airing?: Airing }
@@ -358,7 +359,9 @@ function EntryDialog({ draft, onClose, series, onOpenSeries }: { draft: Draft | 
 export function CalendarPanel() {
   const calendar = useAppStore((state) => state.calendar)
   const merkItems = useAppStore((state) => state.merkItems)
-  const setPanel = useAppStore((state) => state.setPanel)
+  const openMerkliste = useAppStore((state) => state.openMerkliste)
+  const openSettings = useAppStore((state) => state.openSettings)
+  const connected = useAppStore((state) => Boolean(state.drive?.connected))
   const events = calendar.events
   const list = useMemo<CalendarSeries[]>(
     () => merkItems.map((item) => (calendar.airing[item.id] ? { ...item, airing: calendar.airing[item.id] } : item)),
@@ -386,34 +389,32 @@ export function CalendarPanel() {
     const event = events.find((entry) => entry.id === item.id) as CalEvent | undefined
     if (event) setDraft({ mode: 'event', id: event.id, title: event.title, date: event.date, time: event.time ?? '', endTime: event.endTime ?? '', repeat: event.repeat, remind: remindValue(event.remind), note: event.note ?? '' })
   }
-  const openSeries = (_id: string) => {
-    setPanel('merkliste')
-  }
+  const openSeries = (id: string) => openMerkliste({ query: byId.get(id)?.title })
 
   return (
     <div className="flex flex-col gap-[20px]">
-      <header className="flex flex-wrap items-center justify-between gap-x-[16px] gap-y-[10px]">
-        <div className="flex min-w-0 flex-col gap-[2px]">
-          <h2 className="m-0 text-subheading font-semibold text-ink">Kalender</h2>
-          <p className="m-0 text-small text-prose" aria-live="polite">
-            {weekLabel(start)}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-[8px]">
-          <Button size="sm" variant="quiet" aria-label="Eine Woche zurück" onClick={() => setStart(addDays(start, -7))}>
-            ‹
-          </Button>
-          <Button size="sm" variant="quiet" disabled={isThisWeek} onClick={() => setStart(weekStart(today))}>
-            Heute
-          </Button>
-          <Button size="sm" variant="quiet" aria-label="Eine Woche weiter" onClick={() => setStart(addDays(start, 7))}>
-            ›
-          </Button>
-          <Button size="sm" onClick={() => addOn(isThisWeek ? today : start)}>
-            Eintrag
-          </Button>
-        </div>
-      </header>
+      <PanelHead
+        panel="kalender"
+        live
+        line={weekLabel(start)}
+        facts={[{ value: String(total), label: total === 1 ? 'Eintrag in dieser Woche' : 'Einträge in dieser Woche' }]}
+        actions={
+          <>
+            <Button size="sm" variant="quiet" aria-label="Eine Woche zurück" onClick={() => setStart(addDays(start, -7))}>
+              ‹
+            </Button>
+            <Button size="sm" variant="quiet" disabled={isThisWeek} onClick={() => setStart(weekStart(today))}>
+              Heute
+            </Button>
+            <Button size="sm" variant="quiet" aria-label="Eine Woche weiter" onClick={() => setStart(addDays(start, 7))}>
+              ›
+            </Button>
+            <Button size="sm" onClick={() => addOn(isThisWeek ? today : start)}>
+              Eintrag
+            </Button>
+          </>
+        }
+      />
 
       {/* On a desk seven columns, on a phone one list of days. */}
       <div className="grid grid-cols-1 gap-x-[12px] gap-y-[4px] md:grid-cols-7">
@@ -468,11 +469,14 @@ export function CalendarPanel() {
 
       <footer className="flex flex-col gap-[6px] border-t border-line pt-[12px]">
         <p className="m-0 max-w-[34em] text-small leading-[1.5] text-muted">
-          Erinnerungen kommen, solange Sondra AD läuft — auch mit geschlossenem Fenster. Ihre Einträge liegen in Sondra AD auf diesem Gerät und werden nicht mit anderen Geräten abgeglichen.
+          Erinnerungen kommen, solange Sondra AD läuft, auch mit geschlossenem Fenster.{' '}
+          {connected
+            ? 'Es ist derselbe Kalender wie in Sondra: Termine und Sendetage gleichen sich über Google Drive in beide Richtungen ab.'
+            : 'Ihre Einträge liegen auf diesem Gerät. Mit Google Drive ist es derselbe Kalender wie in Sondra.'}
         </p>
         <button
           type="button"
-          onClick={() => setPanel('einstellungen')}
+          onClick={() => openSettings('meldungen')}
           className="press self-start rounded-nav text-small text-ink underline decoration-rule underline-offset-[3px] hover:decoration-ink"
         >
           Benachrichtigungen aufs Handy einrichten

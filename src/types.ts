@@ -1,3 +1,5 @@
+import type { Airing } from './lib/calendar'
+
 export type SavedLinkStatus = 'watching' | 'later' | 'paused' | 'done' | 'dropped'
 export type AniworldLanguagePref = 'auto' | 'ger_sub' | 'ger_dub' | 'eng_sub'
 export type AudioOutputFormat = 'original' | 'mp3' | 'wav' | 'm4a' | 'flac' | 'opus'
@@ -48,9 +50,22 @@ export interface SavedLinkItem {
   tags?: string[]
   history?: WatchHistoryEntry[]
   onlineAvailable?: OnlineAvailableInfo
+  /** Sendeplatz und Archiv-Markierung, wie Sondra sie in der gemeinsamen Merkliste führt. */
+  airing?: Airing
+  archive?: { state: 'in' | 'out'; at: number }
 }
 
 export type PanelId = 'uebersicht' | 'merkliste' | 'kalender' | 'warteschlange' | 'speicher' | 'protokoll' | 'einstellungen'
+
+export type SettingsPart =
+  | 'verbindung'
+  | 'downloads'
+  | 'betrieb'
+  | 'zeitplan'
+  | 'meldungen'
+  | 'darstellung'
+  | 'erweitert'
+  | 'ueber'
 
 export type StorageTarget =
   | 'drive_only'
@@ -151,6 +166,8 @@ export interface AdConfig {
 
   deviceName: string
   registerInSondraDevices: boolean
+  /** Eigene Downloads in Sondras Jahresrückblick mitzählen. */
+  countInWrapped: boolean
   googleClientId: string
   googleClientSecret: string
   desktopNotifications: boolean

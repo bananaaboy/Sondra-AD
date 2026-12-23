@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { apiCall, useAppStore } from '../../state/appStore'
 import { episodeLabel, formatBytes } from '../../lib/format'
 import type { InactivityAction } from '../../types'
+import { PanelHead } from '../PageHead'
 import { Button, Card, Field, Notice, SectionHead, Select, Stat, TextInput, Toggle } from '../ui/primitives'
 
 interface CleanupPreview {
@@ -168,17 +169,24 @@ export function StorageArchivePanel() {
 
   return (
     <div className="flex flex-col gap-[32px]">
-      <div className="flex flex-col justify-between gap-[16px] sm:flex-row sm:items-end">
-        <div className="flex flex-col gap-[4px]">
-          <h2 className="display-md">Speicher & Archiv</h2>
-          <p className="max-w-[34em] text-small text-muted">
-            Legen Sie genau fest, ab welcher Belegung alte gesehene Episoden automatisch gelöscht werden und was mit lange ungenutzten Serien geschieht.
-          </p>
-        </div>
-        <Button variant="quiet" size="sm" disabled={loadingStorage} onClick={() => void refreshStorage()}>
-          {loadingStorage ? 'Misst Speicher …' : 'Speicher neu messen'}
-        </Button>
-      </div>
+      <PanelHead
+        panel="speicher"
+        line="Ab welcher Belegung gesehene Folgen gelöscht werden und was mit lange ungenutzten Serien geschieht. Galerie und „Lesen“ von Sondra bleiben dabei unberührt."
+        facts={
+          d
+            ? [
+                { value: formatBytes(d.seriesBytes), label: 'Serien' },
+                { value: formatBytes(d.archiveBytes), label: 'Archiv' },
+                { value: d.freeBytes !== null ? formatBytes(d.freeBytes) : 'unbegrenzt', label: 'frei in Drive' },
+              ]
+            : undefined
+        }
+        actions={
+          <Button variant="quiet" size="sm" disabled={loadingStorage} onClick={() => void refreshStorage()}>
+            {loadingStorage ? 'Misst Speicher …' : 'Speicher neu messen'}
+          </Button>
+        }
+      />
 
       {statusNote ? <Notice tone="info">{statusNote}</Notice> : null}
 
@@ -210,7 +218,7 @@ export function StorageArchivePanel() {
                 note={`${d.archiveFiles} archivierte Dateien`}
               />
               <Stat
-                label="Sondra-Dateien im Drive-Papierkorb"
+                label="Serienfolgen im Drive-Papierkorb"
                 value={formatBytes(d.sondraTrashBytes)}
                 note={`${d.sondraTrashFiles} Dateien (belegen weiterhin Kontingent bis zur Leerung)`}
               />

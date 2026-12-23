@@ -15,6 +15,12 @@
   --color-line: #cbd7cf;
   --color-rule: #a7bca9;
   --color-faint: #799081;
+  /* Bernstein: die eine Farbe, die Sondra nicht hat. Alles andere ist dieselbe Palette, damit beide Apps zusammen-
+     gehören; am Bernstein erkennt man Sondra AD (Streifen oben, „AD“, aktiver Reiter, Kern der Formen, Logo).
+     Nie für Knöpfe oder Warnungen: gehandelt wird in beiden Apps in derselben Tinte. */
+  --color-accent: #b45309;
+  --color-on-accent: #ffffff;
+  --color-accent-soft: #f7e7cf;
 
   --color-stage: #15181a;
   --color-stage-soft: #1d2124;
@@ -73,6 +79,9 @@
     --color-line: #4a5e50;
     --color-rule: #5d7364;
     --color-faint: #8ba191;
+    --color-accent: #f0b35e;
+    --color-on-accent: #221300;
+    --color-accent-soft: #33260f;
     --color-stage: #0d1011;
     --color-stage-soft: #161a1c;
     --color-stage-line: #515a5d;
@@ -99,6 +108,9 @@
   --color-line: #4a5e50;
   --color-rule: #5d7364;
   --color-faint: #8ba191;
+  --color-accent: #f0b35e;
+  --color-on-accent: #221300;
+  --color-accent-soft: #33260f;
   --color-stage: #0d1011;
   --color-stage-soft: #161a1c;
   --color-stage-line: #515a5d;
@@ -112,6 +124,13 @@
   color-scheme: light;
   accent-color: var(--color-ink);
   caret-color: var(--color-ink);
+  scrollbar-color: color-mix(in srgb, var(--color-ink) 35%, transparent) transparent;
+  scrollbar-width: thin;
+  --edge-top: env(safe-area-inset-top, 0px);
+  --edge-right: env(safe-area-inset-right, 0px);
+  --edge-bottom: env(safe-area-inset-bottom, 0px);
+  --edge-left: env(safe-area-inset-left, 0px);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 :root[data-theme='light'] {
@@ -130,10 +149,13 @@
   --color-line: #cbd7cf;
   --color-rule: #a7bca9;
   --color-faint: #799081;
+  --color-accent: #b45309;
+  --color-on-accent: #ffffff;
+  --color-accent-soft: #f7e7cf;
 }
 
 html {
-  scroll-behavior: smooth;
+  touch-action: manipulation;
 }
 
 body {
@@ -148,9 +170,6 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto;
-  }
   *,
   *::before,
   *::after {
@@ -160,20 +179,23 @@ body {
   }
 }
 
+/* Die Seite ist so breit wie das Fenster, wie in Sondra: nur ein Rand, der mitwächst. Lesbar bleibt sie durch die
+   Regel darunter – Fliesstext endet bei 34em, wo immer er steht. */
 @utility shell {
   margin-inline: auto;
   width: 100%;
-  max-width: 1280px;
-  padding-inline: 21px;
+  max-width: none;
+  padding-inline: clamp(16px, 2.5vw, 48px);
+}
 
-  @media (min-width: 1600px) {
-    max-width: 1440px;
+@layer base {
+  :where(.shell) :where(p, dd) {
+    max-width: 34em;
   }
-  @media (min-width: 1920px) {
-    max-width: 1680px;
-  }
-  @media (min-width: 2400px) {
-    max-width: 1840px;
+  a,
+  .underline {
+    text-underline-offset: 0.18em;
+    text-decoration-thickness: from-font;
   }
 }
 
@@ -472,4 +494,146 @@ dialog[open]::backdrop {
   .press:active:not(:disabled) {
     transform: none;
   }
+}
+
+[role='radiogroup'].rounded-nav > button {
+  border-radius: 7px;
+}
+
+/* Heller und dunkler Modus gehen ineinander über, wo der Browser es kann. */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: var(--dur-base);
+  animation-timing-function: var(--ease-out);
+}
+
+/* --- Formen (aus Sondra, lib/shapes.ts) ------------------------------------ */
+.shape-morph {
+  transition:
+    clip-path 420ms var(--ease-spring),
+    transform 360ms var(--ease-spring),
+    scale 360ms var(--ease-spring),
+    rotate 420ms var(--ease-spring),
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+@keyframes shape-in {
+  from {
+    opacity: 0;
+    scale: 0.6;
+  }
+}
+.shape-in {
+  animation: shape-in 320ms var(--ease-out) backwards;
+}
+
+@keyframes part-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+.part-in {
+  animation: part-in 200ms var(--ease-out) backwards;
+}
+
+@utility cv-release {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}
+
+/* --- Festtage (components/Festtage.tsx, aus Sondra) ------------------------- */
+.snow-sky,
+.fest-sky {
+  contain: strict;
+  --snow-k: 0.3;
+  --fest-k: 0.72;
+  --fest-gold: #b8841e;
+  --fest-red: #b92b27;
+  --fest-orange: #c85e16;
+  --fest-blush: #c95d74;
+  --fest-pine: #1d5e35;
+  --fest-ghost: #5a7062;
+  --fest-bat: #25332b;
+  --fest-bunny: #8a735c;
+  --fest-egg-a: #3f8463;
+  --fest-egg-b: #c78338;
+}
+:root[data-theme='dark'] .snow-sky,
+:root[data-theme='dark'] .fest-sky {
+  --snow-k: 0.55;
+  --fest-k: 0.85;
+  --fest-gold: #f2c66d;
+  --fest-red: #ef6b63;
+  --fest-orange: #f2934b;
+  --fest-blush: #f094a8;
+  --fest-pine: #78c790;
+  --fest-ghost: #cfe0d5;
+  --fest-bat: #b8cdbf;
+  --fest-bunny: #d9c7b2;
+  --fest-egg-a: #7cc6a3;
+  --fest-egg-b: #e6b267;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .snow-sky,
+  :root:not([data-theme='light']) .fest-sky {
+    --snow-k: 0.55;
+    --fest-k: 0.85;
+    --fest-gold: #f2c66d;
+    --fest-red: #ef6b63;
+    --fest-orange: #f2934b;
+    --fest-blush: #f094a8;
+    --fest-pine: #78c790;
+    --fest-ghost: #cfe0d5;
+    --fest-bat: #b8cdbf;
+    --fest-bunny: #d9c7b2;
+    --fest-egg-a: #7cc6a3;
+    --fest-egg-b: #e6b267;
+  }
+}
+.snow-fall {
+  position: absolute;
+  top: 0;
+  transform: translate3d(0, -30px, 0);
+}
+.snow-flake {
+  display: block;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: calc(var(--snow-a) * var(--snow-k));
+}
+.fest-decor {
+  position: absolute;
+  line-height: 0;
+  opacity: calc(var(--fest-a, 0.58) * var(--fest-k));
+}
+.fest-actor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  line-height: 0;
+  opacity: 0;
+}
+.fest-tint {
+  display: block;
+  opacity: calc(var(--fest-a, 0.65) * var(--fest-k));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shape-morph {
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
+  }
+  .part-in,
+  .shape-in {
+    animation: none;
+  }
+}
+
+/* In den Einstellungen trennen schon die Gruppen: das einzelne Feld braucht dort keine eigene Linie. */
+[data-settings-part] [data-field] {
+  border-top-width: 0;
+  padding-top: 0;
 }

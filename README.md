@@ -6,7 +6,7 @@ Vite 7 · React 19 · TypeScript · Tailwind v4 · zustand · SQLite 3 · Electr
 
 ## Überblick
 
-Sondra AD verbindet sich mit demselben `Sondra`-Ordner in Google Drive (`drive.file`), liest und synchronisiert `Sondra/Merkliste/Sondra-Merkliste.sqlite`, erkennt neu erschienene Staffeln und Episoden automatisch und lädt sie im Hintergrund herunter. Geladene Folgen landen fertig benannt und mit den passenden `appProperties` (`sondraSerie`, `sondraStaffel`, `sondraFolge`) direkt unter `Sondra/Serien/<Titel>/Staffel <n>/`, sodass sie in Sondra auf jedem Gerät sofort zum Abspielen bereitstehen.
+Sondra AD verbindet sich mit demselben `Sondra`-Ordner in Google Drive (`drive.file`), liest und synchronisiert `Sondra/Merkliste/Sondra-Merkliste.sqlite`, erkennt neu erschienene Staffeln und Episoden automatisch und lädt sie im Hintergrund herunter. Serien, die Sie in Sondra archiviert haben, bleiben dabei außen vor. Geladene Folgen landen fertig benannt und mit den passenden `appProperties` (`sondraSerie`, `sondraStaffel`, `sondraFolge`) direkt unter `Sondra/Serien/<Titel>/Staffel <n>/`, sodass sie in Sondra auf jedem Gerät sofort zum Abspielen bereitstehen.
 
 | Reiter | Aufgabe |
 |---|---|
@@ -16,13 +16,27 @@ Sondra AD verbindet sich mit demselben `Sondra`-Ordner in Google Drive (`drive.f
 | **Warteschlange** | Laufende Downloads und Resumable-Uploads, Hoster-Wechsel, Sprach-Warteliste, Wiederholungszähler, Pause, Sofort-Wiederholung und manueller Link-Einwurf |
 | **Speicher & Archiv** | Grenzwerte für Google Drive und lokale Datenträger, automatisches Löschen gesehener Folgen, Inaktivitäts-Regeln, Archiv-Verwaltung und Wiederherstellung |
 | **Protokoll** | Durchsuchbares Ereignisprotokoll (`logs.jsonl`) für Downloads, Hoster-Fallbacks, Fehlversuche, Synchronisation, Speicherbereinigung und Archivierung |
-| **Einstellungen** | Verbindung mit Sondra und Google Drive, Qualitäts- und Sprach-Grundeinstellungen, Hoster-Reihenfolge, Windows-Autostart, Benachrichtigungen und Server-Zugang |
+| **Einstellungen** | Acht Teile: Verbindung, Downloads, Dauerbetrieb, Zeitplan, Meldungen, Darstellung (hell oder dunkel, Festtage), Erweitert und Über Sondra AD |
+
+`Strg+K` öffnet die Schnellsuche über Serien, Warteschlange, Kalender, Bereiche und Einstellungen; eine eingefügte Adresse lässt sich dort direkt einreihen.
+
+Farben und Formen sind dieselben wie in Sondra. Nur Sondra AD trägt Bernstein (`--color-accent` in `src/styles/theme.css`): in den beiden unteren Balken des Logos, im „AD“, im Streifen am oberen Rand und unter dem offenen Reiter. Die Symbole erzeugt `node scripts/icons.mjs`.
+
+### Was Sondra und Sondra AD teilen
+
+| Datei oder Ordner in `Sondra/` | Umgang |
+|---|---|
+| `Merkliste/Sondra-Merkliste.sqlite` | Lesen und Schreiben. „Lesen“, Archiv-Markierungen, Sendetage und alles, was Sondra AD nicht kennt, bleiben beim Zurückschreiben erhalten |
+| Kalender | Eigene Termine in beide Richtungen; Sendetage stehen in der Merkliste |
+| Tagebuch für Sondra Wrapped | Eigene Downloads werden ergänzt, abschaltbar unter **Einstellungen → Verbindung** |
+| `Serien/`, `Archiv/`, `Geräte/` | Eigene Ordner von Sondra AD, mehrere werden auf einmal gelesen |
+| `Lesen/`, `Galerie/` | Werden nicht gelesen und auch im Papierkorb nicht angefasst |
 
 ## Verbindung mit Sondra & Google Drive
 
 Sondra AD unterstützt drei Wege zur Anmeldung, damit sowohl lokale Windows-Rechner als auch entfernte Server ohne Bildschirm unkompliziert eingerichtet werden können:
 
-1. **Übernahme aus einer lokalen Sondra-App:** Erkennt eine bestehende Installation unter `%APPDATA%\Sondra` automatisch und übernimmt Google-Drive-Anmeldung, `Sondra-Merkliste.sqlite`, Cookie-Quelle, Netzwerkadapter sowie vorhandene `yt-dlp`- und `ffmpeg`-Werkzeuge mit einem Klick.
+1. **Übernahme aus einer lokalen Sondra-App:** Erkennt eine bestehende Installation unter `%APPDATA%\Sondra` automatisch und übernimmt Google-Drive-Anmeldung, Merkliste (`Sondra.sqlite`), Cookie-Quelle, Netzwerkadapter sowie vorhandene `yt-dlp`- und `ffmpeg`-Werkzeuge mit einem Klick. Ist in Sondra eine PIN gesetzt, ist die Merkliste verschlüsselt; Sondra AD sagt das und nennt den Weg über Google Drive.
 2. **Direkte Anmeldung im Browser:** Öffnet den OAuth-PKCE-Ablauf lokal und speichert den Schlüssel verschlüsselt über die Betriebssystem-Schlüsselverwaltung.
 3. **Mit anderem Gerät koppeln (`SONDRA-AD-PAIR-1.`):** Exportiert Anmeldung, Cookies und Grundeinstellungen auf dem Hauptrechner mit Passwort (PBKDF2-SHA256 + AES-256-GCM) zur direkten Übernahme auf einem Server oder zweiten Laptop — ganz ohne Browser auf dem Zielgerät.
 
@@ -41,7 +55,7 @@ Zusätzlich trägt sich Sondra AD mit einem ECDSA-P-256-signierten Geräteeintra
 Unter **Speicher & Archiv** lässt sich genau festlegen, ab wann Sondra AD Platz schafft:
 
 - **Speicher-Grenzwerte:** Maximalbelegung des `Sondra`-Ordners in Google Drive (GB), minimal freizuhaltender Google-Drive-Speicher (GB) sowie minimaler lokaler Freispeicher (GB).
-- **Lösch-Reihenfolge:** Zuerst wird der Papierkorb geleert, danach werden bereits als `gesehen` markierte Episoden ab der ältesten gelöscht (wobei pro Serie eine einstellbare Anzahl zuletzt gesehener Folgen erhalten bleibt). Ungesehene Episoden bleiben geschützt. Eine Vorschau zeigt vorab alle betroffenen Dateien.
+- **Lösch-Reihenfolge:** Zuerst werden Serienfolgen im Drive-Papierkorb endgültig gelöscht (nie Bilder der Galerie oder Kapitel), danach werden bereits als `gesehen` markierte Episoden ab der ältesten gelöscht (wobei pro Serie eine einstellbare Anzahl zuletzt gesehener Folgen erhalten bleibt). Ungesehene Episoden bleiben geschützt. Eine Vorschau zeigt vorab alle betroffenen Dateien.
 - **Lange nicht genutzt:** Serien ohne Aktivität seit `X` Tagen (gemessen an `lastOpenedAt`, Schau-Historie und Dateiänderungsdatum) können automatisch nach `Sondra/Archiv/<Titel>/Staffel <n>/` verschoben, mit FFmpeg platzsparend auf `720p` oder `480p` verkleinert, aus Google Drive auf eine lokale Festplatte ausgelagert, für weitere Auto-Downloads pausiert oder nach einer zweiten Frist endgültig entfernt werden. Archivierte Folgen lassen sich jederzeit mit einem Klick nach `Sondra/Serien/` zurücklegen.
 
 ## Installation, Microsoft Store & Website

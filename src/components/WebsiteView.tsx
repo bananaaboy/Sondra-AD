@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, MouseEvent, ReactNode } from 'react'
+import type { ShapeName } from '../lib/shapes'
 import type { ThemeChoice } from '../lib/theme'
 import {
   MICROSOFT_STORE,
@@ -14,6 +15,8 @@ import {
 } from '../lib/downloads'
 import { Logo } from './AppShell'
 import { APP_VERSION, openWhatsNew, WhatsNewDialog } from './WhatsNew'
+import { PageHead } from './PageHead'
+import { ShapeArt } from './ShapeArt'
 import { ThemeToggle } from './ThemeToggle'
 import { Card, Notice } from './ui/primitives'
 
@@ -27,6 +30,18 @@ const SITE_TABS: { id: SiteTab; label: string; hash: string }[] = [
 ]
 
 const TAB_ORDER: SiteTab[] = ['downloads', 'datenschutz', 'lizenzen', 'einrichtung']
+
+/** Jede Seite hat ihre Formen und ihr Zeichen, wie die Bereiche der App. */
+const SITE_ART: Record<SiteTab, { shapes: [ShapeName, ShapeName, ShapeName]; glyph: ReactNode }> = {
+  downloads: { shapes: ['flower', 'cookie9', 'clover'], glyph: <path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14" /> },
+  datenschutz: { shapes: ['squircle', 'gem', 'cookie5'], glyph: <path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5M7 10.5h10v9H7z" /> },
+  lizenzen: { shapes: ['cookie5', 'clover', 'cookie7'], glyph: <path d="M7 4h7l4 4v12H7zM14 4v4h4M10 12.5h5M10 16h5" /> },
+  einrichtung: { shapes: ['cookie7', 'squircle', 'cookie4'], glyph: <path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 4.8v4.4M9 14.8v4.4" /> },
+}
+
+function SiteHead({ tab, title, line }: { tab: SiteTab; title: string; line: ReactNode }) {
+  return <PageHead art={<ShapeArt {...SITE_ART[tab]} onTint />} title={title} line={line} />
+}
 
 function siteTabFromHash(hash: string): SiteTab {
   const clean = hash.replace(/^#/, '').trim().toLowerCase()
@@ -108,7 +123,7 @@ function Bars() {
     <svg
       viewBox="0 0 32 32"
       aria-hidden
-      className="pointer-events-none absolute -bottom-[10%] -right-[34%] h-[110%] w-auto fill-current opacity-[0.06] transition-transform duration-[420ms] ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:-translate-x-[12px]"
+      className="pointer-events-none absolute -bottom-[10%] -right-[34%] h-[110%] w-auto fill-current opacity-[0.07] sm:opacity-[0.12] transition-transform duration-[420ms] ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:-translate-x-[12px]"
     >
       {bars.map(([x, y, w], index) => (
         <rect
@@ -118,7 +133,7 @@ function Bars() {
           width={w}
           height="3.3"
           rx="1.65"
-          className="bar-in"
+          className={`bar-in ${index > 2 ? 'fill-accent' : ''}`}
           style={{ ['--delay' as string]: `${120 + index * 70}ms` }}
         />
       ))}
@@ -234,7 +249,7 @@ function DefenderDialog({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Schliessen"
+            aria-label="Schließen"
             className="press -mr-[8px] -mt-[4px] flex h-[36px] w-[36px] shrink-0 items-center justify-center rounded-pill text-muted hover:bg-panel-soft hover:text-ink"
           >
             <svg viewBox="0 0 16 16" className="h-[16px] w-[16px]" fill="none" aria-hidden>
@@ -383,6 +398,7 @@ export function WebsiteView({
   return (
     <div className="flex min-h-screen flex-col bg-canvas text-prose">
       <header className="sticky top-0 z-30 border-b-2 border-rule bg-canvas/95 backdrop-blur-md">
+        <div aria-hidden className="h-[3px] bg-accent" />
         <div className="shell flex items-center justify-between gap-[8px] pt-[10px] sm:gap-[16px] sm:pt-[12px]">
           <Logo onClick={() => selectTab('downloads')} />
           <div className="flex items-center gap-[8px]">
@@ -422,7 +438,7 @@ export function WebsiteView({
               {rule ? (
                 <span
                   aria-hidden
-                  className={`pointer-events-none absolute bottom-[-2px] left-0 h-[2px] w-[1px] origin-left bg-ink ${
+                  className={`pointer-events-none absolute bottom-0 left-0 h-[3px] w-[1px] origin-left bg-accent ${
                     rule.glide ? 'transition-transform duration-[var(--dur-slow)] ease-[var(--ease-settle)]' : ''
                   }`}
                   style={{ transform: `translateX(${rule.left}px) scaleX(${rule.width})` }}
@@ -433,7 +449,7 @@ export function WebsiteView({
         </nav>
       </header>
 
-      <main className="shell flex-1 pt-[28px] sm:pt-[36px]">
+      <main className="shell flex-1 pt-[18px] sm:pt-[24px]">
         <div
           key={tab}
           style={{ '--enter-x': `${enterDir}px` } as CSSProperties}
@@ -441,14 +457,17 @@ export function WebsiteView({
         >
           {tab === 'downloads' ? (
             <>
-              <div className="flex flex-col gap-[10px]">
-                <h2 className="display-md">Sondra AD für Windows</h2>
-                <p className="max-w-[68ch] text-body text-muted">
-                  Automatischer Hintergrund-Downloader für die Sondra-Merkliste. Läuft unterbrechungsfrei als
-                  Windows-App im System-Tray mit Windows-Autostart und Standby-Schutz — erhältlich für den Microsoft
-                  Store und direkt als <span className="value text-ink">.exe</span>.
-                </p>
-              </div>
+              <SiteHead
+                tab="downloads"
+                title="Sondra AD für Windows"
+                line={
+                  <>
+                    Der Helfer zu Sondra: läuft im Hintergrund, erkennt neue Folgen Ihrer Merkliste und lädt sie von selbst.
+                    Als App im System-Tray mit Windows-Autostart, für den Microsoft Store und direkt als{' '}
+                    <span className="value text-ink">.exe</span>.
+                  </>
+                }
+              />
 
               <div className="grid grid-cols-1 gap-[14px] md:grid-cols-[1.35fr_1fr]">
                 <MainWay
@@ -604,13 +623,11 @@ export function WebsiteView({
 
           {tab === 'datenschutz' ? (
             <div className="flex max-w-[74ch] flex-col gap-[24px]">
-              <div className="flex flex-col gap-[8px]">
-                <h2 className="display-md">Datenschutz</h2>
-                <p className="text-body text-muted">
-                  Sondra AD arbeitet lokal auf Ihrem eigenen Gerät — ohne Telemetrie, ohne Werbe- oder Analyse-Tracker
-                  und ohne eigenes Nutzerkonto.
-                </p>
-              </div>
+              <SiteHead
+                tab="datenschutz"
+                title="Datenschutz"
+                line="Sondra AD arbeitet auf Ihrem eigenen Gerät, ohne Telemetrie, ohne Werbe- oder Analyse-Tracker und ohne eigenes Nutzerkonto."
+              />
 
               <Notice tone="info">
                 Diese Website lädt keinerlei externe Schriften, Skripte oder Analyse-Dienste. Es werden keine Cookies zu
@@ -646,8 +663,9 @@ export function WebsiteView({
                   Sofern Sie Google Drive verbinden, fordert Sondra AD ausschließlich den eingeschränkten
                   Berechtigungsumfang <span className="value">https://www.googleapis.com/auth/drive.file</span> an.
                   Damit kann die Anwendung nur Dateien und Ordner sehen und verwalten, die von Sondra oder Sondra AD
-                  selbst im Ordner <span className="value">Sondra</span> Ihres Google Drive angelegt wurden (Merkliste,
-                  Serien, Archiv und Geräte-Eintrag). Auf Ihre übrigen privaten Dateien in Google Drive hat Sondra AD
+                  selbst im Ordner <span className="value">Sondra</span> Ihres Google Drive angelegt wurden. Gelesen und
+                  geschrieben werden davon Merkliste, Kalender, Serien, Archiv, der Geräte-Eintrag und, solange Sie es nicht
+                  abschalten, die eigenen Downloads für den Jahresrückblick von Sondra. Auf Ihre übrigen privaten Dateien in Google Drive hat Sondra AD
                   keinen Zugriff. Die Übertragung erfolgt direkt zwischen Ihrem Gerät und den Servern von Google.
                 </p>
               </div>
@@ -673,12 +691,11 @@ export function WebsiteView({
 
           {tab === 'lizenzen' ? (
             <div className="flex max-w-[78ch] flex-col gap-[24px]">
-              <div className="flex flex-col gap-[8px]">
-                <h2 className="display-md">Lizenzen & Quellcode</h2>
-                <p className="text-body text-muted">
-                  Sondra AD ist freie, quelloffene Software unter der MIT-Lizenz.
-                </p>
-              </div>
+              <SiteHead
+                tab="lizenzen"
+                title="Lizenzen & Quellcode"
+                line="Sondra AD ist freie, quelloffene Software unter der MIT-Lizenz."
+              />
 
               <Card tone="mint" className="p-[20px] sm:p-[24px]">
                 <div className="flex flex-wrap items-center justify-between gap-[12px] border-b border-line pb-[12px]">
@@ -749,13 +766,11 @@ SOFTWARE.`}</pre>
 
           {tab === 'einrichtung' ? (
             <div className="flex max-w-[74ch] flex-col gap-[24px]">
-              <div className="flex flex-col gap-[8px]">
-                <h2 className="display-md">Einrichtung & Hilfe</h2>
-                <p className="text-body text-muted">
-                  In wenigen Schritten zur automatischen Synchronisation mit Sondra und zum Dauerbetrieb unter Windows
-                  oder auf einem Server.
-                </p>
-              </div>
+              <SiteHead
+                tab="einrichtung"
+                title="Einrichtung & Hilfe"
+                line="In wenigen Schritten zum Abgleich mit Sondra und zum Dauerbetrieb unter Windows oder auf einem Server."
+              />
 
               <div className="flex flex-col gap-[12px] border-t border-rule pt-[20px]">
                 <h3 className="display-sm">1. Windows-App installieren und mit Sondra verbinden</h3>
@@ -766,12 +781,14 @@ SOFTWARE.`}</pre>
                   </li>
                   <li>
                     Ist <strong className="font-semibold text-ink">Sondra</strong> auf demselben Windows-Rechner bereits
-                    eingerichtet, klicken Sie unter <em>Einstellungen → Aus Sondra übernehmen</em>: Google-Drive-Anmeldung,
-                    Merkliste und Cookie-Einstellungen werden sofort übernommen.
+                    eingerichtet, klicken Sie unter <em>Einstellungen → Verbindung → Aus Sondra übernehmen</em>: Google-Drive-Anmeldung,
+                    Merkliste und Cookie-Einstellungen werden sofort übernommen. Haben Sie in Sondra eine PIN gesetzt, ist die
+                    Merkliste verschlüsselt und kommt stattdessen über Google Drive.
                   </li>
                   <li>
                     Alternativ melden Sie sich direkt per Knopfdruck bei Google Drive an. Sondra AD liest danach
-                    automatisch <span className="value">Sondra/Merkliste/Sondra-Merkliste.sqlite</span> ein.
+                    automatisch <span className="value">Sondra/Merkliste/Sondra-Merkliste.sqlite</span> ein und gleicht auch
+                    den Kalender ab. Serien, die Sie in Sondra archivieren, lädt Sondra AD nicht mehr.
                   </li>
                 </ol>
               </div>
@@ -790,7 +807,7 @@ SOFTWARE.`}</pre>
               <div className="flex flex-col gap-[12px] border-t border-line pt-[20px]">
                 <h3 className="display-sm">3. Kopfloser Laptop oder Server</h3>
                 <p className="text-body text-prose">
-                  Soll Sondra AD auf einem separaten Heimserver oder VPS ohne Bildschirm laufen, kannst du auf deinem
+                  Soll Sondra AD auf einem separaten Heimserver oder VPS ohne Bildschirm laufen, können Sie auf Ihrem
                   Hauptrechner unter <em>Einstellungen → Verbindung → Mit anderem Gerät koppeln</em> ein
                   passwortgeschütztes Kopplungspaket (<span className="value">SONDRA-AD-PAIR-1.</span>, AES-256-GCM)
                   erzeugen und auf dem Server einspielen — ganz ohne Browser-Anmeldung auf dem Server.

@@ -9,10 +9,13 @@ import { OverviewPanel } from './components/panels/OverviewPanel'
 import { WatchlistPanel } from './components/panels/WatchlistPanel'
 import { CalendarPanel } from './components/panels/CalendarPanel'
 import { ReminderLines } from './components/ReminderLines'
+import { CommandPalette } from './components/CommandPalette'
+import { Festtage } from './components/Festtage'
 import { QueuePanel } from './components/panels/QueuePanel'
 import { StorageArchivePanel } from './components/panels/StorageArchivePanel'
 import { LogsPanel } from './components/panels/LogsPanel'
 import { SettingsPanel } from './components/panels/SettingsPanel'
+import { ShapeArt } from './components/ShapeArt'
 import { Button, Card, Field, Notice, TextInput } from './components/ui/primitives'
 
 function ShutdownBanner() {
@@ -55,7 +58,7 @@ function ShutdownBanner() {
           <p>
             {shutdownState.waitingForDownloads
               ? 'Sobald alle laufenden Downloads und Uploads fertig sind, startet ein 60-Sekunden-Countdown.'
-              : 'Klicke auf Abbrechen, damit der Rechner eingeschaltet bleibt.'}
+              : 'Klicken Sie auf Abbrechen, damit der Rechner eingeschaltet bleibt.'}
           </p>
           <Button size="sm" variant="quiet" onClick={() => void cancelPendingShutdown()}>
             {label} abbrechen
@@ -102,15 +105,20 @@ export function App() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col bg-canvas text-prose">
+    <div className="isolate flex min-h-screen flex-col bg-canvas text-prose">
       <Header themeChoice={choice} onThemeChange={setChoice} />
       <WhatsNewLine />
 
-      <main className="shell flex-1 pt-[24px] sm:pt-[32px]">
+      <main className="shell flex-1 pt-[18px] sm:pt-[24px]">
         <ShutdownBanner />
         {authRequired ? (
           <Card tone="mint" className="mx-auto max-w-[460px] p-[24px]">
             <form onSubmit={submitAccessToken} className="flex flex-col gap-[14px]">
+              <ShapeArt
+                shapes={['squircle', 'gem', 'cookie5']}
+                glyph={<path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5M7 10.5h10v9H7z" />}
+                onTint
+              />
               <h2 className="display-sm">Server-Zugangsschlüssel</h2>
               <Field
                 label="Zugangsschlüssel eingeben"
@@ -149,13 +157,15 @@ export function App() {
             {panel === 'warteschlange' ? <QueuePanel /> : null}
             {panel === 'speicher' ? <StorageArchivePanel /> : null}
             {panel === 'protokoll' ? <LogsPanel /> : null}
-            {panel === 'einstellungen' ? <SettingsPanel /> : null}
+            {panel === 'einstellungen' ? <SettingsPanel themeChoice={choice} onThemeChange={setChoice} /> : null}
           </div>
         )}
       </main>
 
       <Footer />
       <WhatsNewDialog />
+      <Festtage />
+      {ready && !authRequired ? <CommandPalette themeChoice={choice} onThemeChange={setChoice} /> : null}
       {ready ? <ReminderLines /> : null}
     </div>
   )

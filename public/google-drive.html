@@ -13,6 +13,7 @@
         --ink: #0b4a22;
         --prose: #111a14;
         --panel: #e0f0e5;
+        --accent: #b45309;
       }
       @media (prefers-color-scheme: dark) {
         :root {
@@ -20,10 +21,13 @@
           --ink: #a6ecb9;
           --prose: #e4ede6;
           --panel: #142019;
+          --accent: #f0b35e;
         }
       }
       body {
         margin: 0;
+        box-sizing: border-box;
+        border-top: 3px solid var(--accent);
         min-height: 100vh;
         display: grid;
         place-items: center;

@@ -38,14 +38,14 @@ function startE2EMockServer() {
     if (u.pathname === '/drive/v3/files' && req.method === 'GET') {
       const q = u.searchParams.get('q') || ''
       const wantTrashed = q.includes('trashed = true')
-      const parentMatch = q.match(/'([^']+)' in parents/)
+      const parentIds = [...q.matchAll(/'([^']+)' in parents/g)].map((m) => m[1])
       const nameMatch = q.match(/name = '([^']+)'/)
       const wantFolder = q.includes("mimeType = 'application/vnd.google-apps.folder'")
       const wantNotFolder = q.includes("mimeType != 'application/vnd.google-apps.folder'")
 
       const matched = [...driveFiles.values()].filter((f) => {
         if (Boolean(f.trashed) !== wantTrashed) return false
-        if (parentMatch && !f.parents.includes(parentMatch[1])) return false
+        if (parentIds.length && !parentIds.some((id) => f.parents.includes(id))) return false
         if (nameMatch && f.name !== nameMatch[1]) return false
         if (wantFolder && f.mimeType !== 'application/vnd.google-apps.folder') return false
         if (wantNotFolder && f.mimeType === 'application/vnd.google-apps.folder') return false
@@ -229,7 +229,9 @@ async function runE2E() {
 
   let browser = null
   try {
-    browser = await chromium.launch({ headless: true })
+    // Ohne eigenen Browser von Playwright: der des Systems, wenn er genannt ist oder am üblichen Ort liegt.
+    const systemBrowser = [process.env.CHROMIUM_PATH, '/opt/pw-browsers/chromium'].find((file) => file && fs.existsSync(file))
+    browser = await chromium.launch({ headless: true, ...(systemBrowser ? { executablePath: systemBrowser } : {}) })
     const page = await browser.newPage({ viewport: { width: 1366, height: 860 } })
     const pageErrors = []
     page.on('pageerror', (err) => pageErrors.push(err.message))
@@ -318,21 +320,74 @@ async function runE2E() {
     await page.click('button:has-text("Verlauf leeren")')
     await page.waitForFunction(() => document.body.innerText.includes('Verlauf (0)'), null, { timeout: 5_000 })
 
+    // Jeder Bereich beginnt mit demselben Kopf: Formen, Name, ein Satz.
+    for (const panel of ['uebersicht', 'merkliste', 'kalender', 'warteschlange', 'speicher', 'protokoll', 'einstellungen']) {
+      await page.click(`[data-tab][data-panel="${panel}"]`)
+      await page.waitForSelector(`main h2`)
+      assert.equal(await page.locator('main [data-page-head]').count(), 1, panel)
+      assert.equal(await page.locator('main [data-page-head] [data-shape-art]').count(), 1, panel)
+    }
+
+    // Archiv: eine in Sondra archivierte Serie wird nicht mehr überwacht und lässt sich zurückholen.
+    const series = engine.store.getMerkItems()[0]
+    await page.evaluate(
+      (id) =>
+        fetch('/api/ad/merkliste/archive', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id, archived: true }),
+        }).then((r) => r.json()),
+      series.id,
+    )
+    await page.reload({ waitUntil: 'networkidle' })
+    await page.click('[data-tab][data-panel="merkliste"]')
+    await page.waitForSelector('[data-archived]')
+    await page.click('button:has-text("Archiviert (1)")')
+    await page.click('button:has-text("Aus dem Archiv holen")')
+    await page.waitForSelector('text=Auto-Download an', { state: 'attached' }).catch(() => {})
+    assert.equal(engine.store.getMerkItems()[0].archive.state, 'out')
+
+    // Schnellsuche: Strg+K, tippen, Eingabetaste.
+    await page.keyboard.press('Control+k')
+    await page.waitForSelector('[data-command-palette][open]')
+    await page.keyboard.type('nachtmodus')
+    await page.waitForSelector('[data-search-result="teil:zeitplan"][aria-selected="true"]')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('[data-settings-part="zeitplan"]')
+    await page.click('[data-open-search]')
+    await page.keyboard.type('dandadan')
+    await page.waitForSelector('[data-search-group="serie"] [role="option"]')
+    await page.keyboard.press('Escape')
+    await page.waitForSelector('[data-command-palette][open]', { state: 'detached', timeout: 3_000 })
+
     await page.click('[data-tab][data-panel="einstellungen"]')
     await page.waitForSelector('h2:has-text("Einstellungen")')
-    assert.equal(await page.locator('[data-settings-tab]').count(), 4)
+    assert.equal(await page.locator('[data-settings-tab]').count(), 8)
+    await page.click('[data-settings-tab="verbindung"]')
+    await page.click('label:has-text("Sondra Wrapped"), button:has-text("Sondra Wrapped")')
+    await page.waitForTimeout(400)
+    assert.equal(engine.store.getConfig().countInWrapped, false)
+    await page.click('[data-settings-tab="darstellung"]')
+    await page.waitForSelector('[data-festtage-state]')
+    await page.click('[data-festtag-row="schnee"] button:text-is("Immer")')
+    await page.waitForSelector('.fest-sky', { state: 'attached' })
+    await page.click('[data-festtage-all="off"]')
+    await page.waitForSelector('.fest-sky', { state: 'detached' })
     await page.click('[data-settings-tab="downloads"]')
     await page.waitForSelector('text=Sprach-Priorität & Auto-Upgrade')
     await page.click('[data-settings-tab="betrieb"]')
+    await page.waitForSelector('text=Mit Windows automatisch starten')
+    await page.click('[data-settings-tab="zeitplan"]')
     await page.waitForSelector('text=Download-Zeitfenster / Nachtmodus')
     await page.waitForSelector('text=Geplantes Herunterfahren')
+    await page.click('[data-settings-tab="meldungen"]')
     await page.waitForSelector('text=Benachrichtigungen & Handy-Push')
     await page.click('[data-settings-tab="erweitert"]')
     await page.waitForSelector('text=Hoster-Reihenfolge')
 
     await page.click('footer button:has-text("Was ist neu in")')
     await page.waitForSelector('dialog:has-text("Was ist neu")')
-    await page.waitForSelector('dialog:has-text("1.0.7")')
+    await page.waitForSelector(`dialog [data-release="${JSON.parse(fs.readFileSync('package.json', 'utf8')).version}"]`)
     await page.keyboard.press('Escape')
 
     await page.click('header button[aria-label^="Erscheinungsbild"]')

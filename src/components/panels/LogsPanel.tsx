@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useAppStore } from '../../state/appStore'
 import { formatDateTime } from '../../lib/format'
 import type { LogRecord } from '../../types'
+import { PanelHead } from '../PageHead'
 import { Button, SectionHead, TextInput } from '../ui/primitives'
 
 type CategoryFilter = 'all' | LogRecord['category']
@@ -56,25 +57,26 @@ export function LogsPanel() {
 
   return (
     <div className="flex flex-col gap-[24px]">
-      <div className="flex flex-col justify-between gap-[16px] sm:flex-row sm:items-end">
-        <div className="flex flex-col gap-[4px]">
-          <h2 className="display-md">Protokoll</h2>
-          <p className="max-w-[34em] text-small text-muted">
-            Jeder Prüflauf, Download, Hoster-Wechsel, Wiederholungsversuch und jede Speicherbereinigung wird dauerhaft auf der Festplatte protokolliert.
-          </p>
-        </div>
+      <PanelHead
+        panel="protokoll"
+        line="Jede Prüfung, jeder Download, jeder Hoster-Wechsel und jede Bereinigung steht hier und bleibt auf der Festplatte."
+        facts={[
+          { value: String(logs.length), label: logs.length === 1 ? 'Eintrag' : 'Einträge' },
+          { value: String(logs.filter((entry) => entry.level !== 'info').length), label: 'Warnungen und Fehler' },
+        ]}
+        actions={
+          <>
+            <Button variant="quiet" size="sm" disabled={filtered.length === 0} onClick={exportLogFile}>
+              Als .log speichern
+            </Button>
+            <Button variant="ghost" size="sm" disabled={logs.length === 0} onClick={() => void clearLogs()}>
+              Protokoll leeren
+            </Button>
+          </>
+        }
+      />
 
-        <div className="flex flex-wrap items-center gap-[8px]">
-          <Button variant="quiet" size="sm" disabled={filtered.length === 0} onClick={exportLogFile}>
-            Als .log speichern
-          </Button>
-          <Button variant="ghost" size="sm" disabled={logs.length === 0} onClick={() => void clearLogs()}>
-            Protokoll leeren
-          </Button>
-        </div>
-      </div>
-
-      <div className="flex flex-col justify-between gap-[12px] border-t-2 border-rule pt-[14px] lg:flex-row lg:items-center">
+      <div className="flex flex-col justify-between gap-[12px] lg:flex-row lg:items-center">
         <div className="flex flex-wrap gap-[6px]">
           {(['all', 'download', 'retry', 'sync', 'storage', 'archive', 'system'] as const).map((cat) => {
             const on = category === cat

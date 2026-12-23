@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { apiCall, useAppStore } from '../../state/appStore'
 import type {
   AniworldLanguagePref,
@@ -14,9 +14,14 @@ import type {
   ToolsStatusInfo,
   VideoFilePref,
 } from '../../types'
-import { Button, Card, Dialog, Field, Notice, Reveal, SectionHead, Select, TextInput, Toggle } from '../ui/primitives'
+import { RELEASES_URL, REPO_URL } from '../../lib/downloads'
+import type { ThemeChoice } from '../../lib/theme'
+import { PanelHead } from '../PageHead'
+import { LookPart } from '../settings/LookPart'
+import { Group, PartArt, PartMark, PARTS, partOf } from '../settings/parts'
+import { APP_VERSION, openWhatsNew } from '../WhatsNew'
+import { Button, Card, Dialog, Field, Notice, Reveal, Select, TextInput, Toggle } from '../ui/primitives'
 
-type SettingsSection = 'verbindung' | 'downloads' | 'betrieb' | 'erweitert'
 type PushServiceTab = 'discord' | 'telegram' | 'ntfy' | 'pushover'
 
 const LANG_LABELS: Record<string, string> = {
@@ -25,14 +30,24 @@ const LANG_LABELS: Record<string, string> = {
   eng_sub: 'Eng-Sub',
 }
 
-const SECTIONS: { id: SettingsSection; label: string }[] = [
-  { id: 'verbindung', label: 'Verbindung' },
-  { id: 'downloads', label: 'Downloads' },
-  { id: 'betrieb', label: 'Betrieb' },
-  { id: 'erweitert', label: 'Erweitert' },
-]
+const LINK_BUTTON =
+  'press inline-flex items-center justify-center rounded-nav bg-raised px-[12px] py-[8px] text-small font-medium text-ink ring-1 ring-inset ring-rule hover:bg-panel-soft'
 
-export function SettingsPanel() {
+/** Neben der Spalte ist ab hier Platz für den Teil; darunter ist die Seite eine Liste, und ein Teil öffnet an ihrer Stelle. */
+const WIDE = '(min-width: 860px)'
+
+function useWide(): boolean {
+  const [wide, setWide] = useState(() => window.matchMedia(WIDE).matches)
+  useEffect(() => {
+    const query = window.matchMedia(WIDE)
+    const change = () => setWide(query.matches)
+    query.addEventListener('change', change)
+    return () => query.removeEventListener('change', change)
+  }, [])
+  return wide
+}
+
+export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: ThemeChoice; onThemeChange: (choice: ThemeChoice) => void }) {
   const config = useAppStore((s) => s.config)
   const drive = useAppStore((s) => s.drive)
   const tools = useAppStore((s) => s.tools)
@@ -44,13 +59,22 @@ export function SettingsPanel() {
   const testPushNotifications = useAppStore((s) => s.testPushNotifications)
   const testWebdav = useAppStore((s) => s.testWebdav)
 
-  const [section, setSection] = useState<SettingsSection>('verbindung')
+  const chosen = useAppStore((s) => s.settingsPart)
+  const openSettings = useAppStore((s) => s.openSettings)
+  const wide = useWide()
+  const part = partOf(chosen) ?? (wide ? PARTS[0] : null)
+  const section = part?.id ?? null
+  /** Jede Wahl gibt dem Bild des Teils einen Takt. */
+  const [beat, setBeat] = useState(0)
   const [pushTab, setPushTab] = useState<PushServiceTab>('discord')
   const [pairDialogMode, setPairDialogMode] = useState<'import' | 'export' | null>(null)
   const [pairError, setPairError] = useState<string | null>(null)
   const [copiedBundle, setCopiedBundle] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
   const [infoMsg, setInfoMsg] = useState<string | null>(null)
+  const [importHint, setImportHint] = useState<string | null>(null)
+  // Eine Rückmeldung gehört zu dem Teil, in dem sie entstand.
+  useEffect(() => setInfoMsg(null), [section])
 
   const [customSondraDir, setCustomSondraDir] = useState('')
   const [pairPin, setPairPin] = useState('')
@@ -140,15 +164,28 @@ export function SettingsPanel() {
   const handleImportLocalSondra = async () => {
     setBusy('sondra-import')
     setInfoMsg(null)
+    setImportHint(null)
     try {
       const res = await apiCall<{
-        imported: { dataDir: string; driveTokenImported: boolean; settingsImported: boolean; merklisteImported?: boolean }
+        imported: {
+          dataDir: string
+          driveTokenImported: boolean
+          settingsImported: boolean
+          merklisteImported?: boolean
+          merklisteCount?: number
+          merklisteLocked?: boolean
+          merklisteHint?: string
+        }
       }>('sondra/import', { body: { customDir: customSondraDir.trim() } })
       await bootstrap()
       const parts = [`Verbunden mit ${res.imported.dataDir}`]
       if (res.imported.driveTokenImported) parts.push('Google-Drive-Anmeldung übernommen')
       if (res.imported.settingsImported) parts.push('Einstellungen & Cookies übernommen')
-      if (res.imported.merklisteImported) parts.push('Merkliste zusammengeführt')
+      if (res.imported.merklisteImported) {
+        const count = res.imported.merklisteCount ?? 0
+        parts.push(count ? `Merkliste zusammengeführt (${count} ${count === 1 ? 'Eintrag' : 'Einträge'})` : 'Merkliste zusammengeführt')
+      }
+      setImportHint(res.imported.merklisteHint ?? null)
       setInfoMsg(parts.join(' · '))
     } catch (err) {
       setInfoMsg(err instanceof Error ? err.message : String(err))
@@ -252,42 +289,80 @@ export function SettingsPanel() {
     void updateConfig({ hosterPriority: list })
   }
 
-  return (
-    <div className="flex flex-col gap-[24px]">
-      <div className="flex flex-col justify-between gap-[14px] sm:flex-row sm:items-end">
-        <div className="flex flex-col gap-[4px]">
-          <h2 className="display-md">Einstellungen</h2>
-          <p className="text-small text-muted">
-            Übersichtlich nach Bereich gegliedert — Änderungen werden sofort gespeichert.
-          </p>
-        </div>
+  const nav = (
+    <nav
+      aria-label="Teile der Einstellungen"
+      className={wide ? 'sticky top-[124px] flex flex-col gap-[2px]' : 'rise-list flex flex-col gap-[2px]'}
+    >
+      {PARTS.map((entry) => {
+        const on = entry.id === section
+        return (
+          <button
+            key={entry.id}
+            type="button"
+            data-settings-tab={entry.id}
+            aria-current={on ? 'page' : undefined}
+            onClick={() => openSettings(entry.id)}
+            className={`press group flex items-center gap-[12px] rounded-card px-[10px] py-[8px] text-left transition-colors duration-200 ${
+              on ? 'bg-panel-soft' : 'hover:bg-panel-soft/70'
+            }`}
+          >
+            <PartMark part={entry} on={on} />
+            <span className="flex min-w-0 flex-col">
+              <span className={`text-small text-ink ${on ? 'font-semibold' : ''}`}>{entry.title}</span>
+              {wide ? null : <span className="truncate text-small text-prose">{entry.line}</span>}
+            </span>
+            {wide ? null : (
+              <svg viewBox="0 0 16 16" className="ml-auto size-[14px] shrink-0 text-prose" fill="none" aria-hidden>
+                <path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            )}
+          </button>
+        )
+      })}
+    </nav>
+  )
 
-        <div role="tablist" aria-label="Einstellungsbereiche" className="flex flex-wrap gap-[6px]">
-          {SECTIONS.map((entry) => {
-            const active = section === entry.id
-            return (
-              <button
-                key={entry.id}
-                type="button"
-                role="tab"
-                data-settings-tab={entry.id}
-                aria-selected={active}
-                onClick={() => setSection(entry.id)}
-                className={`press rounded-pill px-[14px] py-[7px] text-small font-medium ${
-                  active ? 'bg-ink font-semibold text-on-ink' : 'bg-panel-soft text-prose hover:text-ink'
-                }`}
-              >
-                {entry.label}
-              </button>
-            )
-          })}
+  const shown = part ? (
+    <section
+      key={part.id}
+      aria-labelledby={`einstellungen-${part.id}`}
+      data-settings-part={part.id}
+      className="part-in flex min-w-0 flex-col gap-[22px]"
+    >
+      {wide ? null : (
+        <button
+          type="button"
+          data-settings-back
+          onClick={() => openSettings(null)}
+          className="press flex items-center gap-[6px] self-start rounded-nav py-[4px] text-small text-ink"
+        >
+          <svg viewBox="0 0 16 16" className="size-[14px]" fill="none" aria-hidden>
+            <path d="M10 3.5L5.5 8l4.5 4.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+          Alle Einstellungen
+        </button>
+      )}
+      <header className="flex items-center gap-[16px]">
+        <PartArt part={part} size={wide ? 76 : 60} beat={beat} />
+        <div className="flex min-w-0 flex-col gap-[2px]">
+          <h3 id={`einstellungen-${part.id}`} className="display-sm m-0">
+            {part.title}
+          </h3>
+          <p className="text-small text-prose">{part.line}</p>
         </div>
-      </div>
+      </header>
 
       {infoMsg ? <Notice tone="info">{infoMsg}</Notice> : null}
 
+      <div
+        className="flex min-w-0 max-w-[1240px] flex-col gap-[24px]"
+        onClickCapture={(event) => {
+          if ((event.target as HTMLElement).closest('[role="radio"], [role="switch"], [aria-pressed]')) setBeat((value) => value + 1)
+        }}
+      >
       {section === 'verbindung' ? (
-        <section className="flex flex-col gap-[20px] border-t-2 border-rule pt-[20px]">
+        <>
           <div className="grid grid-cols-1 gap-[16px] lg:grid-cols-2">
             <Card tone="mint" className="flex flex-col justify-between gap-[14px] p-[20px]">
               <div className="flex flex-col gap-[6px]">
@@ -331,7 +406,7 @@ export function SettingsPanel() {
                 <p className="text-body font-semibold text-ink">Lokale Sondra-App übernehmen</p>
                 <p className="text-small text-prose">
                   {drive?.localSondra?.found
-                    ? `Gefunden unter ${drive.localSondra.dataDir}. Übernimmt Anmeldung, Cookies und Merkliste mit einem Klick.`
+                    ? `Gefunden unter ${drive.localSondra.dataDir}. Übernimmt Anmeldung, Cookies und Merkliste mit einem Klick. Ist in Sondra eine PIN gesetzt, kommt die Merkliste nur über Google Drive.`
                     : 'Liest Einstellungen und Merkliste direkt aus einer installierten Sondra-App auf diesem Rechner ein.'}
                 </p>
                 {!drive?.localSondra?.found ? (
@@ -355,6 +430,34 @@ export function SettingsPanel() {
             </Card>
           </div>
 
+          {importHint ? (
+            <Notice tone="warn" title="Merkliste nicht übernommen">
+              {importHint}
+            </Notice>
+          ) : null}
+
+          <Group title="Gemeinsam mit Sondra">
+            <div className="grid grid-cols-1 gap-[16px] lg:grid-cols-2">
+              <div className="flex flex-col gap-[14px]">
+                <Toggle
+                  label="In Sondra unter „Geräte“ anzeigen"
+                  hint="Sondra zeigt dann, ob dieser Rechner gerade läuft."
+                  checked={config.registerInSondraDevices}
+                  onChange={(val) => void updateConfig({ registerInSondraDevices: val })}
+                />
+                <Toggle
+                  label="Downloads in „Sondra Wrapped“ mitzählen"
+                  hint="Folgen, die Sondra AD lädt, erscheinen im Jahresrückblick von Sondra. Dafür muss Google Drive verbunden sein."
+                  checked={config.countInWrapped !== false}
+                  onChange={(val) => void updateConfig({ countInWrapped: val })}
+                />
+              </div>
+              <Field label="Gerätename in Sondra">
+                <TextInput value={config.deviceName} onChange={(e) => void updateConfig({ deviceName: e.target.value })} />
+              </Field>
+            </div>
+          </Group>
+
           <Reveal
             defaultOpen={!drive?.configured}
             label="Eigene Google-OAuth-Client-Daten (Desktop-App)"
@@ -377,11 +480,11 @@ export function SettingsPanel() {
               </Field>
             </div>
           </Reveal>
-        </section>
+        </>
       ) : null}
 
       {section === 'downloads' ? (
-        <section className="flex flex-col gap-[24px] border-t-2 border-rule pt-[20px]">
+        <>
           <div className="grid grid-cols-1 gap-[16px] sm:grid-cols-2 lg:grid-cols-3">
             <Field label="Bevorzugte Sprache">
               <Select
@@ -460,8 +563,8 @@ export function SettingsPanel() {
             </Field>
           </div>
 
-          <div className="flex flex-col gap-[12px] border-t border-line pt-[18px]">
-            <SectionHead rule={false}>Sprach-Priorität & Auto-Upgrade</SectionHead>
+          <div className="flex flex-col gap-[12px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0">
+            <h4 className="m-0 text-body font-semibold text-ink">Sprach-Priorität & Auto-Upgrade</h4>
             <div className="flex flex-wrap items-center gap-[8px]">
               {(config.languagePriority?.length
                 ? config.languagePriority
@@ -510,9 +613,9 @@ export function SettingsPanel() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-[20px] border-t border-line pt-[18px] sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-[20px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0 sm:grid-cols-2">
             <div className="flex flex-col gap-[8px]">
-              <SectionHead rule={false}>Überwachte Merklisten-Status</SectionHead>
+              <h4 className="m-0 text-body font-semibold text-ink">Überwachte Merklisten-Status</h4>
               <Toggle
                 label="Am Schauen"
                 checked={config.watchStatuses.includes('watching')}
@@ -569,7 +672,7 @@ export function SettingsPanel() {
           </div>
 
           {config.storageTarget === 'local_only' || config.storageTarget === 'drive_and_local' ? (
-            <div className="grid grid-cols-1 gap-[16px] border-t border-line pt-[18px] sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-[16px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0 sm:grid-cols-2">
               <Field label="Lokaler Ordner / NAS-Pfad (SMB)" hint="Auch Netzwerkpfade wie \\\\NAS\\Medien\\Anime sind möglich.">
                 <div className="flex gap-[8px]">
                   <TextInput
@@ -611,9 +714,9 @@ export function SettingsPanel() {
           ) : null}
 
           {config.storageTarget === 'webdav_only' || config.storageTarget === 'drive_and_webdav' ? (
-            <div className="flex flex-col gap-[14px] border-t border-line pt-[18px]">
+            <div className="flex flex-col gap-[14px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0">
               <div className="flex flex-wrap items-center justify-between gap-[8px]">
-                <SectionHead rule={false}>WebDAV-Ziel (NAS / Nextcloud)</SectionHead>
+                <h4 className="m-0 text-body font-semibold text-ink">WebDAV-Ziel (NAS / Nextcloud)</h4>
                 <Button
                   variant="quiet"
                   size="sm"
@@ -654,11 +757,11 @@ export function SettingsPanel() {
               </div>
             </div>
           ) : null}
-        </section>
+        </>
       ) : null}
 
       {section === 'betrieb' ? (
-        <section className="flex flex-col gap-[24px] border-t-2 border-rule pt-[20px]">
+        <>
           <div className="grid grid-cols-1 gap-[14px] sm:grid-cols-2">
             <Toggle
               label="Mit Windows automatisch starten"
@@ -678,14 +781,9 @@ export function SettingsPanel() {
               checked={config.preventSuspend}
               onChange={(val) => void updateConfig({ preventSuspend: val })}
             />
-            <Toggle
-              label="In Sondra unter „Geräte“ anzeigen"
-              checked={config.registerInSondraDevices}
-              onChange={(val) => void updateConfig({ registerInSondraDevices: val })}
-            />
           </div>
 
-          <div className="grid grid-cols-1 gap-[16px] border-t border-line pt-[18px] sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-[16px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0 sm:grid-cols-2 lg:grid-cols-4">
             <Field label="Prüfintervall">
               <Select
                 value={String(config.checkIntervalMinutes)}
@@ -735,8 +833,13 @@ export function SettingsPanel() {
             </Field>
           </div>
 
-          <div className="flex flex-col gap-[14px] border-t border-line pt-[18px]">
-            <SectionHead rule={false}>Download-Zeitfenster / Nachtmodus</SectionHead>
+        </>
+      ) : null}
+
+      {section === 'zeitplan' ? (
+        <>
+          <div className="flex flex-col gap-[14px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0">
+            <h4 className="m-0 text-body font-semibold text-ink">Download-Zeitfenster / Nachtmodus</h4>
             <Toggle
               label="Downloads zeitlich steuern (z. B. nachts volle Leitung, tagsüber gedrosselt)"
               hint="Schont die Leitung beim Gaming oder Streaming."
@@ -785,8 +888,8 @@ export function SettingsPanel() {
             ) : null}
           </div>
 
-          <div className="flex flex-col gap-[14px] border-t border-line pt-[18px]">
-            <SectionHead rule={false}>Geplantes Herunterfahren</SectionHead>
+          <div className="flex flex-col gap-[14px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0">
+            <h4 className="m-0 text-body font-semibold text-ink">Geplantes Herunterfahren</h4>
             <Toggle
               label="Gerät zu einer bestimmten Uhrzeit automatisch herunterfahren"
               hint="Startet zur gewählten Uhrzeit einen 60-Sekunden-Countdown, der jederzeit abgebrochen werden kann."
@@ -844,9 +947,14 @@ export function SettingsPanel() {
             ) : null}
           </div>
 
-          <div className="flex flex-col gap-[14px] border-t border-line pt-[18px]">
+        </>
+      ) : null}
+
+      {section === 'meldungen' ? (
+        <>
+          <div className="flex flex-col gap-[14px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0">
             <div className="flex flex-wrap items-center justify-between gap-[8px]">
-              <SectionHead rule={false}>Benachrichtigungen & Handy-Push</SectionHead>
+              <h4 className="m-0 text-body font-semibold text-ink">Benachrichtigungen & Handy-Push</h4>
               <Button variant="quiet" size="sm" disabled={busy !== null} onClick={() => void handleTestPush()}>
                 {busy === 'test-push' ? 'Sendet …' : 'Test-Meldung senden'}
               </Button>
@@ -970,13 +1078,13 @@ export function SettingsPanel() {
               </div>
             ) : null}
           </div>
-        </section>
+        </>
       ) : null}
 
       {section === 'erweitert' ? (
-        <section className="flex flex-col gap-[24px] border-t-2 border-rule pt-[20px]">
+        <>
           <div className="flex flex-col gap-[8px]">
-            <SectionHead rule={false}>Hoster-Reihenfolge (automatischer Fallback)</SectionHead>
+            <h4 className="m-0 text-body font-semibold text-ink">Hoster-Reihenfolge (automatischer Fallback)</h4>
             <div className="flex flex-wrap gap-[8px]">
               {(config.hosterPriority || []).map((hoster, idx) => (
                 <div
@@ -1008,7 +1116,7 @@ export function SettingsPanel() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-[16px] border-t border-line pt-[18px] sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-[16px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0 sm:grid-cols-3">
             <Field label="Max. Wiederholungsversuche">
               <Select
                 value={String(config.maxRetries)}
@@ -1060,7 +1168,7 @@ export function SettingsPanel() {
             />
           </div>
 
-          <div className="grid grid-cols-1 gap-[16px] border-t border-line pt-[18px] sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-[16px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0 sm:grid-cols-2">
             <Field label="Netzwerkadapter">
               <Select
                 value={config.bindAddress}
@@ -1072,13 +1180,6 @@ export function SettingsPanel() {
                   </option>
                 ))}
               </Select>
-            </Field>
-
-            <Field label="Gerätename in Sondra">
-              <TextInput
-                value={config.deviceName}
-                onChange={(e) => void updateConfig({ deviceName: e.target.value })}
-              />
             </Field>
 
             <Field label="Server-Zugangsschlüssel">
@@ -1111,7 +1212,7 @@ export function SettingsPanel() {
             </div>
           </Reveal>
 
-          <div className="flex flex-wrap items-center justify-between gap-[12px] border-t border-line pt-[14px]">
+          <div className="flex flex-wrap items-center justify-between gap-[12px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0">
             <div className="flex flex-col">
               <span className="text-small font-semibold text-ink">Werkzeuge</span>
               <span className="value text-micro text-muted">
@@ -1123,8 +1224,70 @@ export function SettingsPanel() {
               {busy === 'ytdlp' ? 'Lädt …' : tools?.ytdlpAvailable ? 'yt-dlp prüfen' : 'yt-dlp laden'}
             </Button>
           </div>
-        </section>
+        </>
       ) : null}
+
+      {section === 'darstellung' ? <LookPart themeChoice={themeChoice} onThemeChange={onThemeChange} /> : null}
+
+      {section === 'ueber' ? (
+        <>
+          <Group>
+            <dl className="m-0 grid grid-cols-[auto_1fr] gap-x-[20px] gap-y-[6px] text-small">
+              <dt className="text-prose">Fassung</dt>
+              <dd className="value m-0 text-ink">{APP_VERSION}</dd>
+              <dt className="text-prose">Betriebsart</dt>
+              <dd className="value m-0 text-ink">{runtimeMode === 'desktop' ? 'Windows-App' : 'Server'}</dd>
+              <dt className="text-prose">yt-dlp</dt>
+              <dd className="value m-0 text-ink">{tools?.ytdlpAvailable ? tools.ytdlpVersion || 'bereit' : 'nicht geladen'}</dd>
+              <dt className="text-prose">FFmpeg</dt>
+              <dd className="value m-0 min-w-0 break-words text-ink">{tools?.ffmpegAvailable ? tools.ffmpegPath : 'nicht gefunden, HLS läuft ohne'}</dd>
+            </dl>
+            <div className="flex flex-wrap gap-[8px]">
+              <Button size="sm" variant="quiet" onClick={openWhatsNew}>
+                Was ist neu
+              </Button>
+              <a className={LINK_BUTTON} href={RELEASES_URL} target="_blank" rel="noreferrer">
+                Alle Fassungen
+              </a>
+              <a className={LINK_BUTTON} href={REPO_URL} target="_blank" rel="noreferrer">
+                Quellcode
+              </a>
+            </div>
+          </Group>
+          <Group title="Wozu es Sondra AD gibt">
+            <p className="text-small leading-[1.55] text-prose">
+              In Sondra führen Sie Ihre Merkliste und schauen. Sondra AD läuft daneben im Hintergrund, erkennt neue Folgen dieser Merkliste und legt sie fertig sortiert in Google Drive ab. Beide Apps teilen sich dafür denselben Ordner, dieselbe Merkliste und denselben Kalender.
+            </p>
+          </Group>
+          <Group>
+            <p className="flex max-w-none flex-wrap gap-x-[16px] gap-y-[4px] text-small">
+              <a className="text-ink underline hover:no-underline" href="./datenschutz.html">
+                Datenschutz
+              </a>
+              <a className="text-ink underline hover:no-underline" href="./lizenz.html">
+                Lizenzen
+              </a>
+            </p>
+          </Group>
+        </>
+      ) : null}
+      </div>
+    </section>
+  ) : null
+
+  return (
+    <div className="flex flex-col gap-[24px]">
+      {/* Auf dem Handy steht der offene Teil allein: sein eigener Kopf genügt. */}
+      {wide || !part ? <PanelHead panel="einstellungen" line="Jede Änderung wird sofort gespeichert." /> : null}
+
+      {wide ? (
+        <div className="grid grid-cols-[230px_minmax(0,1fr)] items-start gap-[clamp(28px,3vw,56px)]">
+          {nav}
+          {shown}
+        </div>
+      ) : (
+        (shown ?? nav)
+      )}
 
       <Dialog
         open={pairDialogMode !== null}

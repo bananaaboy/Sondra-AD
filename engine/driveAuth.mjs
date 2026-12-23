@@ -172,7 +172,7 @@ export function detectLocalSondra(customDir = '') {
 }
 
 function answerHtml(ok, message) {
-  return `<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sondra AD · Google Drive</title><style>body{font:16px/1.55 system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#f8faf8;color:#0b4a22}p{max-width:34em;margin:24px}@media(prefers-color-scheme:dark){body{background:#0a110d;color:#a6ecb9}}</style><p>${message || (ok ? 'Sondra AD ist mit Google Drive verbunden. Sie können dieses Fenster schließen.' : 'Die Anmeldung bei Google hat nicht geklappt.')}</p></html>`
+  return `<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sondra AD · Google Drive</title><style>body{font:16px/1.55 system-ui,sans-serif;margin:0;box-sizing:border-box;border-top:3px solid #b45309;min-height:100vh;display:grid;place-items:center;background:#f8faf8;color:#0b4a22}p{max-width:34em;margin:24px}@media(prefers-color-scheme:dark){body{background:#0a110d;color:#a6ecb9;border-color:#f0b35e}}</style><p>${message || (ok ? 'Sondra AD ist mit Google Drive verbunden. Sie können dieses Fenster schließen.' : 'Die Anmeldung bei Google hat nicht geklappt.')}</p></html>`
 }
 
 export function encryptPairingBundle(payloadObj, passphrase) {

@@ -49,7 +49,7 @@ export function SectionHead({
 }) {
   return (
     <p
-      className={`text-small font-semibold tracking-[-0.005em] text-ink ${
+      className={`max-w-none text-small font-semibold tracking-[-0.005em] text-ink ${
         rule ? 'border-t border-line pt-[8px]' : ''
       } ${className}`}
     >
@@ -94,10 +94,15 @@ export function Badge({
   className = '',
 }: {
   children: ReactNode
-  tone?: 'cream' | 'forest'
+  tone?: 'cream' | 'forest' | 'accent'
   className?: string
 }) {
-  const styles = tone === 'forest' ? 'bg-ink text-on-ink' : 'text-ink ring-1 ring-inset ring-rule'
+  const styles =
+    tone === 'accent'
+      ? 'bg-accent font-semibold text-on-accent'
+      : tone === 'forest'
+        ? 'bg-ink text-on-ink'
+        : 'text-ink ring-1 ring-inset ring-rule'
   return (
     <span
       className={`inline-flex items-center gap-[6px] rounded-nav px-[8px] py-[3px] text-micro uppercase tracking-[0.08em] leading-none ${styles} ${className}`}
@@ -137,7 +142,7 @@ export function Field({
   className?: string
 }) {
   return (
-    <label className={`flex flex-col gap-[4px] border-t border-line pt-[8px] ${className}`}>
+    <label data-field className={`flex flex-col gap-[4px] border-t border-line pt-[8px] ${className}`}>
       <span className="text-small text-prose">{label}</span>
       {children}
       {hint ? <span className="text-small leading-[1.45] text-muted">{hint}</span> : null}
@@ -361,7 +366,7 @@ export function Dialog({
       } overflow-hidden rounded-[20px] bg-canvas p-0 text-prose shadow-2xl ring-1 ring-rule/70 backdrop:bg-ink/50 backdrop:backdrop-blur-[2px]`}
     >
       <div className="flex max-h-[min(88vh,900px)] flex-col">
-        <div className="flex items-center justify-between gap-[12px] border-b border-rule/60 px-[26px] py-[18px]">
+        <div className="flex items-center justify-between gap-[12px] border-b border-rule/60 px-[16px] py-[14px] sm:px-[26px] sm:py-[18px]">
           <p className="display-sm">{title}</p>
           <button
             type="button"
@@ -374,7 +379,7 @@ export function Dialog({
             </svg>
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-[24px] py-[20px]">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-[16px] py-[16px] sm:px-[24px] sm:py-[20px]">{children}</div>
       </div>
     </dialog>,
     document.body,

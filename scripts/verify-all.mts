@@ -45,6 +45,7 @@ import {
   readCalendarFile,
   weekdayOf as calWeekdayOf,
 } from '../engine/calendar.mjs'
+import { foldText, pastedUrl, quickSearch, type QuickEntry } from '../src/lib/quickSearch'
 import { EventEmitter } from 'node:events'
 import { spawnSync } from 'node:child_process'
 import { buildTrayIconPng } from '../desktop/trayIcon.mjs'
@@ -607,6 +608,20 @@ async function main() {
   assert.equal(buildAniworldEpisodeUrl('https://beispiel.invalid/anime/frieren', 1, 1), null)
   assert.equal(deriveLinkTitle('https://aniworld.to/anime/kaguya-sama-love-is-war/staffel-1'), 'Kaguya Sama Love Is War')
   assert.deepEqual(parseLinkEpisodeInfo('https://s.to/serie/dark/staffel-0/episode-2'), { season: 0, episode: 2 })
+
+  // Schnellsuche: alle Wörter müssen passen, Umlaute sind egal, der Titel wiegt schwerer als die Stichwörter.
+  const quick: QuickEntry[] = [
+    { id: 'pruefen', category: 'aktion', title: 'Jetzt prüfen', subtitle: 'Merkliste durchsehen', quick: true },
+    { id: 'frieren', category: 'serie', title: 'Frieren', subtitle: 'Am Schauen' },
+    { id: 'zeit', category: 'einstellung', title: 'Zeitplan', subtitle: 'Nachtmodus', words: 'herunterfahren pruefen' },
+  ]
+  assert.equal(foldText('Größe Übersicht'), 'grosse ubersicht')
+  assert.deepEqual(quickSearch('', quick).flatMap((g) => g.items.map((i) => i.id)), ['pruefen'])
+  assert.deepEqual(quickSearch('PRÜF', quick)[0].items.map((i) => i.id), ['pruefen'])
+  assert.deepEqual(quickSearch('nacht herunter', quick).map((g) => g.category), ['einstellung'])
+  assert.deepEqual(quickSearch('frieren nacht', quick), [])
+  assert.equal(pastedUrl(' https://aniworld.to/anime/frieren '), 'https://aniworld.to/anime/frieren')
+  assert.equal(pastedUrl('frieren https://x.de'), null)
 
   console.log('2. Prüfe verschlüsseltes Sondra-Kopplungspaket …')
   const bundle = encryptPairingBundle({ auth: { refreshToken: 'rt-123' }, config: { language: 'ger_sub' } }, 'geheim123')

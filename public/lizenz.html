@@ -7,9 +7,9 @@
     <link rel="stylesheet" href="./fonts.css" />
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
     <style>
-      :root { color-scheme: light dark; --canvas: #f8faf8; --ink: #0b4a22; --prose: #111a14; --muted: #4e6355; --line: #cbd7cf; }
-      @media (prefers-color-scheme: dark) { :root { --canvas: #0a110d; --ink: #a6ecb9; --prose: #e4ede6; --muted: #9cb3a4; --line: #4a5e50; } }
-      body { margin: 0; background: var(--canvas); color: var(--prose); font: 16px/1.6 'Public Sans', system-ui, sans-serif; }
+      :root { color-scheme: light dark; --canvas: #f8faf8; --ink: #0b4a22; --prose: #111a14; --muted: #4e6355; --line: #cbd7cf; --accent: #b45309; }
+      @media (prefers-color-scheme: dark) { :root { --canvas: #0a110d; --ink: #a6ecb9; --prose: #e4ede6; --muted: #9cb3a4; --line: #4a5e50; --accent: #f0b35e; } }
+      body { margin: 0; border-top: 3px solid var(--accent); background: var(--canvas); color: var(--prose); font: 16px/1.6 'Public Sans', system-ui, sans-serif; }
       main { max-width: 44em; margin: 0 auto; padding: 48px 21px; }
       h1 { color: var(--ink); font-size: 28px; margin: 0 0 12px; letter-spacing: -0.02em; }
       h2 { color: var(--ink); font-size: 20px; margin: 28px 0 8px; padding-top: 18px; border-top: 1px solid var(--line); }

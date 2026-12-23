@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { drawMark, encodePng } from '../desktop/trayIcon.mjs'
 
 const SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 
@@ -52,37 +53,8 @@ export function readPng(file) {
   return { width, height, pixels }
 }
 
-function crc32(buffer) {
-  let crc = ~0
-  for (const byte of buffer) {
-    crc ^= byte
-    for (let k = 0; k < 8; k += 1) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1))
-  }
-  return ~crc >>> 0
-}
-
-function chunk(type, body) {
-  const head = Buffer.alloc(8)
-  head.writeUInt32BE(body.length, 0)
-  head.write(type, 4, 'latin1')
-  const tail = Buffer.alloc(4)
-  tail.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), body])), 0)
-  return Buffer.concat([head, body, tail])
-}
-
-export function writePng(file, { width, height, pixels }) {
-  const header = Buffer.alloc(13)
-  header.writeUInt32BE(width, 0)
-  header.writeUInt32BE(height, 4)
-  header.set([8, 6, 0, 0, 0], 8)
-  const raw = Buffer.alloc((width * 4 + 1) * height)
-  for (let y = 0; y < height; y += 1) {
-    pixels.copy(raw, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4)
-  }
-  fs.writeFileSync(
-    file,
-    Buffer.concat([SIGNATURE, chunk('IHDR', header), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]),
-  )
+export function writePng(file, image) {
+  fs.writeFileSync(file, encodePng(image))
 }
 
 export function scale(source, size) {
@@ -116,44 +88,6 @@ export function scale(source, size) {
     }
   }
   return { width: size, height: size, pixels: out }
-}
-
-export const INK = [0x0b, 0x4a, 0x22]
-
-export const BARS = [
-  [9, 5.35, 13.99],
-  [7.73, 9.85, 20.95],
-  [4.6, 14.35, 22.8],
-  [3.33, 18.85, 20.95],
-  [9, 23.35, 13.99],
-]
-
-export function drawMark(width, height, share) {
-  const pixels = Buffer.alloc(width * height * 4)
-  const unit = (Math.min(width, height) * share) / 32
-  const left = (width - 32 * unit) / 2
-  const top = (height - 32 * unit) / 2
-  const radius = 1.65
-  const inside = (u, v) =>
-    BARS.some(([x, y, w]) => {
-      const cx = Math.max(x + radius, Math.min(x + w - radius, u))
-      return (u - cx) ** 2 + (v - (y + radius)) ** 2 <= radius * radius
-    })
-  for (let py = 0; py < height; py += 1) {
-    for (let px = 0; px < width; px += 1) {
-      let hits = 0
-      for (let sy = 0; sy < 4; sy += 1) {
-        for (let sx = 0; sx < 4; sx += 1) {
-          if (inside((px + (sx + 0.5) / 4 - left) / unit, (py + (sy + 0.5) / 4 - top) / unit)) hits += 1
-        }
-      }
-      const cover = hits / 16
-      const at = (py * width + px) * 4
-      for (let c = 0; c < 3; c += 1) pixels[at + c] = Math.round(INK[c] + (255 - INK[c]) * cover)
-      pixels[at + 3] = 255
-    }
-  }
-  return { width, height, pixels }
 }
 
 const TARGET_SIZES = [16, 24, 32, 44, 48, 256]

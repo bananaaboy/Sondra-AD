@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useAppStore } from '../../state/appStore'
 import { episodeLabel, formatBytes, formatEta, formatRelativeTime, formatSpeed } from '../../lib/format'
 import type { EpisodeRecord, QueueJob } from '../../types'
+import { PanelHead } from '../PageHead'
 import { Button, Card, Notice, Progress, RowMark, SectionHead, Select, TextInput } from '../ui/primitives'
 
 type QueueFilter = 'all' | 'active' | 'retry' | 'completed'
@@ -42,7 +43,7 @@ export function QueuePanel() {
     try {
       const count = await addQueueUrl({ url: manualUrl.trim() })
       setManualUrl('')
-      setFeedback(count > 0 ? `${count} Eintrag/Einträge in die Warteschlange aufgenommen.` : 'Eintrag befindet sich bereits in der Warteschlange.')
+      setFeedback(count > 0 ? `${count} ${count === 1 ? 'Eintrag' : 'Einträge'} in die Warteschlange aufgenommen.` : 'Eintrag befindet sich bereits in der Warteschlange.')
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : String(err))
     } finally {
@@ -129,12 +130,15 @@ export function QueuePanel() {
 
   return (
     <div className="flex flex-col gap-[24px]">
-      <div className="flex flex-col gap-[4px]">
-        <h2 className="display-md">Warteschlange</h2>
-        <p className="max-w-[34em] text-small text-muted">
-          Alle automatischen und manuellen Downloads sowie der Download-Verlauf. Bei Hoster-Störungen wechselt Sondra AD selbstständig auf den nächsten Mirror.
-        </p>
-      </div>
+      <PanelHead
+        panel="warteschlange"
+        line="Alles, was Sondra AD lädt, von selbst oder von Ihnen eingereiht. Fällt ein Hoster aus, nimmt es den nächsten."
+        facts={[
+          { value: String(queue.filter((q) => q.status === 'downloading' || q.status === 'uploading').length), label: 'läuft' },
+          { value: String(waitingAutoCount), label: 'eingereiht' },
+          { value: String(historyCount), label: 'im Verlauf' },
+        ]}
+      />
 
       {config && !config.enabled && waitingAutoCount > 0 ? (
         <Notice tone="warn" title="Hintergrund-Überwachung ist pausiert">
@@ -154,7 +158,7 @@ export function QueuePanel() {
           <span className="text-small font-semibold text-ink">Einzelne Folge, Staffel oder Wiedergabeliste direkt einreihen</span>
           <div className="flex flex-col gap-[10px] sm:flex-row">
             <TextInput
-              placeholder="https://aniworld.to/anime/stream/… oder direkte Medienadresse"
+              placeholder="https://aniworld.to/anime/… oder direkte Medienadresse"
               value={manualUrl}
               onChange={(e) => setManualUrl(e.target.value)}
               className="flex-1"
@@ -167,7 +171,7 @@ export function QueuePanel() {
         </form>
       </Card>
 
-      <div className="flex flex-col justify-between gap-[12px] border-t-2 border-rule pt-[14px] sm:flex-row sm:items-center">
+      <div className="flex flex-col justify-between gap-[12px] sm:flex-row sm:items-center">
         <div className="flex flex-wrap gap-[6px]">
           {(
             [

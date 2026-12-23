@@ -1,4 +1,74 @@
+/**
+ * Das Zeichen von Sondra AD als Pixelbild: dieselben fünf Balken wie bei Sondra auf demselben Grün, die beiden
+ * unteren aber in Bernstein. Daran erkennt man in Taskleiste, Infobereich und Startmenü sofort, welche der beiden
+ * Apps es ist. Tray-Symbol, App-Symbole (`scripts/icons.mjs`) und Store-Kacheln (`scripts/store-tiles.mjs`) kommen
+ * alle von hier.
+ */
 import zlib from 'node:zlib'
+
+export const TILE = [0x0f, 0x3e, 0x1c]
+export const AMBER = [0xf0, 0xa1, 0x3c]
+const WHITE = [0xff, 0xff, 0xff]
+const PAUSED_TILE = [0x5b, 0x6a, 0x60]
+const PAUSED_BAR = [0xe6, 0xec, 0xe8]
+
+/** x, y, Breite in einem Feld von 32 × 32; alle 3,3 hoch und ganz rund. Die letzten beiden tragen Bernstein. */
+export const BARS = [
+  [9, 5.35, 13.99],
+  [7.73, 9.85, 20.95],
+  [4.6, 14.35, 22.8],
+  [3.33, 18.85, 20.95],
+  [9, 23.35, 13.99],
+]
+export const AMBER_FROM = 3
+const RADIUS = 1.65
+const SAMPLES = 4
+
+/**
+ * Zeichnet das Zeichen auf eine Fläche. `share` ist der Anteil der kürzeren Seite, `corner` die Rundung der Kachel im
+ * 32er-Feld (0 = randvoll). Rückgabe: RGBA-Pixel.
+ */
+export function drawMark(width, height, share, { corner = 0, active = true } = {}) {
+  const tile = active ? TILE : PAUSED_TILE
+  const pixels = Buffer.alloc(width * height * 4)
+  const unit = (Math.min(width, height) * share) / 32
+  const left = (width - 32 * unit) / 2
+  const top = (height - 32 * unit) / 2
+  const cornerPx = (corner / 32) * Math.min(width, height)
+  const inTile = (x, y) => {
+    if (!cornerPx) return true
+    const cx = Math.max(cornerPx, Math.min(width - cornerPx, x))
+    const cy = Math.max(cornerPx, Math.min(height - cornerPx, y))
+    return (x - cx) ** 2 + (y - cy) ** 2 <= cornerPx * cornerPx
+  }
+  const barAt = (u, v) =>
+    BARS.findIndex(([x, y, w]) => {
+      const cx = Math.max(x + RADIUS, Math.min(x + w - RADIUS, u))
+      return (u - cx) ** 2 + (v - (y + RADIUS)) ** 2 <= RADIUS * RADIUS
+    })
+  for (let py = 0; py < height; py += 1) {
+    for (let px = 0; px < width; px += 1) {
+      const sum = [0, 0, 0]
+      let covered = 0
+      for (let sy = 0; sy < SAMPLES; sy += 1) {
+        for (let sx = 0; sx < SAMPLES; sx += 1) {
+          const x = px + (sx + 0.5) / SAMPLES
+          const y = py + (sy + 0.5) / SAMPLES
+          if (!inTile(x, y)) continue
+          covered += 1
+          const bar = barAt((x - left) / unit, (y - top) / unit)
+          const colour = bar < 0 ? tile : !active ? PAUSED_BAR : bar >= AMBER_FROM ? AMBER : WHITE
+          for (let c = 0; c < 3; c += 1) sum[c] += colour[c]
+        }
+      }
+      if (!covered) continue
+      const at = (py * width + px) * 4
+      for (let c = 0; c < 3; c += 1) pixels[at + c] = Math.round(sum[c] / covered)
+      pixels[at + 3] = Math.round((255 * covered) / (SAMPLES * SAMPLES))
+    }
+  }
+  return { width, height, pixels }
+}
 
 function crc32(buf) {
   let crc = 0xffffffff
@@ -12,63 +82,37 @@ function crc32(buf) {
 }
 
 function pngChunk(type, data) {
-  const len = Buffer.alloc(4)
-  len.writeUInt32BE(data.length, 0)
-  const typeBuf = Buffer.from(type, 'ascii')
-  const crcBuf = Buffer.alloc(4)
-  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0)
-  return Buffer.concat([len, typeBuf, data, crcBuf])
+  const head = Buffer.alloc(8)
+  head.writeUInt32BE(data.length, 0)
+  head.write(type, 4, 'latin1')
+  const tail = Buffer.alloc(4)
+  tail.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data])), 0)
+  return Buffer.concat([head, data, tail])
 }
 
-export function buildTrayIconPng(size = 32, active = true) {
-  const raw = Buffer.alloc(size * (1 + size * 4), 0)
-  const [rCol, gCol, bCol] = active ? [11, 74, 34] : [78, 99, 85]
-
-  const bars = [
-    { x0: 0.26, x1: 0.72, y0: 0.16, y1: 0.27 },
-    { x0: 0.22, x1: 0.88, y0: 0.31, y1: 0.42 },
-    { x0: 0.12, x1: 0.86, y0: 0.46, y1: 0.57 },
-    { x0: 0.10, x1: 0.78, y0: 0.61, y1: 0.72 },
-    { x0: 0.26, x1: 0.72, y0: 0.76, y1: 0.87 },
-  ]
-
-  for (let y = 0; y < size; y += 1) {
-    const rowOffset = y * (1 + size * 4)
-    raw[rowOffset] = 0
-    const ny = (y + 0.5) / size
-    for (let x = 0; x < size; x += 1) {
-      const nx = (x + 0.5) / size
-      let inside = false
-      for (const bar of bars) {
-        if (nx >= bar.x0 && nx <= bar.x1 && ny >= bar.y0 && ny <= bar.y1) {
-          inside = true
-          break
-        }
-      }
-      const px = rowOffset + 1 + x * 4
-      if (inside) {
-        raw[px] = rCol
-        raw[px + 1] = gCol
-        raw[px + 2] = bCol
-        raw[px + 3] = 255
-      }
-    }
+/** RGBA-Pixel als PNG-Datei im Speicher. */
+export function encodePng({ width, height, pixels }) {
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width, 0)
+  header.writeUInt32BE(height, 4)
+  header.set([8, 6, 0, 0, 0], 8)
+  const raw = Buffer.alloc((width * 4 + 1) * height)
+  for (let y = 0; y < height; y += 1) {
+    pixels.copy(raw, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4)
   }
-
-  const ihdr = Buffer.alloc(13)
-  ihdr.writeUInt32BE(size, 0)
-  ihdr.writeUInt32BE(size, 4)
-  ihdr[8] = 8
-  ihdr[9] = 6
-  ihdr[10] = 0
-  ihdr[11] = 0
-  ihdr[12] = 0
-
-  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
   return Buffer.concat([
-    signature,
-    pngChunk('IHDR', ihdr),
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk('IHDR', header),
     pngChunk('IDAT', zlib.deflateSync(raw)),
     pngChunk('IEND', Buffer.alloc(0)),
   ])
+}
+
+const trayIcons = new Map()
+
+/** Das Symbol im Infobereich; pausiert ist es grau und ohne Bernstein. */
+export function buildTrayIconPng(size = 32, active = true) {
+  const key = `${size}:${active}`
+  if (!trayIcons.has(key)) trayIcons.set(key, encodePng(drawMark(size, size, 0.88, { corner: 7, active })))
+  return trayIcons.get(key)
 }

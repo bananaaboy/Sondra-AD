@@ -65,11 +65,11 @@ const mock = http.createServer(async (req, res) => {
   if (u.pathname === '/drive/v3/files' && req.method === 'GET') {
     const q = u.searchParams.get('q') || ''
     if (q.includes('trashed = true')) return json(res, { files: [] })
-    const parent = q.match(/'([^']+)' in parents/)?.[1]
+    const parents = [...q.matchAll(/'([^']+)' in parents/g)].map((m) => m[1])
     const name = q.match(/name = '([^']+)'/)?.[1]
     const list = [...files.values()].filter(
       (f) =>
-        (!parent || f.parents.includes(parent)) &&
+        (!parents.length || parents.some((id) => f.parents.includes(id))) &&
         (!name || f.name === name) &&
         (!q.includes("mimeType = 'application/vnd.google-apps.folder'") || f.mimeType === FOLDER) &&
         (!q.includes("mimeType != 'application/vnd.google-apps.folder'") || f.mimeType !== FOLDER),
@@ -249,6 +249,8 @@ const page = await ctx.newPage()
 await page.addInitScript((theme) => {
   try {
     localStorage.setItem('sondra:theme', theme)
+    // Zeitlose Bilder: ohne Schnee und andere Festtage.
+    localStorage.setItem('sondra:festtage', JSON.stringify(Object.fromEntries(['neujahr', 'valentin', 'ostern', 'bundesfeier', 'halloween', 'schnee', 'weihnachten'].map((id) => [id, 'off']))))
   } catch {}
 }, THEME)
 await page.goto(engine.url, { waitUntil: 'networkidle' })

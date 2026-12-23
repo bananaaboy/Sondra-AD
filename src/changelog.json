@@ -1,6 +1,24 @@
 {
   "versions": [
     {
+      "version": "1.1.0",
+      "date": "2026-12-23",
+      "items": [
+        "Gleiche Farben, eigenes Zeichen: Sondra AD trägt jetzt dieselben Farben wie Sondra. Damit Sie die beiden trotzdem auf einen Blick unterscheiden, gibt es nur hier Bernstein: in den beiden unteren Balken des Logos, im „AD“, im Streifen am oberen Rand und unter dem offenen Reiter. Auch die Symbole in Taskleiste und Infobereich sind so gezeichnet.",
+        "Nichts geht mehr verloren: „Lesen“, Archiv-Markierungen und Sendetage aus Sondra bleiben in der gemeinsamen Merkliste erhalten, wenn Sondra AD sie zurückschreibt. Das gilt auch für alles, was eine neuere Sondra-Fassung dort noch ablegt.",
+        "AniWorld und SerienStream: Sondra AD versteht die neuen Adressen ohne „/stream/“ und den neuen Aufbau beider Seiten. Alte Adressen auf Ihrer Merkliste funktionieren weiter.",
+        "Ein Kalender für beide: Termine und Sendetage gleichen sich über Google Drive in beide Richtungen mit Sondra ab.",
+        "Archiv: Serien, die Sie in Sondra archivieren, lädt Sondra AD nicht mehr von selbst. In der Merkliste sind sie gekennzeichnet und lassen sich dort auch wieder hervorholen.",
+        "Schnellerer Abgleich: Es werden nur noch die eigenen Ordner gelesen, mehrere auf einmal. „Lesen“ und die Galerie bleiben außen vor.",
+        "Papierkorb: Wird der Speicher knapp, löscht Sondra AD aus dem Drive-Papierkorb nur noch Serienfolgen endgültig, nie Bilder der Galerie oder Kapitel.",
+        "Übernahme aus der Sondra-App: Die Merkliste der App wird jetzt gefunden. Ist sie mit einer PIN verschlüsselt, sagt Sondra AD das und nennt den Weg über Google Drive.",
+        "Sondra Wrapped: Folgen, die Sondra AD lädt, zählen im Jahresrückblick von Sondra mit. Abschalten lässt sich das unter Einstellungen → Verbindung.",
+        "Neue Gestaltung: Jede Seite beginnt mit einem Kopf aus Formen, die Einstellungen und „Was ist neu“ sind neu geordnet, und die Oberfläche nutzt die ganze Fensterbreite.",
+        "Schnellsuche: Strg+K öffnet Serien, Einstellungen und Aktionen. Eine eingefügte Adresse landet von dort direkt in der Warteschlange.",
+        "Festtage: Schnee, Neujahr, Halloween und mehr erscheinen zu ihrer Zeit wie in Sondra. Unter Einstellungen → Darstellung schalten Sie sie einzeln ab."
+      ]
+    },
+    {
       "version": "1.0.7",
       "date": "2026-11-27",
       "items": [

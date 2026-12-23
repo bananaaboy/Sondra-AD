@@ -4,7 +4,7 @@
   <rect x="9.0" y="5.35" width="13.99" height="3.3" rx="1.65" />
   <rect x="7.73" y="9.85" width="20.95" height="3.3" rx="1.65" />
   <rect x="4.6" y="14.35" width="22.8" height="3.3" rx="1.65" />
-  <rect x="3.33" y="18.85" width="20.95" height="3.3" rx="1.65" />
-  <rect x="9.0" y="23.35" width="13.99" height="3.3" rx="1.65" />
+  <rect x="3.33" y="18.85" width="20.95" height="3.3" rx="1.65" fill="#f0a13c" />
+  <rect x="9.0" y="23.35" width="13.99" height="3.3" rx="1.65" fill="#f0a13c" />
   </g>
 </svg>

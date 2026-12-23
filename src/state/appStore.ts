@@ -8,6 +8,7 @@ import type {
   QueueJob,
   SavedLinkItem,
   SeriesOverride,
+  SettingsPart,
   ShutdownState,
   StorageReport,
   ToolsStatusInfo,
@@ -116,7 +117,14 @@ export interface AppState {
   storage: StorageReport | null
   loadingStorage: boolean
 
+  /** Der offene Teil der Einstellungen; `null` ist auf dem Handy die Liste der Teile. */
+  settingsPart: SettingsPart | null
+  /** Was die Schnellsuche der Merkliste mitgibt: ein Suchwort oder „Serie hinzufügen“. */
+  merkFocus: { query?: string; add?: boolean; at: number } | null
+
   setPanel: (next: PanelId) => void
+  openSettings: (part: SettingsPart | null) => void
+  openMerkliste: (focus: { query?: string; add?: boolean }) => void
   bootstrap: () => Promise<void>
   refreshStorage: () => Promise<void>
   refreshCalendar: () => Promise<void>
@@ -135,6 +143,7 @@ export interface AppState {
   upsertSeries: (item: Partial<SavedLinkItem> & { checkImmediately?: boolean }) => Promise<void>
   removeSeries: (id: string) => Promise<void>
   setSeriesOverride: (seriesId: string, override: SeriesOverride | null) => Promise<void>
+  setSeriesArchived: (id: string, archived: boolean) => Promise<void>
   addQueueUrl: (payload: { url: string; language?: string; mode?: string; videoPref?: string }) => Promise<number>
   retryJob: (id: string, preferredHoster?: string | null) => Promise<void>
   retryAllFailed: () => Promise<number>
@@ -180,6 +189,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   reminderLines: [],
   storage: null,
   loadingStorage: false,
+  settingsPart: null,
+  merkFocus: null,
 
   setPanel: (next) => {
     const prev = get().panel
@@ -191,6 +202,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       window.history.pushState(null, '', url)
     }
     set({ panel: next, enterDirection: dir })
+    window.scrollTo(0, 0)
+  },
+
+  openSettings: (part) => {
+    set({ settingsPart: part })
+    get().setPanel('einstellungen')
+  },
+
+  openMerkliste: (focus) => {
+    set({ merkFocus: { ...focus, at: Date.now() } })
+    get().setPanel('merkliste')
   },
 
   bootstrap: async () => {
@@ -385,8 +407,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       merkItems: SavedLinkItem[]
       merkMeta: { lastSyncAt: number; lastCheckAt: number; nextCheckAt: number }
       episodeIndex: { downloaded: Record<string, EpisodeRecord>; archived: Record<string, EpisodeRecord> }
+      calendar?: CalendarSnapshot
     }>('merkliste/sync', { body: {} })
-    set({ merkItems: res.merkItems, merkMeta: res.merkMeta, episodeIndex: res.episodeIndex })
+    set({
+      merkItems: res.merkItems,
+      merkMeta: res.merkMeta,
+      episodeIndex: res.episodeIndex,
+      ...(res.calendar ? { calendar: res.calendar } : {}),
+    })
   },
 
   upsertSeries: async (item) => {
@@ -396,6 +424,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   removeSeries: async (id) => {
     const res = await apiCall<{ merkItems: SavedLinkItem[] }>('merkliste/remove', { body: { id } })
+    set({ merkItems: res.merkItems })
+  },
+
+  setSeriesArchived: async (id, archived) => {
+    const res = await apiCall<{ merkItems: SavedLinkItem[] }>('merkliste/archive', { body: { id, archived } })
     set({ merkItems: res.merkItems })
   },
 
