@@ -1,4 +1,5 @@
-// Store-Grafiken für Sondra Studio AD aus Logo, Markenfarben und echten Screenshots.
+// Superheldengrafik für Sondra Studio AD aus Logo, Markenfarben und echten Screenshots.
+// Poster, Verpackung und Kacheln kommen aus Canva; ohne --alle bleiben sie, wie sie sind.
 // Aufruf im Repo-Ordner: node scripts/store/store-art.mjs store/screenshots store/grafiken
 import fs from 'node:fs'
 import path from 'node:path'
@@ -111,7 +112,7 @@ jobs.push({
 })
 
 const browser = await chromium.launch({ ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}) })
-for (const job of jobs) {
+for (const job of jobs.filter((job) => process.argv.includes('--alle') || job.file.startsWith('Hero-'))) {
   const page = await browser.newPage({ viewport: { width: job.w, height: job.h }, deviceScaleFactor: 1 })
   await page.setContent(job.html, { waitUntil: 'load' })
   await page.evaluate(async () => { await document.fonts.ready; await Promise.all([...document.images].map((i) => i.decode().catch(() => {}))) })

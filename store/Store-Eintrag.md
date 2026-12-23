@@ -149,4 +149,7 @@ Lizge
 | 71 × 71 | `grafiken/Kachel-71x71.png` |
 | Superheldengrafik 16:9 (ohne Produkttitel) | `grafiken/Hero-3840x2160.png` |
 
+Poster, Verpackung und die drei Kacheln sind in Canva gezeichnet, im selben Aufbau wie die
+von Sondra Studio. `scripts/store/store-art.mjs` zeichnet nur noch die Superheldengrafik.
+
 Xbox-Bilder, Trailer, kurzer Titel und Sprachtitel bleiben leer – wie bei Sondra Studio.
