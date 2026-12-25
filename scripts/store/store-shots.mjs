@@ -10,17 +10,48 @@ const OUT = process.argv[2]
 const THEME = process.argv[3] || 'light'
 fs.mkdirSync(OUT, { recursive: true })
 process.chdir(REPO)
+process.env.SONDRA_TEST_ALLOW_LOCAL = '1'
 
 const { chromium } = await import(path.join(REPO, 'node_modules/playwright-core/index.mjs'))
 
+// `out` ist die letzte erschienene Folge, `have` die letzte, die schon in Drive liegt.
 const SERIES = [
-  { id: 's1', title: 'Lord of Mysteries', eps: 12, seen: 6, rating: 5, status: 'watching', airing: { weekday: 5, time: '17:00', remind: 10 } },
-  { id: 's2', title: 'The Eminence in Shadow', eps: 20, seen: 12, rating: 5, status: 'watching', airing: { weekday: 2, time: '16:30', remind: 0 } },
-  { id: 's3', title: 'A Certain Magical Index', eps: 24, seen: 4, rating: 4, status: 'watching', airing: { weekday: 4 } },
-  { id: 's4', title: "JoJo's Bizarre Adventure", eps: 26, seen: 11, rating: 5, status: 'watching', airing: { weekday: 3, time: '18:00', remind: 30 } },
-  { id: 's5', title: 'Re:Zero', eps: 25, seen: 2, rating: 5, status: 'watching', airing: { weekday: 0, time: '18:30' } },
-  { id: 's6', title: 'Naruto', eps: 220, seen: 47, rating: 4, status: 'paused' },
+  { id: 's1', title: 'Lord of Mysteries', out: 7, have: 6, seen: 6, rating: 5, status: 'ongoing' },
+  { id: 's2', title: 'The Eminence in Shadow', out: 14, have: 13, seen: 12, rating: 5, status: 'watching' },
+  { id: 's3', title: 'Solo Leveling', out: 5, have: 5, seen: 3, rating: 4, status: 'ongoing' },
+  { id: 's4', title: "JoJo's Bizarre Adventure", out: 13, have: 12, seen: 11, rating: 5, status: 'watching' },
+  { id: 's5', title: 'Re:Zero', out: 4, have: 3, seen: 2, rating: 5, status: 'watching' },
+  { id: 's6', title: 'Sousou no Frieren', out: 9, have: 9, seen: 8, rating: 5, status: 'watching', airing: { weekday: 5, time: '23:00', remind: 10 } },
+  { id: 's7', title: 'A Certain Magical Index', out: 24, have: 24, seen: 24, rating: 4, status: 'done' },
+  { id: 's8', title: 'Naruto', out: 220, have: 50, seen: 47, rating: 4, status: 'paused' },
 ]
+
+// Der eingebundene Sendeplan dieser Woche: Tag ab Montag, Serie, Folge, Uhrzeit.
+const PLAN = [
+  [0, 's3', 5, '17:30'],
+  [1, 's5', 4, '18:30'],
+  [2, 's2', 14, '16:30'],
+  [3, 's4', 13, '18:00'],
+  [4, 's1', 7, '17:00'],
+]
+const monday = new Date()
+monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7))
+const ymd = (offset) => {
+  const d = new Date(monday)
+  d.setDate(d.getDate() + offset)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+const sendeplan = () =>
+  [
+    'BEGIN:VCALENDAR',
+    ...PLAN.flatMap(([offset, id, episode, time]) => [
+      'BEGIN:VEVENT',
+      `DTSTART:${ymd(offset).replaceAll('-', '')}T${time.replace(':', '')}00`,
+      `SUMMARY:${SERIES.find((s) => s.id === id).title} S01E${String(episode).padStart(2, '0')}`,
+      'END:VEVENT',
+    ]),
+    'END:VCALENDAR',
+  ].join('\r\n')
 
 // --- simuliertes Google Drive ---------------------------------------------------
 const FOLDER = 'application/vnd.google-apps.folder'
@@ -38,8 +69,7 @@ add('Geräte', 'sondra', { id: 'geraete' })
 for (const s of SERIES) {
   const sf = add(s.title, 'serien')
   const st = add('Staffel 1', sf)
-  const have = Math.min(s.eps, s.seen + (s.status === 'later' ? 2 : 3))
-  for (let e = Math.max(1, have - 4); e <= have; e += 1) {
+  for (let e = Math.max(1, s.have - 4); e <= s.have; e += 1) {
     add(`${s.title} - S01E${String(e).padStart(2, '0')}.mp4`, st, {
       mimeType: 'video/mp4',
       size: 380_000_000 + ((e * 37_000_000) % 160_000_000),
@@ -56,6 +86,7 @@ const mock = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x')
   const chunks = []
   for await (const c of req) chunks.push(c)
+  if (u.pathname === '/sendeplan.ics') return res.writeHead(200, { 'content-type': 'text/calendar' }).end(sendeplan())
   if (u.pathname.endsWith('/about')) {
     return json(res, {
       user: { displayName: 'Beispiel', emailAddress: 'beispiel@example.com' },
@@ -126,7 +157,7 @@ store.saveMerkliste(
     title: s.title,
     language: 'auto',
     season: 1,
-    episode: Math.min(s.eps, s.seen + 1),
+    episode: Math.min(s.out, s.seen + 1),
     mode: 'video',
     audioFormat: 'mp3',
     videoPref: 'untouched',
@@ -136,8 +167,8 @@ store.saveMerkliste(
     rating: s.rating,
     updatedAt: now - i * 3_600_000,
     lastOpenedAt: now - i * 5_400_000,
-    seasons: [{ number: 1, episodes: s.eps, watched: Array.from({ length: s.seen }, (_, k) => k + 1) }],
-    onlineAvailable: { maxSeason: 1, maxEpisode: s.eps, checkedAt: now - 12 * 60_000, hasNew: s.seen < s.eps },
+    seasons: [{ number: 1, episodes: s.out, watched: Array.from({ length: s.seen }, (_, k) => k + 1) }],
+    onlineAvailable: { maxSeason: 1, maxEpisode: s.out, checkedAt: now - 12 * 60_000, hasNew: s.seen < s.out },
     history: s.seen
       ? [{ id: `h-${s.id}`, season: 1, episode: s.seen, at: now - (i + 1) * 7_200_000 }]
       : [],
@@ -152,6 +183,7 @@ for (const f of files.values()) {
   if (!h.sondraSerie) continue
   const s = SERIES.find((x) => x.id === h.sondraSerie)
   store.markEpisodeDownloaded(h.sondraSerie, Number(h.sondraStaffel), Number(h.sondraFolge), {
+    at: now - ((s.have - h.sondraFolge) * 7 + SERIES.indexOf(s)) * 86_400_000 - 3 * 3_600_000,
     driveFileId: f.id,
     fileName: f.name,
     sizeBytes: f.size,
@@ -194,16 +226,15 @@ store.setQueue(
     job({ ...ep('s1', 7), status: 'downloading', progress: 64, loadedBytes: 301_000_000, totalBytes: 470_000_000, speedBps: 8_400_000, etaSeconds: 21, activeHoster: 'Direkt' }),
     job({ ...ep('s2', 14), status: 'uploading', progress: 38, loadedBytes: 160_000_000, totalBytes: 421_000_000, speedBps: 5_100_000, etaSeconds: 51 }),
     job({ ...ep('s4', 13), status: 'queued' }),
-    job({ ...ep('s3', 6), status: 'queued' }),
-    job({ ...ep('s5', 4), status: 'waiting_language', error: 'Wartet auf die gewünschte Sprachfassung.' }),
-    job({ ...ep('s2', 13), status: 'completed', progress: 100, drivePath: 'Serien/The Eminence in Shadow/Staffel 1/The Eminence in Shadow - S01E13.mp4', completedAt: now - 25 * 60_000 }),
-    job({ ...ep('s4', 12), status: 'completed', progress: 100, drivePath: "Serien/JoJo's Bizarre Adventure/Staffel 1/JoJo's Bizarre Adventure - S01E12.mp4", completedAt: now - 95 * 60_000 }),
+    job({ ...ep('s5', 4), status: 'waiting_language', nextRetryAt: now + 3 * 3_600_000, error: 'Bisher nur auf Englisch Sub verfügbar.' }),
+    job({ ...ep('s2', 13), status: 'completed', progress: 100, totalBytes: 438_000_000, drivePath: 'Serien/The Eminence in Shadow/Staffel 1/The Eminence in Shadow - S01E13.mp4', completedAt: now - 25 * 60_000 }),
+    job({ ...ep('s4', 12), status: 'completed', progress: 100, totalBytes: 402_000_000, drivePath: "Serien/JoJo's Bizarre Adventure/Staffel 1/JoJo's Bizarre Adventure - S01E12.mp4", completedAt: now - 95 * 60_000 }),
   ],
   true,
 )
 
 const logs = [
-  ['sync', 'Merkliste geprüft — 2 neue Folge(n) eingereiht', '6 Serie(n) überprüft, 2 Download(s) gestartet.'],
+  ['sync', '2 neue Folgen eingereiht', '7 Serien überprüft.'],
   ['download', 'Folge bereit: The Eminence in Shadow', 'The Eminence in Shadow - S01E13.mp4 liegt in Sondra/Serien/The Eminence in Shadow/Staffel 1.'],
   ['sync', 'Mit Google Drive abgeglichen', 'Sondra-Merkliste.sqlite ist auf allen Geräten aktuell.'],
   ['download', "Folge bereit: JoJo's Bizarre Adventure", "JoJo's Bizarre Adventure - S01E12.mp4 liegt in Sondra/Serien/JoJo's Bizarre Adventure/Staffel 1."],
@@ -211,36 +242,12 @@ const logs = [
 for (const [category, title, message] of logs.reverse()) store.addLog({ category, title, message })
 
 // Kalender
-const cal = engine.scheduler && (await fetch(`${engine.url}api/ad/calendar`).then((r) => r.json()))
-for (const s of SERIES) {
-  if (!s.airing) continue
-  await fetch(`${engine.url}api/ad/calendar/airing`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ seriesId: s.id, airing: s.airing }),
-  })
-}
-const monday = (() => {
-  const d = new Date()
-  d.setDate(d.getDate() - ((d.getDay() + 6) % 7))
-  return d
-})()
-const ymd = (offset) => {
-  const d = new Date(monday)
-  d.setDate(d.getDate() + offset)
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-}
-for (const event of [
-  { title: 'Anime-Abend', date: ymd(4), time: '20:00', endTime: '23:00', repeat: 'weekly', remind: 60 },
-  { title: 'Re:Zero weiterschauen', date: ymd(6), time: '15:00', remind: 30, note: 'ab Folge 3' },
-]) {
-  await fetch(`${engine.url}api/ad/calendar/event`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ event }),
-  })
-}
-void cal
+const send = (route, body) =>
+  fetch(`${engine.url}api/ad/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+for (const s of SERIES) if (s.airing) await send('calendar/airing', { seriesId: s.id, airing: s.airing })
+await send('calendar/event', { event: { title: 'Anime-Abend', date: ymd(4), time: '20:00', endTime: '23:00', repeat: 'weekly', remind: 60 } })
+await send('releases/preview', { url: `${base}/sendeplan.ics` })
+await send('releases/save', { feed: { url: `${base}/sendeplan.ics`, provider: 'ical', label: 'Sendeplan', mode: 'merkliste' } })
 
 // --- Bilder ---------------------------------------------------------------------
 const browser = await chromium.launch({ ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}) })

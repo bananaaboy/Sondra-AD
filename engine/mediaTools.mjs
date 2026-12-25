@@ -35,12 +35,29 @@ export function resolveBindIpv4(chosen) {
   return active ? String(chosen) : detectPrimaryIpv4()
 }
 
+/**
+ * Beendet ein Hilfsprogramm mitsamt allem, was es selbst gestartet hat. `yt-dlp.exe` ist unter Windows nur der Starter
+ * des eigentlichen Programms: Ohne `/t` lädt das nach dem Abbrechen – und nach dem Beenden von Sondra AD – weiter.
+ */
+export function killTree(child) {
+  if (process.platform !== 'win32' || !child.pid) {
+    child.kill()
+    return
+  }
+  try {
+    spawn('taskkill.exe', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill())
+  } catch {
+    child.kill()
+  }
+}
+
 export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
   const ownYtdlp = path.join(dataDir, 'bin', YTDLP_OWN_NAME)
   let cachedYtdlp = null
   let cachedFfmpeg = undefined
   let cachedGpuEncoder = undefined
   let installingYtdlp = null
+  const running = new Set()
 
   function runProcess(bin, args, { timeoutMs = 120_000, signal, onStderrLine, onStdoutLine } = {}) {
     return new Promise((resolve) => {
@@ -50,15 +67,16 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
       } catch (err) {
         return resolve({ code: -1, stdout: '', stderr: String(err?.message ?? err), missing: true })
       }
+      running.add(child)
       let stdout = ''
       let stderr = ''
       let stdoutBuf = ''
       let stderrBuf = ''
-      const timer = timeoutMs > 0 ? setTimeout(() => child.kill('SIGKILL'), timeoutMs) : null
-      const onAbort = () => child.kill('SIGTERM')
+      const timer = timeoutMs > 0 ? setTimeout(() => killTree(child), timeoutMs) : null
+      const onAbort = () => killTree(child)
       if (signal) {
         if (signal.aborted) {
-          child.kill('SIGTERM')
+          onAbort()
         } else {
           signal.addEventListener('abort', onAbort, { once: true })
         }
@@ -83,14 +101,17 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
           for (const line of lines) if (line.trim()) onStderrLine(line.trim())
         }
       })
-      child.on('error', (err) => {
+      const settle = () => {
+        running.delete(child)
         if (timer) clearTimeout(timer)
         signal?.removeEventListener('abort', onAbort)
+      }
+      child.on('error', (err) => {
+        settle()
         resolve({ code: -1, stdout, stderr: String(err?.message ?? err), missing: err.code === 'ENOENT' })
       })
       child.on('close', (code) => {
-        if (timer) clearTimeout(timer)
-        signal?.removeEventListener('abort', onAbort)
+        settle()
         resolve({ code: code ?? -1, stdout, stderr })
       })
     })
@@ -316,9 +337,11 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     }
   }
 
+  /** `nameFromPage`: Die Datei heißt wie das Video, weil der Auftrag noch keinen Titel hat. */
   async function downloadViaYtdlp({
     url,
     outputPathNoExt,
+    nameFromPage = false,
     mode = 'video',
     videoPref = 'best',
     audioFormat = 'mp3',
@@ -399,7 +422,7 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
         args.push('--merge-output-format', 'mp4')
       }
 
-      args.push('-o', `${outputPathNoExt}.%(ext)s`, '--', url)
+      args.push('-o', nameFromPage ? path.join(path.dirname(outputPathNoExt), '%(title).140B.%(ext)s') : `${outputPathNoExt}.%(ext)s`, '--', url)
       return args
     }
 
@@ -459,7 +482,7 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     const basePrefix = path.basename(outputPathNoExt) + '.'
     const created = fs
       .readdirSync(dir)
-      .filter((name) => name.startsWith(basePrefix) && !name.endsWith('.part') && !name.endsWith('.ytdl'))
+      .filter((name) => (nameFromPage || name.startsWith(basePrefix)) && !name.endsWith('.part') && !name.endsWith('.ytdl'))
       .map((name) => path.join(dir, name))
       .sort((a, b) => fs.statSync(b).size - fs.statSync(a).size)[0]
 
@@ -469,6 +492,31 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     return created
   }
 
+  /** So entsteht das gewünschte Tonformat; „original“ kopiert die Tonspur, wenn es geht. */
+  const AUDIO_CODECS = {
+    mp3: [['-c:a', 'libmp3lame', '-b:a', '192k']],
+    opus: [['-c:a', 'libopus', '-compression_level', '4', '-b:a', '160k']],
+    flac: [['-c:a', 'flac']],
+    wav: [['-c:a', 'pcm_s16le']],
+    m4a: [['-c:a', 'aac', '-b:a', '192k']],
+    original: [['-c:a', 'copy'], ['-c:a', 'aac', '-b:a', '192k']],
+  }
+
+  /** Nimmt nur den Ton aus einer geladenen Folge. */
+  async function extractAudio({ inputFile, outputFile, audioFormat = 'original', signal }) {
+    const bin = findFfmpeg()
+    if (!bin) return false
+    for (const codec of AUDIO_CODECS[audioFormat] ?? AUDIO_CODECS.m4a) {
+      const args = ['-y', '-i', inputFile, '-map', '0:a:0', '-vn', ...codec, outputFile]
+      const res = await runProcess(bin, args, { timeoutMs: 60 * 60_000, signal })
+      if (res.code === 0 && fs.existsSync(outputFile) && fs.statSync(outputFile).size > 0) return true
+      fs.rmSync(outputFile, { force: true })
+      if (signal?.aborted) break
+    }
+    return false
+  }
+
+  /** Streams, die Sondra AD nicht selbst zusammensetzen kann (getrennte Tonspur, andere Verschlüsselung). */
   async function remuxHlsWithFfmpeg({ m3u8Url, referer, outputFile, mode = 'video', audioFormat = 'mp3', signal }) {
     const bin = findFfmpeg()
     if (!bin) return false
@@ -486,12 +534,7 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
 
     const args = ['-y', '-headers', headersArg, '-i', m3u8Url]
     if (mode === 'audio') {
-      const fmt = audioFormat === 'original' ? 'm4a' : audioFormat
-      if (fmt === 'mp3') args.push('-vn', '-c:a', 'libmp3lame', '-b:a', '192k')
-      else if (fmt === 'opus') args.push('-vn', '-c:a', 'libopus', '-compression_level', '4', '-b:a', '160k')
-      else if (fmt === 'flac') args.push('-vn', '-c:a', 'flac')
-      else if (fmt === 'wav') args.push('-vn', '-c:a', 'pcm_s16le')
-      else args.push('-vn', '-c:a', 'aac', '-b:a', '192k')
+      args.push('-vn', ...(AUDIO_CODECS[audioFormat === 'original' ? 'm4a' : audioFormat] ?? AUDIO_CODECS.m4a)[0])
     } else {
       args.push('-c', 'copy', '-bsf:a', 'aac_adtstoasc')
     }
@@ -592,6 +635,8 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
   }
 
   return {
+    /** Beim Beenden: Kein Hilfsprogramm läuft weiter. */
+    stop: () => running.forEach(killTree),
     locateYtdlp,
     ensureYtdlp,
     installYtdlp,
@@ -599,6 +644,7 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     detectGpuEncoder,
     listPlaylistEntries,
     downloadViaYtdlp,
+    extractAudio,
     remuxHlsWithFfmpeg,
     remuxToMp4,
     compressVideoForArchive,

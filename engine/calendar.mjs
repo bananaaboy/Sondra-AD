@@ -1,13 +1,14 @@
 /**
- * Der Kalender – dieselben Regeln wie in Sondra (`src/lib/calendar.ts` in
- * bananaaboy/Sondra): eine Woche ab Montag, Tage als `YYYY-MM-DD`, Uhrzeiten als
- * `HH:MM` der Wanduhr, Serien nur mit selbst eingetragenem Sendetag (nie geschätzt)
- * und nur, solange sie geschaut werden, dazu eigene Termine mit Wiederholung,
- * Notiz und Erinnerung.
+ * Der Kalender wie in Sondra: Serien nur mit selbst eingetragenem Sendetag (nie geschätzt)
+ * und nur, solange sie verfolgt werden, dazu eigene Termine mit Wiederholung, Notiz und
+ * Erinnerung. Seit Sondra 1.3.11 kennt eine Serie ihren Zeitraum: ab wann sie läuft, bis
+ * wann, und wann es nach einer Pause weitergeht. Welcher Eintrag auf welchen Tag fällt,
+ * steht in `shared/calendarRules.mjs`.
  *
- * Mit Google Drive ist es derselbe Kalender: Eigene Termine gleicht `sharedFiles.mjs`
- * über `Sondra/Kalender/Sondra-Kalender.json` ab, Sendetage stehen auf den Serien der
- * Merkliste. Ohne Drive liegen die Termine nur in `kalender.json` im Datenordner.
+ * Mit Google Drive ist es derselbe Kalender: Eigene Termine und eingebundene
+ * Release-Kalender gleicht `sharedFiles.mjs` über `Sondra/Kalender/Sondra-Kalender.json`
+ * ab, Sendetage stehen auf den Serien der Merkliste. Ohne Drive liegt alles nur in
+ * `kalender.json` im Datenordner.
  *
  * Unterschied zu Sondra: Erinnert wird vom Hintergrunddienst – also auch bei
  * geschlossenem Fenster und auf einem Server.
@@ -15,90 +16,16 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { normalizeAiring } from '../shared/merklisteMerge.mjs'
-
-export { normalizeAiring }
-
-const pad = (n) => String(n).padStart(2, '0')
-
-export function formatYmd(year, month, day) {
-  return `${String(year).padStart(4, '0')}-${pad(month)}-${pad(day)}`
-}
-
-export function parseYmd(text) {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(text ?? ''))
-  if (!match) return null
-  const [y, m, d] = [Number(match[1]), Number(match[2]), Number(match[3])]
-  const check = new Date(Date.UTC(y, m - 1, d))
-  return check.getUTCFullYear() === y && check.getUTCMonth() === m - 1 && check.getUTCDate() === d ? { y, m, d } : null
-}
-
-export function addDays(ymd, n) {
-  const parts = parseYmd(ymd)
-  if (!parts) return ymd
-  const moved = new Date(Date.UTC(parts.y, parts.m - 1, parts.d + n))
-  return formatYmd(moved.getUTCFullYear(), moved.getUTCMonth() + 1, moved.getUTCDate())
-}
-
-/** 0 = Montag … 6 = Sonntag. */
-export function weekdayOf(ymd) {
-  const parts = parseYmd(ymd)
-  if (!parts) return 0
-  return (new Date(Date.UTC(parts.y, parts.m - 1, parts.d)).getUTCDay() + 6) % 7
-}
-
-export function todayYmd(now = new Date()) {
-  return formatYmd(now.getFullYear(), now.getMonth() + 1, now.getDate())
-}
-
-export const isTime = (text) => typeof text === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(text)
-
-export function startsAt(ymd, time) {
-  const parts = parseYmd(ymd)
-  const [hours, minutes] = isTime(time) ? time.split(':').map(Number) : [0, 0]
-  return parts ? new Date(parts.y, parts.m - 1, parts.d, hours, minutes) : new Date(NaN)
-}
-
-export function occursOn(event, ymd) {
-  if (ymd < event.date) return false
-  if (event.repeat === 'daily') return true
-  if (event.repeat === 'weekly') return weekdayOf(ymd) === weekdayOf(event.date)
-  return ymd === event.date
-}
-
-const airsOn = (series, ymd) =>
-  Boolean(series.airing) && (series.status ?? 'watching') === 'watching' && series.airing.weekday === weekdayOf(ymd)
-
-export function itemsOn(ymd, events, series) {
-  const own = events
-    .filter((event) => occursOn(event, ymd))
-    .map((event) => ({
-      key: `event:${event.id}`,
-      kind: 'event',
-      id: event.id,
-      title: event.title,
-      date: ymd,
-      ...(event.time ? { time: event.time } : {}),
-      ...(event.endTime ? { endTime: event.endTime } : {}),
-      ...(event.note ? { note: event.note } : {}),
-      ...(event.remind !== undefined ? { remind: event.remind } : {}),
-      repeat: event.repeat,
-    }))
-  const airing = series
-    .filter((entry) => airsOn(entry, ymd))
-    .map((entry) => ({
-      key: `series:${entry.id}`,
-      kind: 'series',
-      id: entry.id,
-      title: entry.title,
-      date: ymd,
-      ...(entry.airing?.time ? { time: entry.airing.time } : {}),
-      ...(entry.airing?.remind !== undefined ? { remind: entry.airing.remind } : {}),
-    }))
-  return [...own, ...airing].sort(
-    (a, b) => (a.time ?? '').localeCompare(b.time ?? '') || a.title.localeCompare(b.title, 'de'),
-  )
-}
+import { addDays, isTime, itemsOn, parseYmd, startsAt, todayYmd } from '../shared/calendarRules.mjs'
+import { LOCKED_NAME, isLocked, normalizeAiring } from '../shared/merklisteMerge.mjs'
+import {
+  FEEDS_MAX,
+  cleanFeedsRemoved,
+  cleanGoal,
+  laterGoal,
+  mergeCalendarFeeds,
+  normalizeCalendarFeed,
+} from '../shared/releaseFeeds.mjs'
 
 export const REMIND_GRACE_MS = 30 * 60_000
 
@@ -175,13 +102,40 @@ function cleanRemoved(raw, now = Date.now()) {
   )
 }
 
-const calendarFile = (events, removed) => ({ v: 1, kind: 'sondra-kalender', events, removed })
+const FILE_KEYS = ['v', 'kind', 'events', 'removed', 'goal', 'feeds', 'feedsRemoved']
+
+/** Was eine neuere Sondra-App zusätzlich in die Datei legt, bleibt unverändert darin stehen. */
+const otherKeys = (raw) =>
+  Object.fromEntries(
+    Object.entries(raw)
+      .filter(([key, value]) => !FILE_KEYS.includes(key) && value !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : 1)),
+  )
+
+/** Wochenziel und Quellen stehen nur in der Datei, wenn es sie gibt – wie in Sondra. */
+const calendarFile = (events, removed, { goal, feeds = [], feedsRemoved = {}, other = {} } = {}) => ({
+  v: 1,
+  kind: 'sondra-kalender',
+  events,
+  removed,
+  ...(goal ? { goal } : {}),
+  ...(feeds.length > 0 ? { feeds } : {}),
+  ...(Object.keys(feedsRemoved).length > 0 ? { feedsRemoved } : {}),
+  ...other,
+})
+
+const readFeeds = (raw) => (Array.isArray(raw) ? raw.map(normalizeCalendarFeed).filter(Boolean) : [])
 
 /** Kalenderdatei eines anderen Geräts, geprüft; null, wenn es keine ist. */
 export function readCalendarFile(raw) {
   if (!raw || typeof raw !== 'object') return null
   if (raw.v !== 1 || raw.kind !== 'sondra-kalender' || !Array.isArray(raw.events)) return null
-  return calendarFile(raw.events.map(normalizeEvent).filter(Boolean).slice(0, EVENTS_MAX), cleanRemoved(raw.removed))
+  return calendarFile(raw.events.map(normalizeEvent).filter(Boolean).slice(0, EVENTS_MAX), cleanRemoved(raw.removed), {
+    goal: cleanGoal(raw.goal),
+    feeds: readFeeds(raw.feeds),
+    feedsRemoved: cleanFeedsRemoved(raw.feedsRemoved),
+    other: otherKeys(raw),
+  })
 }
 
 /** Zwei Kalender als einer – Zeichen für Zeichen dieselbe Regel wie `mergeCalendars` in Sondra. */
@@ -200,13 +154,19 @@ export function mergeCalendars(a, b) {
     .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0))
     .slice(0, EVENTS_MAX)
   for (const entry of events) delete removed[entry.id]
-  return calendarFile(events, cleanRemoved(removed))
+  const sources = mergeCalendarFeeds(a.feeds, b.feeds, a.feedsRemoved, b.feedsRemoved)
+  return calendarFile(events, cleanRemoved(removed), {
+    goal: laterGoal(a.goal, b.goal),
+    feeds: sources.feeds,
+    feedsRemoved: sources.removed,
+    other: otherKeys({ ...a, ...b }),
+  })
 }
 
 export function createCalendarStore({ dataDir, store }) {
   const file = path.join(dataDir, 'kalender.json')
   // `airing` hält nur noch Sendetage aus Versionen vor 1.1.0, bis sie auf den Serien stehen.
-  let state = { events: [], removed: {}, airing: {}, told: {}, migrated: false }
+  let state = { events: [], removed: {}, goal: null, feeds: [], feedsRemoved: {}, other: {}, airing: {}, told: {}, migrated: false }
 
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -215,6 +175,10 @@ export function createCalendarStore({ dataDir, store }) {
         ? parsed.events.map(normalizeEvent).filter(Boolean).slice(0, EVENTS_MAX)
         : [],
       removed: cleanRemoved(parsed?.removed),
+      goal: cleanGoal(parsed?.goal),
+      feeds: readFeeds(parsed?.feeds).slice(0, FEEDS_MAX),
+      feedsRemoved: cleanFeedsRemoved(parsed?.feedsRemoved),
+      other: parsed?.other && typeof parsed.other === 'object' ? parsed.other : {},
       airing: Object.fromEntries(
         Object.entries(parsed?.airing && typeof parsed.airing === 'object' ? parsed.airing : {})
           .map(([id, a]) => [id, normalizeAiring(a)])
@@ -254,10 +218,11 @@ export function createCalendarStore({ dataDir, store }) {
     save()
   }
 
-  function seriesList() {
+  /** `masked`: gesperrte Serien ohne ihren Namen – für Erinnerungen, die auch andere sehen können. */
+  function seriesList({ masked = false } = {}) {
     return store.getMerkItems().map((item) => ({
       id: item.id,
-      title: item.title,
+      title: masked && isLocked(item) ? LOCKED_NAME : item.title,
       status: item.status ?? 'watching',
       ...(item.airing ?? state.airing[item.id] ? { airing: item.airing ?? state.airing[item.id] } : {}),
     }))
@@ -268,6 +233,29 @@ export function createCalendarStore({ dataDir, store }) {
       events: state.events.map((e) => ({ ...e })),
       airing: Object.fromEntries(seriesList().filter((s) => s.airing).map((s) => [s.id, s.airing])),
     }
+  }
+
+  const feeds = () => state.feeds.map((feed) => ({ ...feed }))
+
+  /** Eine Quelle hinzufügen oder ändern. Ohne gültige Adresse oder über der Höchstzahl: null. */
+  function saveFeed(raw) {
+    const had = state.feeds.find((feed) => feed.id === raw?.id)
+    const id = had?.id ?? `feed-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    const feed = normalizeCalendarFeed({ ...had, ...raw, id, updatedAt: Date.now() })
+    if (!feed) return null
+    const others = state.feeds.filter((existing) => existing.id !== feed.id)
+    if (others.length >= FEEDS_MAX) return null
+    state.feeds = [...others, feed]
+    changed()
+    return feed
+  }
+
+  function deleteFeed(id) {
+    if (!state.feeds.some((feed) => feed.id === id)) return false
+    state.feeds = state.feeds.filter((feed) => feed.id !== id)
+    state.feedsRemoved = cleanFeedsRemoved({ ...state.feedsRemoved, [id]: Date.now() })
+    changed()
+    return true
   }
 
   /**
@@ -331,14 +319,14 @@ export function createCalendarStore({ dataDir, store }) {
   function takeDueReminders(now = new Date()) {
     const nowMs = now.getTime()
     state.told = Object.fromEntries(Object.entries(state.told).filter(([, at]) => typeof at === 'number' && nowMs - at < 7 * DAY_MS))
-    const due = dueReminders(now, state.events, seriesList(), state.told)
+    const due = dueReminders(now, state.events, seriesList({ masked: true }), state.told)
     if (due.length === 0) return []
     for (const entry of due) state.told[entry.key] = nowMs
     save()
     return due
   }
 
-  const local = () => mergeCalendars(calendarFile(state.events, state.removed), calendarFile([], {}))
+  const local = () => mergeCalendars(calendarFile(state.events, state.removed, state), calendarFile([], {}))
   const sharedDoc = {
     path: ['Kalender'],
     file: 'Sondra-Kalender.json',
@@ -348,10 +336,27 @@ export function createCalendarStore({ dataDir, store }) {
     apply: (merged) => {
       state.events = merged.events
       state.removed = merged.removed
+      state.goal = merged.goal ?? null
+      state.feeds = merged.feeds ?? []
+      state.feedsRemoved = merged.feedsRemoved ?? {}
+      state.other = otherKeys(merged)
       changed(false)
     },
-    empty: (value) => value.events.length === 0 && Object.keys(value.removed).length === 0,
+    empty: (value) =>
+      value.events.length === 0 && Object.keys(value.removed).length === 0 && !value.goal && !value.feeds && !value.feedsRemoved,
   }
 
-  return { snapshot, seriesList, saveEvent, deleteEvent, setAiring, moveAiringToSeries, takeDueReminders, sharedDoc }
+  return {
+    snapshot,
+    seriesList,
+    saveEvent,
+    deleteEvent,
+    setAiring,
+    feeds,
+    saveFeed,
+    deleteFeed,
+    moveAiringToSeries,
+    takeDueReminders,
+    sharedDoc,
+  }
 }

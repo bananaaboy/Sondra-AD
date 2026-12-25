@@ -2,14 +2,17 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
-import { normalizeMerkItem, readSharedMerkliste, sharedSqliteBytes } from '../shared/merklisteMerge.mjs'
+import { isLocked, normalizeMerkItem, readSharedMerkliste, sharedSqliteBytes } from '../shared/merklisteMerge.mjs'
 
 const MAX_LOGS = 3000
+/** Seit 1.1.1 kennt die Merkliste auch „Laufend“, „Hiatus“ und „Angekündigt“ (Fassung 2 der Einstellungen). */
+const CONFIG_VERSION = 2
 
 export function defaultConfig(dataDir) {
   const downloadsBase = path.join(os.homedir(), 'Downloads')
   const host = os.hostname() || 'Rechner'
   return {
+    configVersion: CONFIG_VERSION,
     enabled: true,
     autostartWindows: true,
     closeToTray: true,
@@ -49,7 +52,7 @@ export function defaultConfig(dataDir) {
     webdavPassword: '',
     webdavBasePath: '/Sondra',
 
-    watchStatuses: ['watching', 'later', 'done'],
+    watchStatuses: ['watching', 'ongoing', 'hiatus', 'upcoming', 'later', 'done'],
     backlogMode: 'from_current',
     lookaheadLimit: 0,
     seriesOverrides: {},
@@ -103,6 +106,22 @@ export function defaultConfig(dataDir) {
   }
 }
 
+/**
+ * Wer bisher „Am Schauen“ überwachte, bekam auch laufende, pausierende und angekündigte Serien
+ * geladen, denn die Merkliste kannte dafür nur diesen einen Status. Das soll so bleiben.
+ */
+function upgradeConfig(saved) {
+  if (saved.configVersion >= CONFIG_VERSION) return saved
+  const statuses = Array.isArray(saved.watchStatuses) ? saved.watchStatuses : null
+  return {
+    ...saved,
+    configVersion: CONFIG_VERSION,
+    ...(statuses?.includes('watching')
+      ? { watchStatuses: [...new Set([...statuses, 'ongoing', 'hiatus', 'upcoming'])] }
+      : {}),
+  }
+}
+
 function writeAtomic(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
@@ -133,7 +152,7 @@ export function createStore(dataDir) {
   const logsFile = path.join(dataDir, 'logs.jsonl')
 
   const defaults = defaultConfig(dataDir)
-  let config = { ...defaults, ...readJsonSafe(configFile, {}) }
+  let config = { ...defaults, ...upgradeConfig(readJsonSafe(configFile, {})) }
   fs.mkdirSync(config.tempDir, { recursive: true })
 
   let queue = Array.isArray(readJsonSafe(queueFile, [])) ? readJsonSafe(queueFile, []) : []
@@ -150,6 +169,7 @@ export function createStore(dataDir) {
   let episodeIndex = readJsonSafe(historyFile, { downloaded: {}, archived: {} })
   if (!episodeIndex.downloaded || typeof episodeIndex.downloaded !== 'object') episodeIndex.downloaded = {}
   if (!episodeIndex.archived || typeof episodeIndex.archived !== 'object') episodeIndex.archived = {}
+  if (!episodeIndex.skipped || typeof episodeIndex.skipped !== 'object') episodeIndex.skipped = {}
 
   let merkItems = []
   let merkRemoved = {}
@@ -209,7 +229,7 @@ export function createStore(dataDir) {
     return config
   }
 
-  const airingKey = (items) => JSON.stringify(items.map((item) => [item.id, item.title, item.status, item.airing ?? null]))
+  const airingKey = (items) => JSON.stringify(items.map((item) => [item.id, item.title, item.status, item.airing ?? null, isLocked(item)]))
 
   const saveMerkliste = (items, removed = merkRemoved, appState = merkAppState) => {
     const calendarBefore = airingKey(merkItems)
@@ -422,6 +442,24 @@ export function createStore(dataDir) {
     return Boolean(episodeIndex.downloaded[key] || episodeIndex.archived[key])
   }
 
+  /** Folgen, deren Download von Hand abgebrochen wurde: Die Automatik reiht sie nicht wieder ein. */
+  const skipEpisode = (seriesId, season, episode, on = true) => {
+    const key = episodeKey(seriesId, season, episode)
+    if (Boolean(episodeIndex.skipped[key]) === on) return
+    if (on) episodeIndex.skipped[key] = Date.now()
+    else delete episodeIndex.skipped[key]
+    saveEpisodeIndex()
+  }
+
+  /** „Jetzt prüfen“ bei einer Serie holt auch zurück, was dort abgebrochen wurde. */
+  const clearSkipped = (seriesId) => {
+    const before = Object.keys(episodeIndex.skipped)
+    const kept = before.filter((key) => !key.startsWith(`${seriesId}::`))
+    if (kept.length === before.length) return
+    episodeIndex.skipped = Object.fromEntries(kept.map((key) => [key, episodeIndex.skipped[key]]))
+    saveEpisodeIndex()
+  }
+
   flushQueue()
 
   return {
@@ -457,6 +495,9 @@ export function createStore(dataDir) {
     unmarkEpisode,
     removeDownloadHistoryEntry,
     clearDownloadHistory,
+    skipEpisode,
+    clearSkipped,
+    isSkipped: (seriesId, season, episode) => Boolean(episodeIndex.skipped[episodeKey(seriesId, season, episode)]),
     hasEpisode,
     episodeKey,
   }

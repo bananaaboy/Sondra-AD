@@ -4,13 +4,15 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
-import { dayLong, itemsOn, merkItemsForCalendar, todayYmd, weekDates, weekStart, WEEKDAYS_LONG } from '../lib/calendar'
+import { dayItems, dayLong, merkItemsForCalendar, todayYmd, weekDates, weekStart, WEEKDAYS_LONG } from '../lib/calendar'
 import { episodeLabel } from '../lib/format'
+import { jobWord } from '../lib/jobs'
+import { isConcealed } from '../lib/locked'
 import { pastedUrl, quickSearch, type QuickCategory, type QuickEntry } from '../lib/quickSearch'
+import { isArchived, statusLabel, statusOf } from '../lib/series'
 import type { ShapeName } from '../lib/shapes'
 import type { ThemeChoice } from '../lib/theme'
 import { useAppStore } from '../state/appStore'
-import type { QueueStatus, SavedLinkStatus } from '../types'
 import { PANELS, panelMeta } from './panelMeta'
 import { PARTS } from './settings/parts'
 import { ShapeMark } from './ShapeArt'
@@ -31,23 +33,6 @@ const CATEGORY_SHAPE: Record<QuickCategory, ShapeName> = {
   kalender: 'squircle',
   bereich: 'cookie9',
   einstellung: 'gem',
-}
-
-const STATUS: Record<SavedLinkStatus, string> = {
-  watching: 'Am Schauen',
-  later: 'Später',
-  done: 'Fertig',
-  paused: 'Pausiert',
-  dropped: 'Abgebrochen',
-}
-
-const JOB: Partial<Record<QueueStatus, string>> = {
-  downloading: 'Lädt gerade',
-  uploading: 'Wird hochgeladen',
-  queued: 'Eingereiht',
-  retrying: 'Wird erneut versucht',
-  waiting_language: 'Wartet auf die Wunschsprache',
-  failed: 'Fehlgeschlagen',
 }
 
 const SUGGESTIONS = ['Jetzt prüfen', 'Drive', 'Wunschsprache', 'Herunterfahren']
@@ -113,7 +98,7 @@ export function CommandPalette({ themeChoice, onThemeChange }: { themeChoice: Th
       onClick={(event) => {
         if (event.target === dialogRef.current) close()
       }}
-      className="m-auto w-[min(680px,calc(100vw-20px))] overflow-hidden rounded-card bg-canvas p-0 text-prose shadow-2xl ring-1 ring-line backdrop:bg-ink/45 dark:backdrop:bg-black/60"
+      className="m-auto w-[min(680px,calc(100vw-20px))] overflow-hidden rounded-card bg-canvas p-0 text-prose shadow-2xl ring-1 ring-line backdrop:bg-veil"
     >
       {open ? (
         <PaletteBody
@@ -153,6 +138,7 @@ function PaletteBody({
   const merkItems = useAppStore((s) => s.merkItems)
   const queue = useAppStore((s) => s.queue)
   const calendar = useAppStore((s) => s.calendar)
+  const releases = useAppStore((s) => s.releases.entries)
   const enabled = useAppStore((s) => s.config?.enabled ?? true)
   const connected = useAppStore((s) => Boolean(s.drive?.connected))
   const [busy, setBusy] = useState(false)
@@ -231,11 +217,12 @@ function PaletteBody({
     })
 
     for (const item of merkItems) {
+      if (isConcealed(item)) continue
       add('serie', {
         id: `serie:${item.id}`,
         title: item.title,
         subtitle: [
-          item.archive?.state === 'in' ? 'In Sondra archiviert' : STATUS[item.status ?? 'watching'],
+          isArchived(item) ? 'In Sondra archiviert' : statusLabel(statusOf(item)),
           episodeLabel(item.season ?? 1, item.episode ?? 1),
         ].join(' · '),
         words: item.url,
@@ -245,12 +232,11 @@ function PaletteBody({
     }
 
     for (const job of queue) {
-      const state = JOB[job.status]
-      if (!state) continue
+      if (job.status === 'completed' || job.status === 'cancelled') continue
       add('download', {
         id: `job:${job.id}`,
         title: job.title,
-        subtitle: state,
+        subtitle: jobWord(job, Date.now()),
         glyph: panelMeta('warteschlange').glyph,
         run: () => store().setPanel('warteschlange'),
       })
@@ -259,14 +245,14 @@ function PaletteBody({
     const series = merkItemsForCalendar(merkItems, calendar.airing)
     const seen = new Set<string>()
     for (const ymd of weekDates(weekStart(todayYmd()))) {
-      for (const item of itemsOn(ymd, calendar.events, series)) {
+      for (const item of dayItems(ymd, calendar.events, series, releases)) {
         if (seen.has(item.key)) continue
         seen.add(item.key)
         add('kalender', {
           id: `tag:${item.key}`,
           title: item.title,
-          subtitle: `${dayLong(ymd)}${item.time ? `, ${item.time}` : ''}`,
-          words: `kalender termin sendetag ${WEEKDAYS_LONG.join(' ')}`,
+          subtitle: [`${dayLong(ymd)}${item.time ? `, ${item.time}` : ''}`, item.release?.sub].filter(Boolean).join(' · '),
+          words: `kalender termin sendetag release ${WEEKDAYS_LONG.join(' ')}`,
           glyph: panelMeta('kalender').glyph,
           run: () => store().setPanel('kalender'),
         })
@@ -296,7 +282,7 @@ function PaletteBody({
       })
     }
     return list
-  }, [merkItems, queue, calendar, enabled, connected, themeChoice, onThemeChange])
+  }, [merkItems, queue, calendar, releases, enabled, connected, themeChoice, onThemeChange])
 
   const url = pastedUrl(query)
   const groups = useMemo(() => {

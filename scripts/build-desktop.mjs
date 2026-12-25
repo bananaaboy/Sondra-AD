@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { build } from 'esbuild'
+import { makeLogo } from './logo-ico.mjs'
 import { makeStoreTiles } from './store-tiles.mjs'
 
 const DESKTOP = path.resolve('desktop')
@@ -30,6 +31,12 @@ fs.rmSync(SITE, { recursive: true, force: true })
 fs.mkdirSync(STAGE, { recursive: true })
 fs.mkdirSync(RESOURCES, { recursive: true })
 
+const logo = makeLogo()
+fs.writeFileSync(path.join(RESOURCES, 'icon.ico'), logo.bytes)
+fs.mkdirSync(path.join(RESOURCES, 'logo'))
+fs.writeFileSync(path.join(RESOURCES, 'logo', logo.name), logo.bytes)
+fs.writeFileSync(path.join(RESOURCES, 'logo.nsh'), `!define SONDRA_LOGO "${logo.name}"\n`)
+
 console.log('· Hauptprozess bündeln')
 await build({
   entryPoints: ['desktop/electron.mjs'],
@@ -39,6 +46,7 @@ await build({
   target: 'node22',
   external: ['electron'],
   define: {
+    'process.env.SONDRA_LOGO_INLINED': JSON.stringify(logo.name),
     'process.env.SONDRA_GOOGLE_CLIENT_ID_INLINED': JSON.stringify(process.env.SONDRA_GOOGLE_CLIENT_ID ?? ''),
     'process.env.SONDRA_GOOGLE_CLIENT_SECRET_INLINED': JSON.stringify(process.env.SONDRA_GOOGLE_CLIENT_SECRET ?? ''),
   },
@@ -69,7 +77,6 @@ console.log('· Oberfläche kopieren')
 fs.cpSync('dist', SITE, { recursive: true })
 
 fs.writeFileSync(path.join(RESOURCES, 'LIZENZ.txt'), '\uFEFF' + fs.readFileSync('desktop/LIZENZ.txt', 'utf8'))
-fs.copyFileSync('public/icon-512.png', path.join(RESOURCES, 'icon.png'))
 
 const licences = path.join(RESOURCES, 'lizenzen')
 fs.cpSync('desktop/lizenzen', licences, { recursive: true })
@@ -84,7 +91,7 @@ const builder = path.join(DESKTOP, 'node_modules/electron-builder/cli.js')
 
 if (forStore) {
   console.log('· Store-Paket (MSIX) bauen')
-  makeStoreTiles('public/icon-512.png', path.join(RESOURCES, 'appx'))
+  makeStoreTiles(path.join(RESOURCES, 'appx'))
   const bare = (value) =>
     (value ?? '')
       .trim()
@@ -124,6 +131,8 @@ if (forStore) {
   const own = JSON.parse(fs.readFileSync(path.join(DESKTOP, 'package.json'), 'utf8')).build
   const config = {
     ...own,
+    // Im Store kommen alle Symbole aus den Kacheln.
+    extraFiles: own.extraFiles.filter((entry) => entry.from !== '.build/logo'),
     win: {
       ...own.win,
       target: [{ target: 'appx', arch: [arm ? 'arm64' : 'x64'] }],

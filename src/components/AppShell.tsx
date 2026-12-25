@@ -1,8 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import { IN_ELECTRON_APP } from '../lib/downloads'
 import type { ThemeChoice } from '../lib/theme'
 import { useAppStore } from '../state/appStore'
-import { AppUpdateButton } from './AppUpdate'
+import { AppUpdateButton, useUpdateNews, VersionChip } from './AppUpdate'
 import { OPEN_PALETTE_EVENT } from './CommandPalette'
 import { PANELS } from './panelMeta'
 import { APP_VERSION, openWhatsNew } from './WhatsNew'
@@ -45,7 +44,7 @@ export function DriveIcon({ className = 'h-4 w-4' }: { className?: string }) {
   )
 }
 
-export function Logo({ onClick }: { onClick?: () => void }) {
+export function Logo({ onClick, chipClass }: { onClick?: () => void; chipClass?: string }) {
   const setPanel = useAppStore((s) => s.setPanel)
   return (
     <h1 className="m-0 flex items-center gap-[8px] text-ink">
@@ -58,16 +57,7 @@ export function Logo({ onClick }: { onClick?: () => void }) {
         <span className="font-wordmark text-[25px] font-light tracking-[-0.01em]">Sondra</span>
         <Badge tone="accent">AD</Badge>
       </button>
-      {IN_ELECTRON_APP ? null : (
-        <button
-          type="button"
-          onClick={openWhatsNew}
-          title="Was ist neu in dieser Version"
-          className="press value rounded-pill border border-line bg-panel-soft px-[7px] py-[1.5px] text-[11px] font-medium tracking-normal text-muted hover:border-rule hover:text-ink max-[419px]:hidden"
-        >
-          v{APP_VERSION}
-        </button>
-      )}
+      <VersionChip className={chipClass} />
     </h1>
   )
 }
@@ -186,12 +176,15 @@ export function Header({
   const openSettings = useAppStore((s) => s.openSettings)
 
   const driveConnected = Boolean(drive?.connected)
+  // Kommt ein Update dazu, bleibt von den ständigen Knöpfen früher nur das Zeichen.
+  const news = useUpdateNews()
+  const words = news ? 'max-lg:sr-only' : 'max-sm:sr-only'
 
   return (
     <header className="sticky top-0 z-30 border-b-2 border-rule bg-canvas/95 backdrop-blur-md">
       <div aria-hidden className="h-[3px] bg-accent" />
       <div className="shell flex items-center justify-between gap-[8px] pt-[10px] sm:gap-[16px] sm:pt-[12px]">
-        <Logo />
+        <Logo chipClass={news ? 'max-sm:hidden' : ''} />
         <div className="flex min-w-0 items-center gap-[4px] sm:gap-[8px]">
           <SearchButton />
           <button
@@ -202,10 +195,10 @@ export function Header({
                 ? `Google Drive verbunden${drive?.account?.email ? ` (${drive.account.email})` : ''}`
                 : 'Bei Google anmelden, um mit Sondra zu synchronisieren'
             }
-            className="press flex shrink-0 items-center gap-[8px] rounded-nav px-[8px] py-[8px] text-small text-ink ring-1 ring-inset ring-rule hover:bg-panel-soft sm:px-[12px]"
+            className={`press flex shrink-0 items-center gap-[8px] whitespace-nowrap rounded-nav px-[8px] py-[8px] text-small text-ink ring-1 ring-inset ring-rule hover:bg-panel-soft sm:px-[12px] ${news ? 'max-[419px]:hidden' : ''}`}
           >
             <DriveIcon />
-            <span className="sr-only sm:not-sr-only">{driveConnected ? 'Drive' : 'Drive anmelden'}</span>
+            <span className={words}>{driveConnected ? 'Drive' : 'Drive anmelden'}</span>
           </button>
 
           <Button
@@ -213,12 +206,14 @@ export function Header({
             size="sm"
             disabled={checking}
             onClick={() => void checkNow()}
+            title="Jetzt nach neuen Folgen sehen"
+            className="shrink-0 whitespace-nowrap"
           >
             <svg viewBox="0 0 16 16" className={`size-[14px] ${checking ? 'animate-spin' : ''}`} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
               <path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.7" />
               <path d="M13.4 2.2v2.6h-2.6" />
             </svg>
-            <span className="hidden sm:inline">{checking ? 'Prüft …' : 'Jetzt prüfen'}</span>
+            <span className={words}>{checking ? 'Prüft …' : 'Jetzt prüfen'}</span>
           </Button>
 
           {typeof window !== 'undefined' && window.sondraAd?.isDesktopApp ? (
@@ -227,7 +222,7 @@ export function Header({
               onClick={() => void window.sondraAd?.hideToTray()}
               title="In den System-Tray minimieren"
               aria-label="In den System-Tray minimieren"
-              className="press flex h-[36px] w-[36px] shrink-0 items-center justify-center rounded-nav text-ink hover:bg-panel-soft sm:h-[32px] sm:w-[32px]"
+              className="press flex size-[32px] shrink-0 items-center justify-center rounded-nav text-ink hover:bg-panel-soft max-md:hidden"
             >
               <svg viewBox="0 0 16 16" className="size-[14px]" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
                 <path d="M3 12.5h10M8 3v7M5.2 7.2 8 10l2.8-2.8" />
@@ -247,38 +242,31 @@ export function Header({
   )
 }
 
+const FOOT_LINK = 'text-ink underline underline-offset-[3px] hover:no-underline'
+
 export function Footer() {
-  const runtimeMode = useAppStore((s) => s.runtimeMode)
   const drive = useAppStore((s) => s.drive)
   const tools = useAppStore((s) => s.tools)
+  const facts = [
+    `yt-dlp ${tools?.ytdlpAvailable ? tools.ytdlpVersion || 'bereit' : 'wird bei Bedarf geladen'}`,
+    tools?.ffmpegAvailable ? (tools.gpuEncoder ? `FFmpeg mit GPU (${tools.gpuEncoder})` : 'FFmpeg bereit') : 'ohne FFmpeg',
+    drive?.connected ? 'Google Drive verbunden' : 'nur auf diesem Gerät',
+  ]
 
   return (
-    <footer className="shell mt-[40px] flex flex-col gap-[10px] border-t border-line py-[24px] text-small text-muted">
-      <div className="flex flex-wrap items-center justify-between gap-[16px]">
-        <p className="max-w-[60ch] leading-[1.6]">
-          Sondra AD · Dauerbetrieb für Laptop und Server ({runtimeMode === 'desktop' ? 'Desktop-App mit System-Tray' : 'Hintergrund-Server'}).
-        </p>
-        <p className="value text-micro text-muted">
-          v{APP_VERSION} · yt-dlp: {tools?.ytdlpAvailable ? tools.ytdlpVersion || 'bereit' : 'wird bei Bedarf geladen'} · FFmpeg:{' '}
-          {tools?.ffmpegAvailable ? (tools.gpuEncoder ? `GPU (${tools.gpuEncoder})` : 'System') : 'Nativ HLS'} ·{' '}
-          {drive?.connected ? 'Google Drive verbunden' : 'Lokal'}
-        </p>
-      </div>
-      <p className="flex flex-wrap items-center gap-x-[16px] gap-y-[4px]">
-        <button
-          type="button"
-          onClick={openWhatsNew}
-          className="text-ink underline underline-offset-[3px] hover:no-underline"
-        >
+    <footer className="shell mt-[40px] flex flex-wrap items-baseline justify-between gap-x-[24px] gap-y-[10px] border-t border-line py-[24px] text-small text-muted">
+      <p className="m-0 flex flex-wrap items-center gap-x-[16px] gap-y-[4px]">
+        <button type="button" onClick={openWhatsNew} className={FOOT_LINK}>
           Was ist neu in {APP_VERSION}
         </button>
-        <a className="text-ink underline underline-offset-[3px] hover:no-underline" href="./datenschutz.html">
+        <a className={FOOT_LINK} href="./datenschutz.html">
           Datenschutz
         </a>
-        <a className="text-ink underline underline-offset-[3px] hover:no-underline" href="./lizenz.html">
+        <a className={FOOT_LINK} href="./lizenz.html">
           Lizenzen
         </a>
       </p>
+      <p className="value m-0 max-w-none text-micro">{facts.join(' · ')}</p>
     </footer>
   )
 }

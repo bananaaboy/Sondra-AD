@@ -1,4 +1,4 @@
-import { create } from 'zustand'
+import { create, type StateCreator } from 'zustand'
 import type {
   AdConfig,
   DriveStatusInfo,
@@ -6,6 +6,9 @@ import type {
   LogRecord,
   PanelId,
   QueueJob,
+  ReleaseFeed,
+  ReleasePreview,
+  ReleaseSnapshot,
   SavedLinkItem,
   SeriesOverride,
   SettingsPart,
@@ -78,7 +81,8 @@ export function panelFromHash(hash: string): PanelId {
 }
 
 import { IN_ELECTRON_APP } from '../lib/downloads'
-import { EMPTY_CALENDAR, type Airing, type CalEvent, type CalendarSnapshot } from '../lib/calendar'
+import { EMPTY_CALENDAR, EMPTY_RELEASES, type Airing, type CalEvent, type CalendarSnapshot } from '../lib/calendar'
+import { conceal } from '../lib/locked'
 
 export type SurfaceMode = 'loading' | 'app' | 'website'
 
@@ -89,6 +93,12 @@ function initialSurfaceMode(): SurfaceMode {
   if (params.get('web') === '1') return 'website'
   if (IN_ELECTRON_APP) return 'app'
   return 'loading'
+}
+
+export interface MerkFocus {
+  query?: string
+  add?: boolean
+  title?: string
 }
 
 export interface AppState {
@@ -112,6 +122,10 @@ export interface AppState {
   episodeIndex: { downloaded: Record<string, EpisodeRecord>; archived: Record<string, EpisodeRecord> }
   logs: LogRecord[]
   calendar: CalendarSnapshot
+  /** Eingebundene Release-Kalender und ihre Termine. */
+  releases: ReleaseSnapshot
+  /** Namen gesperrter Serien zeigen – nie gespeichert, siehe `lib/locked.ts`. */
+  showLocked: boolean
   /** Fällige Erinnerungen aus dem Kalender, unten im Fenster, bis „OK“. */
   reminderLines: { key: string; title: string; body: string }[]
   storage: StorageReport | null
@@ -119,18 +133,25 @@ export interface AppState {
 
   /** Der offene Teil der Einstellungen; `null` ist auf dem Handy die Liste der Teile. */
   settingsPart: SettingsPart | null
-  /** Was die Schnellsuche der Merkliste mitgibt: ein Suchwort oder „Serie hinzufügen“. */
-  merkFocus: { query?: string; add?: boolean; at: number } | null
+  /** Was Schnellsuche und Kalender der Merkliste mitgeben: ein Suchwort oder „Serie hinzufügen“, auch mit Titel. */
+  merkFocus: MerkFocus | null
 
   setPanel: (next: PanelId) => void
   openSettings: (part: SettingsPart | null) => void
-  openMerkliste: (focus: { query?: string; add?: boolean }) => void
+  openMerkliste: (focus: MerkFocus) => void
   bootstrap: () => Promise<void>
   refreshStorage: () => Promise<void>
   refreshCalendar: () => Promise<void>
   saveCalendarEvent: (event: Partial<CalEvent>) => Promise<CalEvent>
   deleteCalendarEvent: (id: string) => Promise<void>
   setSeriesAiring: (seriesId: string, airing: Airing | null) => Promise<void>
+  fetchReleases: () => Promise<void>
+  previewReleases: (url: string) => Promise<ReleasePreview>
+  saveReleaseFeed: (feed: Partial<ReleaseFeed>) => Promise<void>
+  deleteReleaseFeed: (id: string) => Promise<void>
+  /** Holt die Termine aller Quellen sofort neu. */
+  refreshReleases: () => Promise<void>
+  setShowLocked: (show: boolean) => void
   dismissReminder: (key: string) => void
   updateConfig: (patch: Partial<AdConfig>) => Promise<void>
   toggleEngine: (enabled?: boolean) => Promise<void>
@@ -163,9 +184,22 @@ export interface AppState {
   clearLogs: () => Promise<void>
 }
 
+/** Jede Änderung des Zustands geht zuerst durch `conceal`, auch die von `setState`. */
+const concealing =
+  (create_: StateCreator<AppState>): StateCreator<AppState> =>
+  (set, get, api) => {
+    const put: typeof set = (change) =>
+      set((state) => {
+        const patch = typeof change === 'function' ? change(state) : change
+        return conceal(patch, patch.showLocked ?? state.showLocked)
+      })
+    api.setState = put
+    return create_(put, get, api)
+  }
+
 const PANEL_ORDER: PanelId[] = ['uebersicht', 'merkliste', 'kalender', 'warteschlange', 'speicher', 'protokoll', 'einstellungen']
 
-export const useAppStore = create<AppState>((set, get) => ({
+const initState: StateCreator<AppState> = (set, get) => ({
   surfaceMode: initialSurfaceMode(),
   panel: typeof window !== 'undefined' ? panelFromHash(window.location.hash) : 'uebersicht',
   enterDirection: 0,
@@ -186,6 +220,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   episodeIndex: { downloaded: {}, archived: {} },
   logs: [],
   calendar: EMPTY_CALENDAR,
+  releases: EMPTY_RELEASES,
+  showLocked: false,
   reminderLines: [],
   storage: null,
   loadingStorage: false,
@@ -211,7 +247,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openMerkliste: (focus) => {
-    set({ merkFocus: { ...focus, at: Date.now() } })
+    set({ merkFocus: { ...focus } })
     get().setPanel('merkliste')
   },
 
@@ -250,6 +286,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         episodeIndex: { downloaded: Record<string, EpisodeRecord>; archived: Record<string, EpisodeRecord> }
         logs: LogRecord[]
         calendar?: CalendarSnapshot
+        releases?: ReleaseSnapshot
       }
       if (!data || typeof data !== 'object' || !data.config) {
         if (IN_ELECTRON_APP) {
@@ -278,6 +315,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         episodeIndex: data.episodeIndex,
         logs: data.logs,
         calendar: data.calendar ?? EMPTY_CALENDAR,
+        releases: data.releases ?? EMPTY_RELEASES,
       })
       void get().refreshStorage()
     } catch (err) {
@@ -323,6 +361,38 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSeriesAiring: async (seriesId, airing) => {
     const res = await apiCall<{ calendar: CalendarSnapshot }>('calendar/airing', { body: { seriesId, airing } })
     set({ calendar: res.calendar })
+  },
+
+  fetchReleases: async () => {
+    try {
+      const res = await apiCall<{ releases: ReleaseSnapshot }>('releases')
+      set({ releases: res.releases })
+    } catch {}
+  },
+
+  previewReleases: async (url) => (await apiCall<{ preview: ReleasePreview }>('releases/preview', { body: { url } })).preview,
+
+  saveReleaseFeed: async (feed) => {
+    const res = await apiCall<{ releases: ReleaseSnapshot }>('releases/save', { body: { feed } })
+    set({ releases: res.releases })
+  },
+
+  deleteReleaseFeed: async (id) => {
+    const res = await apiCall<{ releases: ReleaseSnapshot }>('releases/delete', { body: { id } })
+    set({ releases: res.releases })
+  },
+
+  refreshReleases: async () => {
+    const res = await apiCall<{ releases: ReleaseSnapshot }>('releases/refresh', { body: {} })
+    set({ releases: res.releases })
+  },
+
+  setShowLocked: (show) => {
+    if (show === get().showLocked) return
+    const { merkItems, queue, logs, episodeIndex, releases } = get()
+    set({ showLocked: show, merkItems, queue, logs, episodeIndex, releases })
+    // Beim Ausblenden sind die Namen sofort weg; beim Einblenden kennt sie nur der Hintergrunddienst.
+    if (show) void get().bootstrap()
   },
 
   dismissReminder: (key) => {
@@ -507,7 +577,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     await apiCall('logs/clear', { body: {} })
     set({ logs: [] })
   },
-}))
+})
+
+export const useAppStore = create<AppState>(concealing(initState))
 
 let sseSource: EventSource | null = null
 
@@ -575,6 +647,9 @@ export function connectLiveEvents(): () => void {
           void useAppStore.getState().bootstrap()
         } else if (chg.type === 'calendar') {
           void useAppStore.getState().refreshCalendar()
+          void useAppStore.getState().fetchReleases()
+        } else if (chg.type === 'releases') {
+          void useAppStore.getState().fetchReleases()
         } else if (chg.type === 'logs-cleared') {
           useAppStore.setState({ logs: [] })
         } else if (chg.type === 'logs-updated' && chg.id) {
@@ -589,9 +664,15 @@ export function connectLiveEvents(): () => void {
     useAppStore.setState({ panel: panelFromHash(window.location.hash), enterDirection: 0 })
   }
   window.addEventListener('popstate', onPopState)
+  // Minimiert, in der Taskleiste oder im Hintergrund: gesperrte Serien sind danach wieder verborgen.
+  const onHide = () => {
+    if (document.hidden) useAppStore.getState().setShowLocked(false)
+  }
+  document.addEventListener('visibilitychange', onHide)
 
   return () => {
     window.removeEventListener('popstate', onPopState)
+    document.removeEventListener('visibilitychange', onHide)
     sseSource?.close()
     sseSource = null
   }

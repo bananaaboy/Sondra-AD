@@ -23,11 +23,16 @@ import {
   isArchivedInSondra,
   isEpisodeWatched,
   lastActivityAt,
+  mergeOnlineSeasons,
   seasonFolderName,
   seasonPath,
   localSeriesFolderName,
+  upgradeStoredSeriesUrl,
+  urlsMatchSeries,
 } from '../shared/merklisteMerge.mjs'
+import { restsOn, todayYmd } from '../shared/calendarRules.mjs'
 import { sniffMediaFile } from './mediaCheck.mjs'
+import { reachedCheck } from './releaseCalendar.mjs'
 import { dispatchPushNotifications } from './pushNotify.mjs'
 import { resolveBindIpv4 } from './mediaTools.mjs'
 
@@ -73,6 +78,36 @@ function defaultExecuteSystemPowerAction(action) {
   spawn('systemctl', [verb], { detached: true, stdio: 'ignore' }).unref()
 }
 
+const HOUR = 60 * 60_000
+
+const amount = (count, one, many) => `${count} ${count === 1 ? one : many}`
+
+/**
+ * Wie lange eine Serie nach einer Prüfung ruht, wenn sie von selbst an der Reihe ist: In der Pause
+ * oder vor dem Start kommt nichts Neues, bei fertigen Serien selten. Alles andere jedes Mal.
+ */
+export function restAfterCheck(item, now = Date.now()) {
+  if (restsOn(item, todayYmd(new Date(now)))) return 24 * HOUR
+  return item.status === 'done' ? 6 * HOUR : 0
+}
+
+/** So viele geladene Folgen fragt eine Runde höchstens nach einer besseren Sprachfassung. */
+const UPGRADE_ASKS = 6
+
+const MEDIA_FILE = /([^/]+)\.(?:mp4|m4v|mkv|webm|mov|avi|mp3|m4a|flac|ogg|opus|wav)$/i
+
+/** Wie ein Link ohne Serie heißt: wie seine Datei. Eine Seite verrät ihren Titel erst beim Laden (`unnamed`). */
+export function nameOfLink(url, mode) {
+  const { hostname, pathname } = new URL(url)
+  const file = MEDIA_FILE.exec(pathname)?.[1]
+  if (!file) return { title: `${mode === 'audio' ? 'Audio' : 'Video'} von ${hostname.replace(/^www\./, '')}`, unnamed: true }
+  let title = file
+  try {
+    title = decodeURIComponent(file)
+  } catch {}
+  return { title: title.replace(/[-_+\s]+/g, ' ').trim() || file, unnamed: false }
+}
+
 export function createScheduler({
   store,
   driveAuth,
@@ -80,6 +115,7 @@ export function createScheduler({
   mediaTools,
   worker,
   calendarStore = null,
+  releases = null,
   sharedFiles = null,
   onNotify = null,
   onPowerAction = defaultExecuteSystemPowerAction,
@@ -89,6 +125,12 @@ export function createScheduler({
   let archiveRunning = false
   let tickTimer = null
   let lastOnlineState = true
+  /** Wann eine Serie hier zuletzt geprüft wurde, und wann zuletzt versucht (auch ohne Antwort). */
+  const checkedAt = new Map()
+  const triedAt = new Map()
+  const askedUpgradeAt = new Map()
+  /** Die letzte vollständige Staffelliste je Serie, siehe `readOnline`. */
+  const lastOnline = new Map()
 
   function shouldWatchSeries(item, cfg) {
     // In Sondra archiviert: keine automatischen Downloads mehr, auch nicht bei eigener Regel hier.
@@ -142,7 +184,7 @@ export function createScheduler({
         if (toEp && ep > toEp) continue
         if (maxEp && existingInSeason + addedInSeason >= maxEp) break
         if (isEpisodeWatched(item, s.number, ep)) continue
-        if (store.hasEpisode(item.id, s.number, ep)) continue
+        if (store.hasEpisode(item.id, s.number, ep) || store.isSkipped(item.id, s.number, ep)) continue
 
         const isBrandNewOnline = prevOnline
           ? s.number > prevOnline.maxSeason ||
@@ -177,33 +219,38 @@ export function createScheduler({
     return candidates
   }
 
-  async function checkSingleSeries(item, cfg) {
+  /**
+   * Was es online gibt. Alle Staffeln zu zählen kostet je eine Seite; von selbst wird deshalb nur
+   * die neueste angesehen, solange keine weitere dazukommt und die volle Liste jünger als ein
+   * halber Tag ist.
+   */
+  async function readOnline(item, { full, localAddress }) {
+    const had = lastOnline.get(item.id)
+    if (!full && had?.url === item.url && Date.now() - had.at < 12 * HOUR) {
+      const quick = await checkAniworldOnlineUpdates(item.url, { localAddress })
+      if (!quick) return null
+      if (quick.maxSeason === had.maxSeason) {
+        const seasons = had.seasons.map((s) =>
+          s.number === quick.maxSeason ? { ...s, episodes: Math.max(s.episodes, quick.maxEpisode) } : s,
+        )
+        return { ...quick, seasons }
+      }
+    }
+    const online = await checkAniworldOnlineUpdates(item.url, { fullMetadata: true, localAddress })
+    if (online?.seasons?.every((s) => s.episodes > 0)) {
+      const url = upgradeStoredSeriesUrl(item.url, online.canonicalUrl)
+      lastOnline.set(item.id, { url, at: Date.now(), maxSeason: online.maxSeason, seasons: online.seasons })
+    }
+    return online
+  }
+
+  async function checkSingleSeries(item, cfg, { full = true } = {}) {
     const localAddress = resolveBindIpv4(cfg.bindAddress)
     let queuedCount = 0
 
     if (isAniworldUrl(item.url)) {
-      const online = await checkAniworldOnlineUpdates(item.url, {
-        fullMetadata: true,
-        localAddress,
-      })
+      const online = await readOnline(item, { full, localAddress })
       if (!online || !Array.isArray(online.seasons)) return { checked: false, queued: 0 }
-
-      const withOnlineSeasons = (seasons) => {
-        const merged = Array.isArray(seasons) ? [...seasons] : []
-        let changed = false
-        for (const remoteSeason of online.seasons) {
-          if (typeof remoteSeason.number !== 'number' || !remoteSeason.episodes) continue
-          const idx = merged.findIndex((s) => s.number === remoteSeason.number)
-          if (idx === -1) {
-            merged.push({ number: remoteSeason.number, episodes: remoteSeason.episodes, watched: [] })
-            changed = true
-          } else if (merged[idx].episodes === null || remoteSeason.episodes > merged[idx].episodes) {
-            merged[idx] = { ...merged[idx], episodes: remoteSeason.episodes }
-            changed = true
-          }
-        }
-        return { merged, changed }
-      }
 
       const toDownload = selectEpisodesForSeries(item, online.seasons, cfg)
 
@@ -215,16 +262,20 @@ export function createScheduler({
       }
 
       let metadataChanged = false
+      let seriesUrl = item.url
       const nextItems = store.getMerkItems().map((entry) => {
         if (entry.id !== item.id) return entry
         // Den Stand von jetzt nehmen: Während der Prüfung kann ein Abgleich die Serie geändert haben.
-        const seasons = withOnlineSeasons(entry.seasons)
+        const { seasons, changed } = mergeOnlineSeasons(entry, online.seasons)
         const reopen = entry.status === 'done' && toDownload.length > 0
         const newCover = Boolean(online.coverUrl && !entry.cover)
-        metadataChanged = seasons.changed || reopen || newCover
+        // Umgezogene Seiten und umbenannte Serien: Der Link in der Merkliste zieht mit um.
+        seriesUrl = online.canonicalUrl ? upgradeStoredSeriesUrl(entry.url, online.canonicalUrl) : entry.url
+        metadataChanged = changed || reopen || newCover || seriesUrl !== entry.url
         return {
           ...entry,
-          seasons: seasons.merged,
+          url: seriesUrl,
+          ...(changed ? { seasons } : {}),
           onlineAvailable: updatedOnlineInfo,
           status: reopen ? 'watching' : entry.status,
           ...(newCover ? { cover: online.coverUrl } : {}),
@@ -233,15 +284,22 @@ export function createScheduler({
         }
       })
       store.saveMerkliste(nextItems)
+      const seenBefore = store.getMerkMeta().seenOnline ?? {}
+      const had = seenBefore[item.id]
+      const later = had && (online.maxSeason > had.maxSeason || (online.maxSeason === had.maxSeason && online.maxEpisode > had.maxEpisode))
       store.updateMerkMeta({
         seenOnline: {
-          ...(store.getMerkMeta().seenOnline ?? {}),
-          [item.id]: { maxSeason: online.maxSeason, maxEpisode: online.maxEpisode },
+          ...seenBefore,
+          [item.id]: {
+            maxSeason: online.maxSeason,
+            maxEpisode: online.maxEpisode,
+            ...(later ? { newAt: Date.now() } : had?.newAt ? { newAt: had.newAt } : {}),
+          },
         },
       })
 
       for (const epInfo of toDownload) {
-        const epUrl = buildAniworldEpisodeUrl(item.url, epInfo.season, epInfo.episode)
+        const epUrl = buildAniworldEpisodeUrl(seriesUrl, epInfo.season, epInfo.episode)
         if (!epUrl) continue
         const enq = worker.enqueueJob({
           url: epUrl,
@@ -425,7 +483,9 @@ export function createScheduler({
     store.events.emit('status', { checking: true })
     try {
       const cfg = store.getConfig()
-      if (driveAuth.isConnected()) {
+      const byHand = reason === 'manual'
+      // Zur Erscheinungszeit geht es nur um diese eine Serie, und das bis zu sechsmal hintereinander.
+      if (driveAuth.isConnected() && reason !== 'release') {
         await driveService.syncMerkliste().catch((err) => {
           store.addLog({
             category: 'sync',
@@ -437,10 +497,11 @@ export function createScheduler({
         await repairBrokenDriveMedia().catch(() => null)
       }
 
+      if (byHand && seriesId) store.clearSkipped(seriesId)
       const items = store.getMerkItems()
       const targets = seriesId
         ? items.filter((i) => i.id === seriesId && i.url && !isArchivedInSondra(i))
-        : items.filter((i) => shouldWatchSeries(i, cfg))
+        : items.filter((i) => shouldWatchSeries(i, cfg) && (byHand || Date.now() - (checkedAt.get(i.id) ?? 0) >= restAfterCheck(i)))
 
       let checkedSeries = 0
       let totalQueued = 0
@@ -452,9 +513,13 @@ export function createScheduler({
         }
         const current = store.getMerkItems().find((i) => i.id === targets[idx].id)
         if (!current) continue
+        triedAt.set(current.id, Date.now())
         try {
-          const res = await checkSingleSeries(current, cfg)
-          if (res.checked) checkedSeries += 1
+          const res = await checkSingleSeries(current, cfg, { full: byHand })
+          if (res.checked) {
+            checkedSeries += 1
+            checkedAt.set(current.id, Date.now())
+          }
           totalQueued += res.queued
           if (res.metadataChanged) merkChanged = true
         } catch (err) {
@@ -473,15 +538,17 @@ export function createScheduler({
         await driveService.pushMerkliste().catch(() => {})
       }
 
-      const now = Date.now()
-      const nextCheckAt = now + Math.max(5, Number(cfg.checkIntervalMinutes) || 30) * 60_000
-      store.updateMerkMeta({ lastCheckAt: now, nextCheckAt })
+      if (!seriesId) {
+        const now = Date.now()
+        const nextCheckAt = now + Math.max(5, Number(cfg.checkIntervalMinutes) || 30) * 60_000
+        store.updateMerkMeta({ lastCheckAt: now, nextCheckAt })
+      }
 
-      if (totalQueued > 0 || reason === 'manual') {
+      if (totalQueued > 0 || byHand) {
         store.addLog({
           category: 'sync',
-          title: totalQueued > 0 ? `${totalQueued} neue Folge(n) eingereiht` : 'Merkliste geprüft — alles aktuell',
-          message: `${checkedSeries} Serie(n) überprüft${totalQueued > 0 ? `, ${totalQueued} Download(s) gestartet.` : '.'}`,
+          title: totalQueued > 0 ? `${amount(totalQueued, 'neue Folge', 'neue Folgen')} eingereiht` : 'Merkliste geprüft — alles aktuell',
+          message: `${amount(checkedSeries, 'Serie', 'Serien')} überprüft.`,
         })
       }
 
@@ -495,11 +562,13 @@ export function createScheduler({
 
   async function enqueueManualUrl({ url, language, mode, videoPref }) {
     const cleanUrl = String(url || '').trim()
-    if (!/^https?:\/\//i.test(cleanUrl)) {
+    if (!/^https?:\/\//i.test(cleanUrl) || !URL.canParse(cleanUrl)) {
       throw new Error('Bitte eine gültige http(s)-Adresse eingeben.')
     }
     const cfg = store.getConfig()
     const localAddress = resolveBindIpv4(cfg.bindAddress)
+    // Gehört die Adresse zu einer Serie der Merkliste, zählt die Folge dort als geladen.
+    const known = store.getMerkItems().find((item) => item.url && urlsMatchSeries(item.url, cleanUrl))
 
     if (isAniworldSeasonUrl(cleanUrl)) {
       const seasonInfo = await extractAniworldSeason(cleanUrl, { localAddress })
@@ -509,7 +578,8 @@ export function createScheduler({
           const res = worker.enqueueJob({
             url: ep.url,
             title: ep.title,
-            seriesTitle: seasonInfo.seriesTitle,
+            seriesId: known?.id,
+            seriesTitle: known?.title ?? seasonInfo.seriesTitle,
             season: ep.seasonNumber,
             episode: ep.episodeNumber,
             language,
@@ -596,15 +666,17 @@ export function createScheduler({
       }
     }
 
-    let initialTitle = cleanUrl
+    let { title: initialTitle, unnamed } = nameOfLink(cleanUrl, mode || cfg.mode)
     let seasonNum = 1
     let episodeNum = 1
     let seriesTitle = null
+    let seriesId = null
     try {
       const series = aniworldSeriesPath(cleanUrl)
       if (series) {
-        seriesTitle = deriveLinkTitle(cleanUrl) || null
-        initialTitle = seriesTitle || cleanUrl
+        seriesTitle = known?.title || deriveLinkTitle(cleanUrl)
+        initialTitle = seriesTitle
+        unnamed = false
         // Filme stehen je nach Seite unter „filme/film-3“ oder „staffel-0/episode-3“.
         const film = cleanUrl.match(/\/(?:filme\/film|staffel-0\/episode)-(\d+)/i)
         const ep = cleanUrl.match(/\/staffel-(\d+)\/episode-(\d+)/i)
@@ -617,12 +689,16 @@ export function createScheduler({
           episodeNum = Number(ep[2]) || 1
           initialTitle = `${seriesTitle} - S${String(seasonNum).padStart(2, '0')}E${String(episodeNum).padStart(2, '0')}`
         }
+        // Die Adresse einer ganzen Serie nennt keine Folge, die sich zählen ließe.
+        if (film || ep) seriesId = known?.id ?? null
       }
     } catch {}
 
     const res = worker.enqueueJob({
       url: cleanUrl,
       title: initialTitle,
+      unnamed,
+      seriesId,
       seriesTitle,
       season: seasonNum,
       episode: episodeNum,
@@ -1036,8 +1112,8 @@ export function createScheduler({
       if (processed > 0 || pausedSeriesIds.size > 0) {
         store.addLog({
           category: 'archive',
-          title: `Inaktivitäts-Regel ausgeführt (${processed} Datei(en))`,
-          message: `${processed} lange ungenutzte Datei(en) verarbeitet${pausedSeriesIds.size > 0 ? `, ${pausedSeriesIds.size} Serie(n) pausiert` : ''}.`,
+          title: `Inaktivitäts-Regel ausgeführt (${amount(processed, 'Datei', 'Dateien')})`,
+          message: `${amount(processed, 'lange ungenutzte Datei', 'lange ungenutzte Dateien')} verarbeitet${pausedSeriesIds.size > 0 ? `, ${amount(pausedSeriesIds.size, 'Serie', 'Serien')} pausiert` : ''}.`,
         })
       }
 
@@ -1047,7 +1123,11 @@ export function createScheduler({
     }
   }
 
-  async function restoreFromArchive({ driveFileId = null, localArchivePath = null, seriesId = null, season = 1, episode = 1, seriesTitle = 'Serie' }) {
+  async function restoreFromArchive({ driveFileId = null, seriesId = null, season = 1, episode = 1, ...sent }) {
+    // Name und Ablageort weiß der Dienst selbst: Bei einer gesperrten Serie schickt die Oberfläche beides nicht mit.
+    const seriesTitle = store.getMerkItems().find((item) => item.id === seriesId)?.title || sent.seriesTitle || 'Serie'
+    const localArchivePath =
+      sent.localArchivePath || store.getEpisodeIndex().archived?.[store.episodeKey(seriesId, season, episode)]?.localArchivePath || null
     let targetSegs = seasonPath(seriesTitle, season)
     let targetFolderId = null
     if (driveAuth.isConnected() && (driveFileId || localArchivePath)) {
@@ -1337,67 +1417,114 @@ export function createScheduler({
     return startPowerCountdown(nowMs, countdownMs, 'scheduled')
   }
 
-  async function runLanguageUpgradeCheck() {
+  /**
+   * Gibt es eine geladene Folge inzwischen in einer Sprache, die weiter vorn steht? Gefragt wird nur
+   * die Seite der Folge, kein Hoster: jede Folge einmal am Tag, die neuesten zuerst. Nennt ein
+   * Kalender den Termin der Fassung, kommen genau diese Folgen (`only`) sofort dran.
+   */
+  async function runLanguageUpgradeCheck({ only = null } = {}) {
     const cfg = store.getConfig()
     const prio = Array.isArray(cfg.languagePriority) ? cfg.languagePriority.filter((l) => l && l !== 'auto') : []
     if (!cfg.autoUpgradeLanguage || prio.length < 2) return { upgraded: 0 }
 
     const itemsById = new Map(store.getMerkItems().map((m) => [m.id, m]))
-    const downloaded = store.getEpisodeIndex().downloaded || {}
     const localAddress = resolveBindIpv4(cfg.bindAddress)
+    const now = Date.now()
+    const keyOf = (rec) => store.episodeKey(rec.seriesId, rec.season, rec.episode)
+    const candidates = Object.values(store.getEpisodeIndex().downloaded)
+      .filter((rec) => rec?.seriesId && prio.indexOf(rec.language) > 0)
+      .filter((rec) => {
+        const item = itemsById.get(rec.seriesId)
+        return item && !isArchivedInSondra(item) && isAniworldUrl(item.url)
+      })
+      .filter((rec) => (only ? only.has(keyOf(rec)) : now - (askedUpgradeAt.get(keyOf(rec)) ?? 0) >= 24 * HOUR))
+      .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
+      .slice(0, UPGRADE_ASKS)
+
     let upgraded = 0
-
-    for (const rec of Object.values(downloaded)) {
-      if (!rec || !rec.seriesId || !rec.language) continue
-      const currentIdx = prio.indexOf(rec.language)
-      if (currentIdx <= 0) continue
+    for (const [index, rec] of candidates.entries()) {
+      if (index > 0) await new Promise((r) => setTimeout(r, 800))
       const item = itemsById.get(rec.seriesId)
-      if (!item || isArchivedInSondra(item) || !isAniworldUrl(item.url)) continue
       const epUrl = buildAniworldEpisodeUrl(item.url, rec.season, rec.episode)
-      if (!epUrl) continue
-
-      for (let i = 0; i < currentIdx; i += 1) {
-        const betterLang = prio[i]
-        try {
-          const probe = await extractDirectMedia(epUrl, {
-            localAddress,
-            language: betterLang,
-            hosterPriority: cfg.hosterPriority,
-            maxMirrors: 2,
-            strictLanguage: true,
-          })
-          if (probe && !probe.languageMissing && ((probe.streams && probe.streams.length > 0) || probe.url)) {
-            const enq = worker.enqueueJob({
-              url: epUrl,
-              title: `${item.title} S${String(rec.season).padStart(2, '0')}E${String(rec.episode).padStart(2, '0')}`,
-              seriesId: item.id,
-              seriesTitle: item.title,
-              season: rec.season,
-              episode: rec.episode,
-              language: betterLang,
-              isUpgrade: true,
-              upgradeFromDriveFileId: rec.driveFileId || null,
-              upgradeFromLocalPath: rec.localPath || null,
-              upgradeFromWebdavPath: rec.webdavPath || null,
-            })
-            if (enq.added) {
-              upgraded += 1
-              store.addLog({
-                category: 'download',
-                title: `Sprach-Upgrade verfügbar: ${item.title} S${String(rec.season).padStart(2, '0')}E${String(rec.episode).padStart(2, '0')}`,
-                message: `${betterLang} ist jetzt verfügbar — alte Version (${rec.language}) wird automatisch ersetzt.`,
-                seriesId: item.id,
-                seriesTitle: item.title,
-                season: rec.season,
-                episode: rec.episode,
-              })
-            }
-            break
-          }
-        } catch {}
-      }
+      const page = await extractDirectMedia(epUrl, { localAddress, languagesOnly: true }).catch(() => null)
+      if (!page?.languagesOnly) continue
+      askedUpgradeAt.set(keyOf(rec), Date.now())
+      const there = new Set((page.availableLanguages ?? []).map((lang) => lang.code))
+      const better = prio.slice(0, prio.indexOf(rec.language)).find((code) => there.has(code))
+      if (!better) continue
+      const tag = `S${String(rec.season).padStart(2, '0')}E${String(rec.episode).padStart(2, '0')}`
+      const enq = worker.enqueueJob({
+        url: epUrl,
+        title: `${item.title} ${tag}`,
+        seriesId: item.id,
+        seriesTitle: item.title,
+        season: rec.season,
+        episode: rec.episode,
+        language: better,
+        isUpgrade: true,
+        upgradeFromDriveFileId: rec.driveFileId || null,
+        upgradeFromLocalPath: rec.localPath || null,
+        upgradeFromWebdavPath: rec.webdavPath || null,
+      })
+      if (!enq.added) continue
+      upgraded += 1
+      store.addLog({
+        category: 'download',
+        title: `Bessere Sprachfassung: ${item.title} ${tag}`,
+        message: `${better} ist jetzt verfügbar — alte Version (${rec.language}) wird automatisch ersetzt.`,
+        seriesId: item.id,
+        seriesTitle: item.title,
+        season: rec.season,
+        episode: rec.episode,
+      })
     }
     return { upgraded }
+  }
+
+  /**
+   * Kurz nach der Uhrzeit einer erwarteten Folge nachsehen, statt auf die nächste große Runde zu
+   * warten – bis sie da ist. Folgen, die auf ihre Sprache oder einen Hoster warten, bekommen im
+   * selben Moment einen neuen Versuch.
+   */
+  async function runReleaseChecks(now = Date.now()) {
+    if (!releases || checkRunning) return []
+    const cfg = store.getConfig()
+    const prio = cfg.autoUpgradeLanguage ? cfg.languagePriority ?? [] : []
+    const items = new Map(store.getMerkItems().map((item) => [item.id, item]))
+    const { downloaded } = store.getEpisodeIndex()
+    const seenOnline = store.getMerkMeta().seenOnline ?? {}
+    const due = new Map()
+    const better = new Set()
+    let woken = false
+    for (const { seriesId, at, season, episode, langCode } of releases.expected(now)) {
+      const since = reachedCheck(at, now)
+      const item = items.get(seriesId)
+      if (since === null || !item || !shouldWatchSeries(item, cfg) || !isAniworldUrl(item.url)) continue
+      const seen = seenOnline[seriesId]
+      let found = (seen?.newAt ?? 0) >= at - 6 * HOUR
+      if (episode !== null) {
+        const inSeason = season ?? item.season
+        found = Boolean(seen) && (seen.maxSeason > inSeason || (seen.maxSeason === inSeason && seen.maxEpisode >= episode))
+        const waiting = store
+          .getQueue()
+          .find((job) => job.seriesId === seriesId && job.season === inSeason && job.episode === episode && ['retrying', 'waiting_language'].includes(job.status))
+        if (waiting && waiting.updatedAt < since) {
+          store.patchQueueItem(waiting.id, { nextRetryAt: now })
+          woken = true
+        }
+        const key = store.episodeKey(seriesId, inSeason, episode)
+        const wanted = prio.indexOf(langCode)
+        if (wanted !== -1 && wanted < prio.indexOf(downloaded[key]?.language) && (askedUpgradeAt.get(key) ?? 0) < since) better.add(key)
+      }
+      if (!found && (triedAt.get(seriesId) ?? 0) < since) due.set(seriesId, Math.max(since, due.get(seriesId) ?? 0))
+    }
+    if (woken) void worker.pumpQueue()
+    for (const [seriesId, since] of due) {
+      const { busy } = await runCheckCycle({ reason: 'release', seriesId })
+      if (!busy) triedAt.set(seriesId, since)
+    }
+    if (better.size > 0) await runLanguageUpgradeCheck({ only: better })
+    return [...due.keys()]
   }
 
   /**
@@ -1451,6 +1578,9 @@ export function createScheduler({
       await sharedFiles?.sync().catch(() => {})
     }
 
+    // Der Kalender zeigt die Termine auch, wenn das Laden pausiert ist.
+    void releases?.refresh({ all: false, now })
+
     if (!cfg.enabled) return
 
     if (driveAuth.isConnected() && now - lastHeartbeatRun >= 2 * 60_000) {
@@ -1458,13 +1588,13 @@ export function createScheduler({
       await driveService.heartbeatDeviceRecord().catch(() => {})
     }
 
+    await runReleaseChecks(now).catch(() => {})
+
     const meta = store.getMerkMeta()
     const checkEveryMs = Math.max(5, Number(cfg.checkIntervalMinutes) || 30) * 60_000
     if (!meta.lastCheckAt || now - meta.lastCheckAt >= checkEveryMs) {
       await runCheckCycle({ reason: 'scheduled' }).catch(() => {})
-      if (cfg.autoUpgradeLanguage) {
-        await runLanguageUpgradeCheck().catch(() => {})
-      }
+      await runLanguageUpgradeCheck().catch(() => {})
     }
 
     if (now - lastCleanupRun >= 15 * 60_000) {
@@ -1531,6 +1661,7 @@ export function createScheduler({
     checkScheduledShutdown,
     cancelPendingShutdown,
     runLanguageUpgradeCheck,
+    runReleaseChecks,
     remindFromCalendar,
     runCheckCycle,
     enqueueManualUrl,

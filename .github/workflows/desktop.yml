@@ -77,6 +77,11 @@ jobs:
 
           $startMenu = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'
           if (-not (Test-Path (Join-Path $startMenu 'Sondra AD.lnk'))) { throw 'Kein Eintrag "Sondra AD" im Startmenue.' }
+          $links = New-Object -ComObject WScript.Shell
+          foreach ($file in (Join-Path $startMenu 'Sondra AD.lnk'), (Join-Path $env:PUBLIC 'Desktop\Sondra AD.lnk')) {
+            $icon = ($links.CreateShortcut($file).IconLocation -split ',')[0]
+            if ($icon -notmatch '\\sondra-ad-[0-9a-f]{8}\.ico$' -or -not (Test-Path $icon)) { throw "$file zeigt nicht auf das Logo: $icon" }
+          }
 
           $report = Join-Path $env:RUNNER_TEMP 'smoke.json'
           $env:SONDRA_SMOKE = $report
@@ -106,6 +111,9 @@ jobs:
           New-Item -ItemType Directory -Force $stick | Out-Null
           $exe = Join-Path $stick $portable.Name
           Copy-Item $portable.FullName $exe
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Vom Stick.lnk'))
+          $link.TargetPath = $exe
+          $link.Save()
           $report = Join-Path $env:RUNNER_TEMP 'portable.json'
           $env:SONDRA_SMOKE = $report
           Get-Process 'Sondra AD' -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -124,6 +132,9 @@ jobs:
             if ($seen.userData -ne $expected) { throw "Portabel: Daten in $($seen.userData), erwartet $expected." }
             if ($seen.url -notlike '*:47211/*') { throw "Portabel: Seite auf $($seen.url), erwartet Port 47211." }
           }
+          $icon = ((New-Object -ComObject WScript.Shell).CreateShortcut($link.FullName).IconLocation -split ',')[0]
+          if ((Split-Path $icon) -ne $expected -or -not (Test-Path $icon)) { throw "Verknuepfung zur portablen Fassung zeigt nicht auf das Logo: $icon" }
+          Remove-Item $link.FullName
           $log = Join-Path $stick 'Sondra-AD-Daten\sondra-ad.log'
           Get-Content $log -Tail 6
           if (-not (Select-String -Path $log -Pattern 'portabel' -Quiet)) { throw 'Das Log weiss nichts von der portablen Fassung.' }
@@ -134,6 +145,75 @@ jobs:
         run: |
           Get-Process 'Sondra AD' -ErrorAction SilentlyContinue | Stop-Process -Force
           node scripts/desktop-ui-test.mjs (Join-Path $env:ProgramFiles 'Sondra AD\Sondra AD.exe') ui-shots
+
+      - name: Update an installation that still shows the old logo
+        shell: pwsh
+        run: |
+          # 1.0.7 hatte noch das alte Logo. So kommt es bei allen an: altes Setup, dann das neue wie vom Auto-Updater gestartet.
+          $ProgressPreference = 'SilentlyContinue'
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          $dir = Join-Path $env:ProgramFiles 'Sondra AD'
+          $app = Join-Path $dir 'Sondra AD.exe'
+          $everyone = @(
+            (Join-Path $env:PUBLIC 'Desktop\Sondra AD.lnk'),
+            (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Sondra AD.lnk')
+          )
+          $own = @(
+            (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Meine Serien.lnk'),
+            (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Sondra AD.lnk')
+          )
+          $links = New-Object -ComObject WScript.Shell
+          $explorer = New-Object -ComObject Shell.Application
+
+          function Save-Desktop($name) {
+            try {
+              $explorer.MinimizeAll()
+              Start-Sleep -Seconds 4
+              $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $shot = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+              [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
+              $shot.Save((Join-Path $PWD "ui-shots\$name.png"))
+            } catch { Write-Host "Kein Bild vom Desktop: $_" }
+          }
+          function Assert-Logo($files) {
+            foreach ($file in $files) {
+              $icon = ($links.CreateShortcut($file).IconLocation -split ',')[0]
+              $id = $explorer.NameSpace((Split-Path $file)).ParseName((Split-Path $file -Leaf)).ExtendedProperty('System.AppUserModel.ID')
+              Write-Host "$file -> $icon ($id)"
+              if ($icon -notmatch '\\sondra-ad-[0-9a-f]{8}\.ico$' -or -not (Test-Path $icon)) { throw "$file zeigt noch das alte Logo." }
+              if ($id -ne 'ch.lizge.sondra.ad') { throw "$file hat die Kennung der App verloren." }
+            }
+          }
+
+          Get-Process 'Sondra AD' -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Process (Join-Path $dir 'Uninstall Sondra AD.exe') -ArgumentList '/S' -Wait
+          foreach ($i in 1..60) { if (-not (Test-Path $app)) { break }; Start-Sleep -Seconds 1 }
+          if ((Test-Path $app) -or (Test-Path $everyone[0])) { throw 'Die Deinstallation hat etwas zurueckgelassen.' }
+
+          $old = Join-Path $env:RUNNER_TEMP 'alt.exe'
+          Invoke-WebRequest "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v1.0.7/Sondra-AD-Setup${{ matrix.suffix }}-1.0.7.exe" -OutFile $old
+          Start-Process $old -ArgumentList '/S' -Wait
+          foreach ($file in $own) {
+            New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
+            Copy-Item $everyone[0] $file
+          }
+          Save-Desktop '08-desktop-1.0.7'
+
+          $setup = Get-ChildItem release -Filter 'Sondra-AD-Setup-*.exe' | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList '--updated', '/S' -Wait
+          Assert-Logo $everyone
+          $entry = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -eq 'Sondra AD' }
+          if ($entry.DisplayIcon -notmatch '\\sondra-ad-[0-9a-f]{8}\.ico$') { throw "Apps & Features zeigt $($entry.DisplayIcon)." }
+
+          $report = Join-Path $env:RUNNER_TEMP 'update.json'
+          $env:SONDRA_SMOKE = $report
+          $process = Start-Process -FilePath $app -PassThru
+          if (-not $process.WaitForExit(90000)) { $process.Kill(); throw 'Nach dem Update hat sich Sondra AD nicht wieder beendet.' }
+          $seen = Get-Content $report -Raw | ConvertFrom-Json
+          Write-Host "Von Sondra AD umgestellt: $($seen.shortcuts.renewed)"
+          Assert-Logo ($everyone + $own)
+          Save-Desktop '09-desktop-nach-dem-update'
+          Remove-Item $own
 
       - name: Build, install and start the Store package (MSIX)
         shell: pwsh

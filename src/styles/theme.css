@@ -21,6 +21,8 @@
   --color-accent: #b45309;
   --color-on-accent: #ffffff;
   --color-accent-soft: #f7e7cf;
+  /* Was ein Fenster hinter sich abdunkelt: auch im Dunkeln dunkel, nie hell. */
+  --color-veil: rgb(11 74 34 / 0.5);
 
   --color-stage: #15181a;
   --color-stage-soft: #1d2124;
@@ -82,6 +84,7 @@
     --color-accent: #f0b35e;
     --color-on-accent: #221300;
     --color-accent-soft: #33260f;
+    --color-veil: rgb(0 0 0 / 0.62);
     --color-stage: #0d1011;
     --color-stage-soft: #161a1c;
     --color-stage-line: #515a5d;
@@ -111,6 +114,7 @@
   --color-accent: #f0b35e;
   --color-on-accent: #221300;
   --color-accent-soft: #33260f;
+  --color-veil: rgb(0 0 0 / 0.62);
   --color-stage: #0d1011;
   --color-stage-soft: #161a1c;
   --color-stage-line: #515a5d;
@@ -152,6 +156,7 @@
   --color-accent: #b45309;
   --color-on-accent: #ffffff;
   --color-accent-soft: #f7e7cf;
+  --color-veil: rgb(11 74 34 / 0.5);
 }
 
 html {
@@ -632,8 +637,8 @@ dialog[open]::backdrop {
   }
 }
 
-/* In den Einstellungen trennen schon die Gruppen: das einzelne Feld braucht dort keine eigene Linie. */
-[data-settings-part] [data-field] {
+/* In den Einstellungen trennen schon die Gruppen, in einem Fenster der Rand: das einzelne Feld braucht dort keine eigene Linie. */
+:is([data-settings-part], dialog) [data-field] {
   border-top-width: 0;
   padding-top: 0;
 }

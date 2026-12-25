@@ -1,6 +1,9 @@
+import type { Airing } from './calendarRules.mjs'
 import type { SqliteAppStateEntry, SqliteForeignTable } from './sqlite.mjs'
 
-export type SavedLinkStatus = 'watching' | 'later' | 'paused' | 'done' | 'dropped'
+export type { Airing }
+
+export type SavedLinkStatus = 'watching' | 'ongoing' | 'hiatus' | 'upcoming' | 'later' | 'paused' | 'done' | 'dropped'
 export type AniworldLanguagePref = 'auto' | 'ger_sub' | 'ger_dub' | 'eng_sub'
 export type AudioOutputFormat = 'original' | 'mp3' | 'wav' | 'm4a' | 'flac' | 'opus'
 export type VideoFilePref = 'untouched' | 'best' | '1080p' | '720p' | '480p' | '360p'
@@ -28,13 +31,6 @@ export interface OnlineAvailableInfo {
   hasNew?: boolean
 }
 
-export interface Airing {
-  /** 0 = Montag … 6 = Sonntag */
-  weekday: number
-  time?: string
-  remind?: number
-}
-
 export interface ArchiveMark {
   state: 'in' | 'out'
   at: number
@@ -54,6 +50,8 @@ export interface SavedLinkItem {
   autoTranscribe: boolean
   updatedAt: number
   status?: SavedLinkStatus
+  /** Status einer neueren Sondra-App, den dieser Stand nicht kennt. */
+  unknownStatus?: string
   lastOpenedAt?: number
   seasons?: MerkSeason[]
   cover?: string
@@ -67,6 +65,10 @@ export interface SavedLinkItem {
   /** Angaben einer neueren Sondra-App, die dieser Stand nicht kennt – werden nur durchgereicht. */
   extra?: Record<string, unknown>
 }
+
+export const STATUSES: SavedLinkStatus[]
+export const LOCAL_PICTURE: string
+export const LOCKED_NAME: string
 
 export type SharedAppState = Record<string, SqliteAppStateEntry>
 
@@ -88,6 +90,11 @@ export function hintOf(properties: Record<string, string> | undefined): EpisodeH
 export function aniworldSeriesPath(rawUrl: string): { origin: string; base: string; slug: string; legacy: boolean } | null
 export function normalizeAiring(raw: unknown): Airing | undefined
 export function normalizeArchiveMark(raw: unknown): ArchiveMark | undefined
+export function canonicalSeriesKey(rawUrl: string): string
+export function urlsMatchSeries(a: string, b: string): boolean
+export function upgradeStoredSeriesUrl(storedUrl: string, liveCanonicalUrl: string): string
+export function isLocked(item: Partial<SavedLinkItem> | null | undefined): boolean
+export function maskLocked(text: string, items: Partial<SavedLinkItem>[]): string
 export function isArchivedInSondra(item: Partial<SavedLinkItem> | null | undefined): boolean
 export function parseLinkEpisodeInfo(rawUrl: string): { season: number; episode: number }
 export function deriveLinkTitle(rawUrl: string): string
@@ -114,5 +121,9 @@ export function readSharedMerkliste(input: string | Uint8Array): {
   otherTables: SqliteForeignTable[]
   key: string
 } | null
+export function mergeOnlineSeasons(
+  item: Partial<SavedLinkItem>,
+  online: { number: number; episodes: number | null }[] | undefined,
+): { seasons: MerkSeason[]; changed: boolean }
 export function isEpisodeWatched(item: SavedLinkItem, seasonNum: number, episodeNum: number): boolean
 export function lastActivityAt(item: SavedLinkItem): number

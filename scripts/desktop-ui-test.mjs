@@ -48,21 +48,17 @@ try {
   if (!page) throw new Error('Hauptfenster von Sondra AD nicht gefunden.')
 
   await page.waitForSelector('h1:has-text("Sondra")', { timeout: 30_000 })
-  await page.screenshot({ path: path.join(shotDir, '01-uebersicht.png') })
+  const panels = await page.locator('[data-tab]').evaluateAll((tabs) => tabs.map((tab) => tab.dataset.panel))
+  if (panels.length < 7) throw new Error(`Nur ${panels.length} Reiter sichtbar.`)
 
-  for (const [idx, slug] of [
-    ['02', 'merkliste'],
-    ['03', 'warteschlange'],
-    ['04', 'speicher'],
-    ['05', 'protokoll'],
-    ['06', 'einstellungen'],
-  ]) {
-    await page.click(`[data-tab][data-panel="${slug}"]`)
+  for (const [index, panel] of panels.entries()) {
+    await page.click(`[data-tab][data-panel="${panel}"]`)
+    await page.waitForSelector('[data-page-head]')
     await page.waitForTimeout(500)
-    await page.screenshot({ path: path.join(shotDir, `${idx}-${slug}.png`) })
+    await page.screenshot({ path: path.join(shotDir, `0${index + 1}-${panel}.png`) })
   }
 
-  console.log('Desktop-Oberflächentest erfolgreich: alle 6 Reiter in Sondra AD geladen und geprüft.')
+  console.log(`Desktop-Oberflächentest erfolgreich: alle ${panels.length} Reiter in Sondra AD geladen und geprüft.`)
 } catch (err) {
   console.error('Desktop-Oberflächentest fehlgeschlagen:', err?.message ?? err)
   process.exitCode = 1

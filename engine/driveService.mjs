@@ -33,7 +33,7 @@ import {
 const FOLDER_MIME = 'application/vnd.google-apps.folder'
 /** Projektnummer des Google-Clients der Sondra-App (bananaaboy/Sondra, src/lib/googleDrive.ts). */
 const SONDRA_GOOGLE_PROJECT = '736809827454'
-const FILE_FIELDS = 'id,name,size,modifiedTime,createdTime,mimeType,parents,appProperties,trashedTime'
+const FILE_FIELDS = 'id,name,size,md5Checksum,modifiedTime,createdTime,mimeType,parents,appProperties,trashedTime'
 const SIMPLE_LIMIT = 5 * 1024 * 1024
 const CHUNK_SIZE = 8 * 1024 * 1024
 const MERKLISTE_SQLITE = 'Sondra-Merkliste.sqlite'
@@ -49,6 +49,7 @@ function asFile(raw) {
     id: String(raw.id),
     name: String(raw.name ?? ''),
     size: Number.isFinite(size) ? size : 0,
+    md5: typeof raw.md5Checksum === 'string' ? raw.md5Checksum : null,
     modifiedTime: typeof raw.modifiedTime === 'string' ? raw.modifiedTime : null,
     createdTime: typeof raw.createdTime === 'string' ? raw.createdTime : null,
     mimeType: typeof raw.mimeType === 'string' ? raw.mimeType : null,
@@ -920,6 +921,8 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     return { rootId, files, dirs }
   }
 
+  const sharedTexts = new Map()
+
   /** Liest eine der kleinen gemeinsamen Dateien; null, wenn es sie noch nicht gibt. */
   async function readSharedFile(segments, fileName) {
     let folderId = await ensureFolderPath([])
@@ -930,7 +933,11 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     }
     const file = await findFileInFolder(folderId, fileName)
     if (!file) return null
-    return { ...file, folderId, text: new TextDecoder().decode(await readFileBytes(file.id)) }
+    // Unverändert seit dem letzten Lesen: Die Prüfsumme sagt es, ohne dass die Datei noch einmal geladen wird.
+    const had = sharedTexts.get(file.id)
+    const text = file.md5 && had?.md5 === file.md5 ? had.text : new TextDecoder().decode(await readFileBytes(file.id))
+    sharedTexts.set(file.id, { md5: file.md5, text })
+    return { ...file, folderId, text }
   }
 
   /** Schreibt sie zurück – aber nur, wenn seit dem Lesen niemand anderes geschrieben hat. */
@@ -975,6 +982,15 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
   }
 
   /**
+   * Der Stand nach der letzten Runde. Hat sich seither weder die Datei (Prüfsumme) noch die eigene
+   * Merkliste geändert, gibt es nichts zu laden und nichts zu tun.
+   */
+  let settled = null
+  const ownKey = () => `${sharedKey(store.getMerkItems(), store.getMerkRemoved())}${JSON.stringify(store.getMerkAppState())}`
+  /** Seit 1.1.1 kommen auch neue Status, Pausen und Zeiträume mit: einmal alles Fehlende nachholen. */
+  const EXTRAS_MERGED = 2
+
+  /**
    * Lesen, zusammenführen, nur bei Unterschied zurückschreiben. In der Datei stehen auch Dinge,
    * die Sondra AD nicht kennt („Lesen“ und was Sondra künftig dazulegt): Sie kommen immer frisch
    * aus Drive und werden unverändert zurückgeschrieben.
@@ -985,6 +1001,10 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     let last = null
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const remoteFile = await findFileInFolder(merkFolderId, MERKLISTE_SQLITE)
+      if (remoteFile?.md5 && settled?.id === remoteFile.id && settled.md5 === remoteFile.md5 && settled.key === ownKey()) {
+        store.updateMerkMeta({ lastSyncAt: Date.now() })
+        return last ?? { ok: true, items: store.getMerkItems(), added: 0, updated: 0, uploaded: false }
+      }
       const legacyFile = remoteFile ? null : await findFileInFolder(merkFolderId, MERKLISTE_LEGACY)
       const source = remoteFile ?? legacyFile
 
@@ -998,7 +1018,7 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
             folderId: merkFolderId,
           })
         }
-        store.updateMerkMeta({ lastSyncAt: Date.now(), extrasMerged: true })
+        store.updateMerkMeta({ lastSyncAt: Date.now(), extrasMerged: EXTRAS_MERGED })
         return { ok: true, items, added: 0, updated: 0, uploaded }
       }
 
@@ -1009,7 +1029,7 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
       const localItems = store.getMerkItems()
       const localRemoved = store.getMerkRemoved()
       const localAppState = store.getMerkAppState()
-      const merged = mergeShared(localItems, localRemoved, remote, { fillOlder: !store.getMerkMeta().extrasMerged })
+      const merged = mergeShared(localItems, localRemoved, remote, { fillOlder: store.getMerkMeta().extrasMerged !== EXTRAS_MERGED })
       const appState = mergeAppState(localAppState, remote.appState)
       const nextKey = sharedKey(merged.items, merged.removed)
       const sameState = (other) =>
@@ -1018,6 +1038,8 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
       if (nextKey !== sharedKey(localItems, localRemoved) || !sameState(localAppState)) {
         store.saveMerkliste(merged.items, merged.removed, appState)
       }
+      const key = ownKey()
+      settled = null
       last = {
         ok: true,
         items: merged.items,
@@ -1030,12 +1052,15 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
         const bytes = sharedSqliteBytes(merged.items, merged.removed, appState, remote.otherTables)
         const now = await findFileInFolder(merkFolderId, MERKLISTE_SQLITE)
         if ((now?.id ?? null) !== (remoteFile?.id ?? null) || (now && now.modifiedTime !== remoteFile.modifiedTime)) continue
-        await putBytes(['Merkliste'], MERKLISTE_SQLITE, bytes, { mime, folderId: merkFolderId })
+        const written = await putBytes(['Merkliste'], MERKLISTE_SQLITE, bytes, { mime, folderId: merkFolderId })
+        settled = { id: written.id, md5: written.md5, key }
         last.uploaded = true
+      } else {
+        settled = { id: remoteFile.id, md5: remoteFile.md5, key }
       }
       break
     }
-    store.updateMerkMeta({ lastSyncAt: Date.now(), extrasMerged: true })
+    store.updateMerkMeta({ lastSyncAt: Date.now(), extrasMerged: EXTRAS_MERGED })
     return last
   }
 

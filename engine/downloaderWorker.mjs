@@ -1,9 +1,7 @@
-import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
-  DEFAULT_USER_AGENT,
-  boundedFetch,
+  aniworldLanguageList,
   extractDirectMedia,
   is9AnimeUrl,
   isAnimeKaizenUrl,
@@ -21,12 +19,14 @@ import {
   hintProperties,
   isArchivedInSondra,
   localSeriesFolderName,
+  maskLocked,
   seasonFolderName,
   seasonNumberFromFolderName,
 } from '../shared/merklisteMerge.mjs'
-import { extensionForKind, isFragmentedMp4, isNonMediaKind, sniffMediaFile, sniffMediaBuffer } from './mediaCheck.mjs'
+import { extensionForKind, isFragmentedMp4, isNonMediaKind, sniffMediaFile } from './mediaCheck.mjs'
 import { resolveBindIpv4 } from './mediaTools.mjs'
 import { dispatchPushNotifications } from './pushNotify.mjs'
+import { createSpeedLimit, downloadToFile } from './transfer.mjs'
 import { deleteWebdavFile, uploadFileToWebdav } from './webdavClient.mjs'
 
 function parseMinutesOfDay(timeStr) {
@@ -141,7 +141,7 @@ function sanitizeFileName(raw) {
   )
 }
 
-function formatEpisodeTag(season, episode) {
+export function formatEpisodeTag(season, episode) {
   if (Number(season) === 0) return `Film ${episode}`
   return `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
 }
@@ -156,6 +156,7 @@ function mimeForExt(ext, mode) {
     ts: 'video/mp2t',
     mp3: 'audio/mpeg',
     m4a: 'audio/mp4',
+    aac: 'audio/aac',
     flac: 'audio/flac',
     opus: 'audio/ogg',
     ogg: 'audio/ogg',
@@ -170,355 +171,26 @@ export function computeRetryDelayMs(attempt, baseMinutes = 5) {
   return Math.min(12 * 60 * 60_000, Math.round(baseMs * mult))
 }
 
-function buildStreamHeaders(referer) {
-  let origin = null
-  if (referer) {
-    try {
-      origin = new URL(referer).origin
-    } catch {
-      origin = null
-    }
-  }
-  return {
-    'User-Agent': DEFAULT_USER_AGENT,
-    ...(referer ? { Referer: referer, ...(origin ? { Origin: origin } : {}) } : {}),
-  }
-}
+const OPEN_STATUSES = ['queued', 'downloading', 'uploading', 'retrying', 'waiting_language']
+const CANCELLED = { status: 'cancelled', speedBps: 0, etaSeconds: null, nextRetryAt: null, error: 'Von Hand abgebrochen' }
 
-async function streamUrlToFile(url, destFile, { referer, localAddress, maxBandwidthKbps = 0, onProgress, signal } = {}) {
-  const headers = buildStreamHeaders(referer)
-  const res = await boundedFetch(url, {
-    headers,
-    localAddress,
-    signal,
-    timeout: 30_000,
-  })
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} beim Laden des Streams`)
-  }
-  const total = Number(res.headers.get('content-length')) || 0
-  const contentType = String(res.headers.get('content-type') || '')
-  // HLS-Segmente sind MPEG-TS – niemals unter ".mp4" ablegen, sonst ist die Datei
-  // für Drive, Browser und Windows-Player unbrauchbar. Später wird sie umgepackt.
-  const hlsDest = /\.ts$/i.test(destFile) ? destFile : destFile.replace(/\.[^./\\]+$/, '') + '.ts'
-  if (/mpegurl/i.test(contentType) || /\.m3u8(?:$|\?)/i.test(url)) {
-    const text = await res.text()
-    if (text.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) {
-      return downloadHlsSegmentsNative(text, res.url || url, hlsDest, {
-        referer,
-        localAddress,
-        maxBandwidthKbps,
-        onProgress,
-        signal,
-      })
-    }
-    throw new Error('Hoster lieferte statt eines Videos eine ungültige Wiedergabeliste.')
-  }
-
-  const reader = res.body?.getReader()
-  if (!reader) throw new Error('Stream enthielt keine Daten.')
-
-  // Erste Bytes ansehen: Manche Hoster schicken die m3u8-Liste ohne passenden Content-Type.
-  let firstChunk = null
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (value && value.byteLength > 0) {
-      firstChunk = value
-      break
-    }
-  }
-  if (!firstChunk) throw new Error('Empfangene Datei war leer (0 Bytes).')
-  const firstKind = sniffMediaBuffer(Buffer.from(firstChunk.buffer, firstChunk.byteOffset, Math.min(firstChunk.byteLength, 4096)))
-  if (firstKind === 'playlist') {
-    const parts = [Buffer.from(firstChunk)]
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      parts.push(Buffer.from(value))
-    }
-    return downloadHlsSegmentsNative(Buffer.concat(parts).toString('utf8'), res.url || url, hlsDest, {
-      referer,
-      localAddress,
-      maxBandwidthKbps,
-      onProgress,
-      signal,
-    })
-  }
-  if (firstKind === 'html') {
-    try {
-      await reader.cancel()
-    } catch {}
-    throw new Error('Hoster lieferte statt eines Videos eine Webseite (vermutlich gesperrt oder abgelaufen).')
-  }
-
-  fs.mkdirSync(path.dirname(destFile), { recursive: true })
-  const out = fs.createWriteStream(destFile)
-  let loaded = 0
-  const startedAt = Date.now()
-  let lastReport = 0
-  let pendingChunk = firstChunk
-
+/** Angefangenes vom letzten Mal: Nach einem Stromausfall oder harten Beenden lägen die halben Dateien sonst für immer da. */
+function clearLeftovers(tempDir) {
   try {
-    for (;;) {
-      if (signal?.aborted) throw new Error('Abgebrochen')
-      let done = false
-      let value
-      if (pendingChunk) {
-        value = pendingChunk
-        pendingChunk = null
-      } else {
-        ;({ done, value } = await reader.read())
-      }
-      if (done) break
-      loaded += value.byteLength
-      if (!out.write(Buffer.from(value))) {
-        await new Promise((r) => out.once('drain', r))
-      }
-      if (maxBandwidthKbps > 0) {
-        const expectedMs = (loaded / (maxBandwidthKbps * 1024)) * 1000
-        const elapsedMs = Date.now() - startedAt
-        if (expectedMs > elapsedMs + 40) {
-          await new Promise((r) => setTimeout(r, Math.min(1000, expectedMs - elapsedMs)))
-        }
-      }
-      const now = Date.now()
-      if (onProgress && now - lastReport >= 200) {
-        lastReport = now
-        const elapsedSec = Math.max(0.2, (now - startedAt) / 1000)
-        const speedBps = Math.round(loaded / elapsedSec)
-        const etaSeconds = total > loaded && speedBps > 0 ? Math.round((total - loaded) / speedBps) : null
-        onProgress({
-          pct: total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0,
-          loaded,
-          total,
-          speedBps,
-          etaSeconds,
-        })
-      }
+    for (const name of fs.readdirSync(tempDir)) {
+      if (/^(?:job-\d+-[a-z0-9]+|reparatur-.+|arch-\d+)$/.test(name)) fs.rmSync(path.join(tempDir, name), { recursive: true, force: true })
     }
-    await new Promise((resolve, reject) => out.end((err) => (err ? reject(err) : resolve())))
-  } catch (err) {
-    out.destroy()
-    try {
-      fs.rmSync(destFile, { force: true })
-    } catch {}
-    throw err
-  }
-
-  if (loaded === 0) {
-    fs.rmSync(destFile, { force: true })
-    throw new Error('Empfangene Datei war leer (0 Bytes).')
-  }
-  return destFile
-}
-
-export async function downloadHlsSegmentsNative(
-  playlistText,
-  baseUrl,
-  destFile,
-  { referer, localAddress, maxBandwidthKbps = 0, onProgress, signal, maxHeight = 0 } = {},
-) {
-  let activeText = playlistText
-  let activeBase = baseUrl
-  const headers = buildStreamHeaders(referer)
-
-  const masterLines = activeText.split(/\r?\n/).map((l) => l.trim())
-  if (masterLines.some((l) => l.startsWith('#EXT-X-MEDIA') && /TYPE=AUDIO/i.test(l) && /URI=/i.test(l))) {
-    throw new Error('HLS besitzt separate Tonspur')
-  }
-
-  const variants = []
-  for (let i = 0; i < masterLines.length; i += 1) {
-    if (masterLines[i].startsWith('#EXT-X-STREAM-INF')) {
-      const resMatch = masterLines[i].match(/RESOLUTION=(\d+)x(\d+)/i)
-      const bwMatch = masterLines[i].match(/BANDWIDTH=(\d+)/i)
-      const nextUri = masterLines.slice(i + 1).find((l) => l && !l.startsWith('#'))
-      if (nextUri) {
-        variants.push({
-          height: resMatch ? Number(resMatch[2]) : 0,
-          bandwidth: bwMatch ? Number(bwMatch[1]) : 0,
-          url: new URL(nextUri, activeBase).href,
-        })
-      }
-    }
-  }
-
-  if (variants.length > 0) {
-    variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth)
-    const fitting = maxHeight > 0 ? variants.filter((v) => v.height <= maxHeight) : []
-    const chosen = fitting.length > 0 ? fitting[0] : variants[0]
-    const subRes = await boundedFetch(chosen.url, {
-      headers,
-      localAddress,
-      signal,
-    })
-    if (!subRes.ok) throw new Error(`HLS-Variante nicht erreichbar (${subRes.status})`)
-    activeText = await subRes.text()
-    activeBase = subRes.url || chosen.url
-  }
-
-  const mediaLines = activeText.split(/\r?\n/).map((l) => l.trim())
-  let mediaSequence = 0
-  let currentMapUrl = null
-  let currentKey = null
-  const segments = []
-
-  for (const line of mediaLines) {
-    if (!line) continue
-    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
-      const seqMatch = line.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/i)
-      if (seqMatch) mediaSequence = Number(seqMatch[1])
-      continue
-    }
-    if (line.startsWith('#EXT-X-MAP:')) {
-      const uriMatch = line.match(/URI="([^"]+)"/i) || line.match(/URI=([^,\s]+)/i)
-      if (uriMatch && uriMatch[1]) {
-        currentMapUrl = new URL(uriMatch[1], activeBase).href
-      }
-      continue
-    }
-    if (line.startsWith('#EXT-X-KEY:')) {
-      const methodMatch = line.match(/METHOD=([^,\s]+)/i)
-      const method = methodMatch ? methodMatch[1].replace(/^"|"$/g, '').toUpperCase() : 'NONE'
-      if (method === 'NONE') {
-        currentKey = null
-      } else if (method === 'AES-128') {
-        const uriMatch = line.match(/URI="([^"]+)"/i) || line.match(/URI=([^,\s]+)/i)
-        const ivMatch = line.match(/IV=0x([0-9a-fA-F]+)/i)
-        if (!uriMatch || !uriMatch[1]) {
-          throw new Error('HLS-Schlüsseladresse fehlt.')
-        }
-        currentKey = {
-          method: 'AES-128',
-          uri: new URL(uriMatch[1], activeBase).href,
-          ivHex: ivMatch ? ivMatch[1] : null,
-        }
-      } else {
-        throw new Error(`Nicht unterstützte HLS-Verschlüsselung: ${method}`)
-      }
-      continue
-    }
-    if (line.startsWith('#')) continue
-    const segIndex = segments.length
-    segments.push({
-      url: new URL(line, activeBase).href,
-      seq: mediaSequence + segIndex,
-      key: currentKey,
-      mapUrl: currentMapUrl,
-    })
-  }
-
-  if (segments.length === 0) {
-    throw new Error('HLS-Wiedergabeliste enthält keine Segmente.')
-  }
-
-  const hasFmp4 = segments.some((s) => s.mapUrl || /\.(?:m4s|mp4|cmfv)(?:$|\?)/i.test(s.url))
-  const actualDestFile = hasFmp4 && destFile.endsWith('.ts') ? `${destFile.slice(0, -3)}.mp4` : destFile
-
-  const fetchBufferWithRetry = async (targetUrl, label) => {
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      if (signal?.aborted) throw new Error('Abgebrochen')
-      try {
-        const res = await boundedFetch(targetUrl, {
-          headers,
-          localAddress,
-          signal,
-          timeout: 25_000,
-        })
-        if (!res.ok) throw new Error(`${label} fehlgeschlagen (${res.status})`)
-        return Buffer.from(await res.arrayBuffer())
-      } catch (err) {
-        if (signal?.aborted || attempt === 3) throw err
-        await new Promise((r) => setTimeout(r, 350 * attempt))
-      }
-    }
-    throw new Error(`${label} fehlgeschlagen`)
-  }
-
-  const keyCache = new Map()
-  const decryptBuffer = async (buf, keySpec, seq) => {
-    if (!keySpec) return buf
-    let keyBuf = keyCache.get(keySpec.uri)
-    if (!keyBuf) {
-      keyBuf = await fetchBufferWithRetry(keySpec.uri, 'HLS-Schlüssel')
-      if (keyBuf.byteLength !== 16) {
-        throw new Error(`Ungültige HLS-Schlüssellänge (${keyBuf.byteLength} Bytes)`)
-      }
-      keyCache.set(keySpec.uri, keyBuf)
-    }
-    let ivBuf
-    if (keySpec.ivHex) {
-      ivBuf = Buffer.from(keySpec.ivHex.padStart(32, '0').slice(-32), 'hex')
-    } else {
-      ivBuf = Buffer.alloc(16)
-      ivBuf.writeBigUInt64BE(BigInt(seq), 8)
-    }
-    const decipher = crypto.createDecipheriv('aes-128-cbc', keyBuf, ivBuf)
-    return Buffer.concat([decipher.update(buf), decipher.final()])
-  }
-
-  fs.mkdirSync(path.dirname(actualDestFile), { recursive: true })
-  const out = fs.createWriteStream(actualDestFile)
-  let loadedBytes = 0
-  let writtenMapUrl = null
-  const startedAt = Date.now()
-  try {
-    for (let idx = 0; idx < segments.length; idx += 1) {
-      if (signal?.aborted) throw new Error('Abgebrochen')
-      const seg = segments[idx]
-      if (seg.mapUrl && seg.mapUrl !== writtenMapUrl) {
-        const rawMap = await fetchBufferWithRetry(seg.mapUrl, 'HLS-Init-Segment')
-        const mapBuf = seg.key && seg.key.ivHex ? await decryptBuffer(rawMap, seg.key, seg.seq) : rawMap
-        loadedBytes += mapBuf.byteLength
-        if (!out.write(mapBuf)) {
-          await new Promise((r) => out.once('drain', r))
-        }
-        writtenMapUrl = seg.mapUrl
-      }
-
-      const rawSeg = await fetchBufferWithRetry(seg.url, `HLS-Segment ${idx + 1}/${segments.length}`)
-      const buf = await decryptBuffer(rawSeg, seg.key, seg.seq)
-      loadedBytes += buf.byteLength
-      if (!out.write(buf)) {
-        await new Promise((r) => out.once('drain', r))
-      }
-      if (maxBandwidthKbps > 0) {
-        const expectedMs = (loadedBytes / (maxBandwidthKbps * 1024)) * 1000
-        const elapsedMs = Date.now() - startedAt
-        if (expectedMs > elapsedMs + 40) {
-          await new Promise((r) => setTimeout(r, Math.min(1000, expectedMs - elapsedMs)))
-        }
-      }
-      if (onProgress) {
-        const pct = Math.round(((idx + 1) / segments.length) * 100)
-        const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000)
-        const speedBps = Math.round(loadedBytes / elapsedSec)
-        const remainingSegs = segments.length - (idx + 1)
-        const avgSegSec = elapsedSec / (idx + 1)
-        onProgress({
-          pct,
-          loaded: loadedBytes,
-          total: Math.round((loadedBytes / (idx + 1)) * segments.length),
-          speedBps,
-          etaSeconds: Math.round(remainingSegs * avgSegSec),
-        })
-      }
-    }
-    await new Promise((resolve, reject) => out.end((err) => (err ? reject(err) : resolve())))
-  } catch (err) {
-    out.destroy()
-    try {
-      fs.rmSync(actualDestFile, { force: true })
-    } catch {}
-    throw err
-  }
-  return actualDestFile
+  } catch {}
 }
 
 export function createDownloaderWorker({ store, driveAuth, driveService, mediaTools, onNotify = null }) {
+  clearLeftovers(store.getConfig().tempDir)
   const activeControllers = new Map()
+  const speedLimit = createSpeedLimit(() => resolveEffectiveBandwidthKbps(store.getConfig()).maxBandwidthKbps)
   let pumping = false
+  let pumpAgain = false
+  let stopping = false
+  let holding = false
   let onQueueIdle = null
   let lastLowSpaceLogAt = 0
   const budgetLogAt = new Map()
@@ -608,6 +280,24 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     return filePath
   }
 
+  /** „Nur Ton“: nimmt den Ton aus der geladenen Folge. Eine Tondatei im gewünschten Format bleibt, wie sie ist. */
+  async function keepOnlyAudio(filePath, audioFormat, signal) {
+    const kind = sniffMediaFile(filePath)
+    if (isNonMediaKind(kind)) return filePath
+    const base = filePath.slice(0, filePath.length - path.extname(filePath).length)
+    const isSound = ['mp3', 'aac', 'flac', 'ogg', 'wav'].includes(kind)
+    const rename = (from, to) => {
+      if (from !== to) fs.renameSync(from, to)
+      return to
+    }
+    if (isSound && (audioFormat === 'original' || audioFormat === kind)) return rename(filePath, `${base}.${kind}`)
+    const ext = audioFormat === 'original' ? 'm4a' : audioFormat
+    const target = `${base}.ton.${ext}`
+    if (!(await mediaTools.extractAudio({ inputFile: filePath, outputFile: target, audioFormat, signal }))) return filePath
+    fs.rmSync(filePath, { force: true })
+    return rename(target, `${base}.${ext}`)
+  }
+
   function isDirectSupportedUrl(target) {
     return (
       isAniworldUrl(target) ||
@@ -622,14 +312,18 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     )
   }
 
-  async function sendNotification(title, message, level = 'info') {
+  /** Meldungen sieht jeder, der auf den Bildschirm oder das Handy schaut: Gesperrte Serien bleiben ungenannt. */
+  async function sendNotification(rawTitle, rawMessage, level = 'info') {
     const cfg = store.getConfig()
+    const items = store.getMerkItems()
+    const title = maskLocked(rawTitle, items)
+    const body = maskLocked(rawMessage, items)
     if (cfg.desktopNotifications && onNotify) {
       try {
-        onNotify({ title, body: message })
+        onNotify({ title, body })
       } catch {}
     }
-    await dispatchPushNotifications(cfg, { title, body: message, level }).catch(() => {})
+    await dispatchPushNotifications(cfg, { title, body, level }).catch(() => {})
   }
 
   /**
@@ -669,7 +363,6 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     const settings = effectiveSettingsForJob(job)
     const localAddress = resolveBindIpv4(settings.bindAddress)
     const stageDir = path.join(settings.tempDir, job.id)
-    fs.mkdirSync(stageDir, { recursive: true })
 
     const triedHosters = []
     let usedHoster = null
@@ -678,6 +371,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     let resolvedLanguage = settings.language !== 'auto' ? settings.language : null
 
     try {
+      fs.mkdirSync(stageDir, { recursive: true })
       store.patchQueueItem(
         job.id,
         {
@@ -702,13 +396,25 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                 ? 360
                 : 0
 
+      // Eine bessere Sprachfassung ersetzt die alte Datei: Da zählt nur genau diese Fassung.
       const shouldStrictWaitLanguage =
         settings.language !== 'auto' &&
-        settings.waitForPreferredLanguage &&
-        (settings.languageWaitFallbackHours <= 0 ||
-          Date.now() - (job.createdAt || Date.now()) < settings.languageWaitFallbackHours * 3600_000)
+        (job.isUpgrade ||
+          (settings.waitForPreferredLanguage &&
+            (settings.languageWaitFallbackHours <= 0 ||
+              Date.now() - (job.createdAt || Date.now()) < settings.languageWaitFallbackHours * 3600_000)))
 
       const effectiveBw = resolveEffectiveBandwidthKbps(settings)
+      const onProgress = (p) =>
+        store.patchQueueItem(job.id, {
+          progress: p.pct,
+          loadedBytes: p.loaded,
+          totalBytes: p.total,
+          speedBps: p.speedBps,
+          etaSeconds: p.etaSeconds,
+        })
+      const loadFile = (url, destFile, referer) =>
+        downloadToFile(url, destFile, { referer, localAddress, limit: speedLimit, maxHeight, onProgress, signal: controller.signal })
 
       if (isDirectSupportedUrl(job.url)) {
         const extracted = await extractDirectMedia(job.url, {
@@ -718,10 +424,15 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           hosterPriority: settings.hosterPriority,
           maxMirrors: 6,
           strictLanguage: shouldStrictWaitLanguage,
+          reportBlocked: true,
           signal: controller.signal,
         })
         if (!resolvedLanguage && extracted?.selectedLanguage) {
           resolvedLanguage = extracted.selectedLanguage
+        }
+        if (job.unnamed && extracted?.title) {
+          job = { ...job, title: String(extracted.title), unnamed: false }
+          store.patchQueueItem(job.id, { title: job.title, unnamed: false })
         }
 
         if (extracted?.isPlaylist && Array.isArray(extracted.items) && extracted.items.length > 0) {
@@ -756,27 +467,57 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         }
 
         if (extracted?.languageMissing) {
-          const availNames = (extracted.availableLanguages || []).map((l) => l.label).join(', ') || 'keine'
+          const available = (extracted.availableLanguages || []).map((l) => l.label).join(', ')
+          const reason = available ? `Bisher nur auf ${available} verfügbar.` : 'Noch in keiner Sprache verfügbar.'
           const nextCheckAt = Date.now() + Math.max(15, settings.checkIntervalMinutes || 30) * 60_000
           store.patchQueueItem(
             job.id,
             {
               status: 'waiting_language',
               nextRetryAt: nextCheckAt,
-              error: `Wartet auf Wunschsprache (${settings.language}) — aktuell vorhanden: ${availNames}`,
+              error: reason,
             },
             true,
           )
-          store.addLog({
-            category: 'download',
-            level: 'info',
-            title: `Wartet auf Wunschsprache: ${job.seriesTitle || job.title}`,
-            message: `${formatEpisodeTag(job.season ?? 1, job.episode ?? 1)} ist bisher nur auf [${availNames}] verfügbar. Prüfe später erneut.`,
-            seriesId: job.seriesId,
-            seriesTitle: job.seriesTitle,
-            season: job.season,
-            episode: job.episode,
-          })
+          // Ins Protokoll nur, wenn sich etwas geändert hat – sonst stünde es dort bei jedem Nachsehen.
+          if (job.error !== reason) {
+            store.addLog({
+              category: 'download',
+              level: 'info',
+              title: `Wartet auf Wunschsprache: ${job.seriesTitle || job.title}`,
+              message: `${formatEpisodeTag(job.season ?? 1, job.episode ?? 1)}: ${reason} Sondra AD sieht von selbst wieder nach.`,
+              seriesId: job.seriesId,
+              seriesTitle: job.seriesTitle,
+              season: job.season,
+              episode: job.episode,
+            })
+          }
+          return
+        }
+
+        if (extracted?.blocked) {
+          const blockedCount = (job.blockedCount || 0) + 1
+          const waitMinutes = Math.min(6 * 60, 30 * 2 ** (blockedCount - 1))
+          const names = (extracted.blockedHosters || []).join(', ')
+          const reason = `${names ? `Von ${names}` : 'Von den Hostern dieser Folge'} kommt gerade kein Video: keine Antwort oder eine Sicherheitsprüfung, die nur ein Mensch im Browser bestehen kann.`
+          store.patchQueueItem(
+            job.id,
+            { status: 'retrying', blockedCount, nextRetryAt: Date.now() + waitMinutes * 60_000, progress: 0, activeHoster: null, error: reason },
+            true,
+          )
+          if (blockedCount === 1) {
+            store.addLog({
+              category: 'retry',
+              level: 'warn',
+              title: `Hoster gesperrt: ${job.seriesTitle || job.title}`,
+              message: `${reason} Sondra AD versucht es von selbst weiter, erst nach ${waitMinutes} Minuten, dann seltener.`,
+              seriesId: job.seriesId,
+              seriesTitle: job.seriesTitle,
+              season: job.season,
+              episode: job.episode,
+              triedHosters: extracted.blockedHosters,
+            })
+          }
           return
         }
 
@@ -809,25 +550,14 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
               audioFormat: settings.audioFormat === 'original' ? 'mp3' : settings.audioFormat,
               maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
               signal: controller.signal,
-              onProgress: (p) =>
-                store.patchQueueItem(job.id, {
-                  progress: p.pct,
-                  loadedBytes: p.loaded,
-                  totalBytes: p.total,
-                  speedBps: p.speedBps,
-                  etaSeconds: p.etaSeconds,
-                }),
+              onProgress,
             })
             usedHoster = 'Spotify · yt-dlp'
             finalFileName = path.basename(downloadedPath)
           } catch (spotErr) {
             if (extracted.previewUrl) {
               const previewDest = path.join(stageDir, `${baseTitle}.mp3`)
-              await streamUrlToFile(extracted.previewUrl, previewDest, {
-                localAddress,
-                maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
-                signal: controller.signal,
-              })
+              await loadFile(extracted.previewUrl, previewDest)
               downloadedPath = previewDest
               usedHoster = 'Spotify · Vorschau'
               finalFileName = path.basename(previewDest)
@@ -854,9 +584,12 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                     : settings.audioFormat
                   : stream.ext || 'mp4'
               const candidateFile = path.join(stageDir, `${baseTitle}.${outExt}`)
-              const isHls = Boolean(stream.isHls) || /\.m3u8(?:$|\?)/i.test(stream.url)
-
-              if (isHls && mediaTools.findFfmpeg()) {
+              try {
+                downloadedPath = await loadFile(stream.url, candidateFile, stream.referer)
+              } catch (err) {
+                const isHls = Boolean(stream.isHls) || /\.m3u8(?:$|\?)/i.test(stream.url)
+                if (!isHls || controller.signal.aborted || !mediaTools.findFfmpeg()) throw err
+                // Getrennte Tonspur oder eine andere Verschlüsselung: Das kann nur FFmpeg.
                 const ok = await mediaTools.remuxHlsWithFfmpeg({
                   m3u8Url: stream.url,
                   referer: stream.referer,
@@ -865,54 +598,19 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                   audioFormat: settings.audioFormat,
                   signal: controller.signal,
                 })
-                if (!ok) throw new Error(`${providerName}: HLS-Verarbeitung mit FFmpeg fehlgeschlagen`)
+                if (!ok) throw err
                 downloadedPath = candidateFile
-              } else if (isHls) {
-                const m3u8Res = await boundedFetch(stream.url, {
-                  headers: buildStreamHeaders(stream.referer),
-                  localAddress,
-                  signal: controller.signal,
-                })
-                if (!m3u8Res.ok) throw new Error(`${providerName}: HTTP ${m3u8Res.status}`)
-                const m3u8Text = await m3u8Res.text()
-                const tsFile = path.join(stageDir, `${baseTitle}.ts`)
-                downloadedPath = await downloadHlsSegmentsNative(m3u8Text, m3u8Res.url || stream.url, tsFile, {
-                  referer: stream.referer,
-                  localAddress,
-                  maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
-                  maxHeight,
-                  signal: controller.signal,
-                  onProgress: (p) =>
-                    store.patchQueueItem(job.id, {
-                      progress: p.pct,
-                      loadedBytes: p.loaded,
-                      totalBytes: p.total,
-                      speedBps: p.speedBps,
-                      etaSeconds: p.etaSeconds,
-                    }),
-                })
-              } else {
-                downloadedPath = await streamUrlToFile(stream.url, candidateFile, {
-                  referer: stream.referer,
-                  localAddress,
-                  maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
-                  signal: controller.signal,
-                  onProgress: (p) =>
-                    store.patchQueueItem(job.id, {
-                      progress: p.pct,
-                      loadedBytes: p.loaded,
-                      totalBytes: p.total,
-                      speedBps: p.speedBps,
-                      etaSeconds: p.etaSeconds,
-                    }),
-                })
               }
-
+              if (settings.mode === 'audio') {
+                downloadedPath = await keepOnlyAudio(downloadedPath, settings.audioFormat, controller.signal)
+              }
               downloadedPath = await ensurePlayableMedia(downloadedPath, {
                 mode: settings.mode,
                 signal: controller.signal,
               })
               usedHoster = providerName
+              // Ausweich-Hoster können eine andere Fassung haben als gewünscht: Gemerkt wird die geladene.
+              if (stream.langKey) resolvedLanguage = aniworldLanguageList([stream.langKey])[0].code
               finalFileName = path.basename(downloadedPath)
               break
             } catch (streamErr) {
@@ -956,14 +654,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                 referer: stream.referer || undefined,
                 maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
                 signal: controller.signal,
-                onProgress: (p) =>
-                  store.patchQueueItem(job.id, {
-                    progress: p.pct,
-                    loadedBytes: p.loaded,
-                    totalBytes: p.total,
-                    speedBps: p.speedBps,
-                    etaSeconds: p.etaSeconds,
-                  }),
+                onProgress,
               })
               downloadedPath = await ensurePlayableMedia(downloadedPath, {
                 mode: settings.mode,
@@ -991,19 +682,13 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
             downloadedPath = await mediaTools.downloadViaYtdlp({
               url: job.url,
               outputPathNoExt: templateBase,
+              nameFromPage: job.unnamed,
               mode: settings.mode,
               videoPref: settings.videoPref,
               audioFormat: settings.audioFormat,
               maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
               signal: controller.signal,
-              onProgress: (p) =>
-                store.patchQueueItem(job.id, {
-                  progress: p.pct,
-                  loadedBytes: p.loaded,
-                  totalBytes: p.total,
-                  speedBps: p.speedBps,
-                  etaSeconds: p.etaSeconds,
-                }),
+              onProgress,
             })
             usedHoster = 'yt-dlp'
             finalFileName = path.basename(downloadedPath)
@@ -1021,38 +706,20 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         if (/\.(?:mp4|m4v|webm|mkv|mp3|m4a|flac|ogg|opus|wav)(?:$|\?)/i.test(job.url)) {
           const urlExt = new URL(job.url).pathname.split('.').pop() || 'mp4'
           const directDest = path.join(stageDir, `${baseTitle}.${urlExt}`)
-          downloadedPath = await streamUrlToFile(job.url, directDest, {
-            localAddress,
-            maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
-            signal: controller.signal,
-            onProgress: (p) =>
-              store.patchQueueItem(job.id, {
-                progress: p.pct,
-                loadedBytes: p.loaded,
-                totalBytes: p.total,
-                speedBps: p.speedBps,
-                etaSeconds: p.etaSeconds,
-              }),
-          })
+          downloadedPath = await loadFile(job.url, directDest)
           usedHoster = 'Direkt'
           finalFileName = path.basename(downloadedPath)
         } else {
           downloadedPath = await mediaTools.downloadViaYtdlp({
             url: job.url,
             outputPathNoExt: path.join(stageDir, baseTitle),
+            nameFromPage: job.unnamed,
             mode: settings.mode,
             videoPref: settings.videoPref,
             audioFormat: settings.audioFormat,
             maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
             signal: controller.signal,
-            onProgress: (p) =>
-              store.patchQueueItem(job.id, {
-                progress: p.pct,
-                loadedBytes: p.loaded,
-                totalBytes: p.total,
-                speedBps: p.speedBps,
-                etaSeconds: p.etaSeconds,
-              }),
+            onProgress,
           })
           usedHoster = 'yt-dlp'
           finalFileName = path.basename(downloadedPath)
@@ -1063,6 +730,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       // dass eine abspielbare Datei mit passender Endung hochgeladen wird.
       downloadedPath = await ensurePlayableMedia(downloadedPath, { mode: settings.mode, signal: controller.signal })
       finalFileName = path.basename(downloadedPath)
+      if (job.unnamed) store.patchQueueItem(job.id, { title: path.parse(finalFileName).name, unnamed: false })
 
       const fileSize = fs.statSync(downloadedPath).size
       const ext = path.extname(finalFileName)
@@ -1252,28 +920,19 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       })
 
       if (settings.notifyOnComplete) {
-        await sendNotification(
-          `Folge bereit: ${job.seriesTitle || finalFileName}`,
-          `${formatEpisodeTag(job.season ?? 1, job.episode ?? 1)} wurde automatisch in ${driveRelPath ? 'Google Drive' : 'den Zielordner'} geladen.`,
-          'info',
-        )
+        const place = driveRelPath ? 'Google Drive' : 'den Zielordner'
+        await (job.seriesTitle
+          ? sendNotification(`Folge bereit: ${job.seriesTitle}`, `${formatEpisodeTag(job.season ?? 1, job.episode ?? 1)} wurde automatisch in ${place} geladen.`, 'info')
+          : sendNotification(`Fertig: ${path.parse(finalFileName).name}`, `Der Download wurde in ${place} geladen.`, 'info'))
       }
     } catch (error) {
       try {
         fs.rmSync(stageDir, { recursive: true, force: true })
       } catch {}
 
-      if (controller.signal.aborted && job._cancelledByUser) {
-        store.patchQueueItem(
-          job.id,
-          {
-            status: 'cancelled',
-            speedBps: 0,
-            etaSeconds: null,
-            error: 'Vom Benutzer abgebrochen',
-          },
-          true,
-        )
+      // Abgebrochen wird nur von Hand – oder weil Sondra AD beendet wird: Dann beginnt der Auftrag beim nächsten Start neu.
+      if (controller.signal.aborted) {
+        store.patchQueueItem(job.id, stopping ? { status: 'queued', progress: 0, speedBps: 0, etaSeconds: null } : CANCELLED, true)
         return
       }
 
@@ -1354,11 +1013,17 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     }
   }
 
+  /** Belegt die freien Plätze. Jeder fertige Download ruft das wieder auf, niemand wartet auf den anderen. */
   async function pumpQueue() {
-    if (pumping) return
+    if (stopping || holding) return
+    if (pumping) {
+      pumpAgain = true
+      return
+    }
     pumping = true
     try {
-      for (;;) {
+      do {
+        pumpAgain = false
         const cfg = store.getConfig()
         const now = Date.now()
         const bwState = resolveEffectiveBandwidthKbps(cfg, now)
@@ -1439,12 +1104,12 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
 
         if (eligible.length === 0) break
 
-        const slots = concurrency - activeCount
-        const batch = eligible.slice(0, slots)
-
-        if (batch.length === 0) break
-        await Promise.all(batch.map((job) => executeSingleJob(job)))
-      }
+        for (const job of eligible.slice(0, concurrency - activeCount)) {
+          void executeSingleJob(job)
+            .catch(() => {})
+            .finally(() => void pumpQueue())
+        }
+      } while (pumpAgain)
     } finally {
       pumping = false
       const remaining = store
@@ -1460,21 +1125,23 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
 
   function enqueueJob(input) {
     const queue = store.getQueue()
-    const dup = queue.find(
-      (q) =>
-        ['queued', 'downloading', 'uploading', 'retrying', 'waiting_language'].includes(q.status) &&
-        ((input.seriesId &&
-          q.seriesId === input.seriesId &&
-          q.season === input.season &&
-          q.episode === input.episode) ||
-          (!input.seriesId && q.url === input.url)),
+    const same = queue.filter((q) =>
+      input.seriesId
+        ? q.seriesId === input.seriesId && q.season === input.season && q.episode === input.episode
+        : q.url === input.url,
     )
+    const dup = same.find((q) => OPEN_STATUSES.includes(q.status))
     if (dup) return { added: false, job: dup }
+    // Endgültig gescheitert: von selbst frühestens nach einem Tag wieder, nicht bei jeder Prüfung.
+    const failed = same.find((q) => q.status === 'failed')
+    if (failed && !input.manualForce && Date.now() - failed.updatedAt < 24 * 60 * 60_000) return { added: false, job: failed }
+    if (input.seriesId) store.skipEpisode(input.seriesId, input.season, input.episode, false)
 
     const job = {
       id: `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       url: String(input.url).trim(),
       title: String(input.title || 'Episode'),
+      unnamed: Boolean(input.unnamed),
       seriesId: input.seriesId || null,
       seriesTitle: input.seriesTitle || null,
       season: typeof input.season === 'number' ? input.season : 1,
@@ -1502,7 +1169,9 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       createdAt: Date.now(),
       updatedAt: Date.now(),
     }
-    store.setQueue([...queue, job], true)
+    // Je Folge nur eine Zeile: Der neue Auftrag löst den abgebrochenen oder gescheiterten ab.
+    const old = new Set(same.filter((q) => q.status === 'failed' || q.status === 'cancelled').map((q) => q.id))
+    store.setQueue([...queue.filter((q) => !old.has(q.id)), job], true)
     void pumpQueue()
     return { added: true, job }
   }
@@ -1511,6 +1180,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     const queue = store.getQueue()
     const target = queue.find((j) => j.id === jobId)
     if (!target) return null
+    skip(target, false)
     const updated = store.patchQueueItem(
       jobId,
       {
@@ -1533,6 +1203,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     const next = queue.map((j) => {
       if (j.status === 'failed' || j.status === 'retrying' || j.status === 'cancelled' || j.status === 'waiting_language') {
         count += 1
+        skip(j, false)
         return {
           ...j,
           status: 'queued',
@@ -1558,56 +1229,43 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     return count
   }
 
-  function cancelJob(jobId) {
-    const queue = store.getQueue()
-    const target = queue.find((j) => j.id === jobId)
-    if (!target) return false
-    target._cancelledByUser = true
-    const ctrl = activeControllers.get(jobId)
-    if (ctrl) {
-      store.patchQueueItem(jobId, { _cancelledByUser: true })
-      ctrl.abort()
-    } else {
-      store.patchQueueItem(jobId, { status: 'cancelled', nextRetryAt: null, error: 'Vom Benutzer abgebrochen' }, true)
+  /** Von Hand abgebrochen heißt: nicht von selbst wieder einreihen, bis sie jemand neu startet. */
+  function skip(job, on = true) {
+    if (job.seriesId && typeof job.season === 'number' && typeof job.episode === 'number' && !job.isUpgrade) {
+      store.skipEpisode(job.seriesId, job.season, job.episode, on)
     }
+  }
+
+  function cancelJob(jobId) {
+    const target = store.getQueue().find((j) => j.id === jobId)
+    if (!target) return false
+    if (OPEN_STATUSES.includes(target.status)) {
+      skip(target)
+      store.patchQueueItem(jobId, CANCELLED, true)
+    }
+    activeControllers.get(jobId)?.abort()
     return true
   }
 
   function cancelAllJobs() {
-    const queue = store.getQueue()
-    const cancellableStatuses = new Set(['downloading', 'uploading', 'queued', 'retrying', 'waiting_language'])
-    let count = 0
+    const open = store.getQueue().filter((j) => OPEN_STATUSES.includes(j.status))
+    if (open.length === 0) return 0
+    const ids = new Set(open.map((j) => j.id))
     const now = Date.now()
-    const next = queue.map((j) => {
-      if (!cancellableStatuses.has(j.status)) return j
-      count += 1
-      j._cancelledByUser = true
-      const ctrl = activeControllers.get(j.id)
-      if (ctrl) {
-        try {
-          ctrl.abort()
-        } catch {}
-      }
-      return {
-        ...j,
-        _cancelledByUser: true,
-        status: 'cancelled',
-        speedBps: 0,
-        etaSeconds: null,
-        nextRetryAt: null,
-        error: 'Vom Benutzer abgebrochen',
-        updatedAt: now,
-      }
-    })
-    if (count > 0) {
-      store.setQueue(next, true)
-      store.addLog({
-        category: 'download',
-        title: 'Alle Downloads abgebrochen',
-        message: `${count} aktive oder wartende Aufträge wurden abgebrochen.`,
-      })
+    store.setQueue(
+      store.getQueue().map((j) => (ids.has(j.id) ? { ...j, ...CANCELLED, updatedAt: now } : j)),
+      true,
+    )
+    for (const job of open) {
+      skip(job)
+      activeControllers.get(job.id)?.abort()
     }
-    return count
+    store.addLog({
+      category: 'download',
+      title: 'Alle Downloads abgebrochen',
+      message: `${open.length} aktive oder wartende Aufträge wurden abgebrochen.`,
+    })
+    return open.length
   }
 
   /** Automatisch eingereihte Folgen archivierter Serien fallen aus der Warteschlange; von Hand gestartete laufen weiter. */
@@ -1629,6 +1287,27 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       })
     }
     return jobs.length
+  }
+
+  /** Vor einem Update: lädt fertig, was gerade lädt, und fängt bis `resume` nichts Neues an. */
+  async function finishActive() {
+    holding = true
+    while (activeControllers.size > 0) await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+
+  /** Aus dem Beenden oder dem Update wurde nichts: lädt normal weiter. */
+  function resume() {
+    holding = false
+    stopping = false
+    void pumpQueue()
+  }
+
+  /** Sondra AD wird beendet: Was lädt, hört auf, mitsamt den Hilfsprogrammen, und kommt beim nächsten Start wieder dran. */
+  async function stop(waitMs = 3_000) {
+    stopping = true
+    for (const controller of activeControllers.values()) controller.abort()
+    const until = Date.now() + waitMs
+    while (activeControllers.size > 0 && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 50))
   }
 
   function removeJob(jobId) {
@@ -1653,6 +1332,9 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     cancelArchivedJobs,
     removeJob,
     clearCompletedJobs,
+    finishActive,
+    resume,
+    stop,
     sendNotification,
     setOnQueueIdle: (fn) => {
       onQueueIdle = typeof fn === 'function' ? fn : null

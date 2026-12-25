@@ -1,10 +1,10 @@
-import { net } from 'electron'
-import electronUpdater from 'electron-updater'
-
-const { autoUpdater } = electronUpdater
-
+/**
+ * Neue Fassungen: Die installierte App lädt sie im Hintergrund und installiert sie auf Wunsch oder beim Beenden, die
+ * portable sagt nur Bescheid. Electrons Teile kommen von außen; darum prüft `scripts/verify-desktop.mts` das hier mit.
+ */
 const FIRST_CHECK_MS = 20_000
 const EVERY_MS = 6 * 60 * 60 * 1000
+const STILL_HERE_MS = 30_000
 const RELEASES = 'https://github.com/bananaaboy/Sondra-AD/releases/latest/download'
 
 function later(a, b) {
@@ -15,7 +15,29 @@ function later(a, b) {
   return false
 }
 
-export function setupUpdates({ log, ipcMain, window, version, enabled, channel = 'setup', onState = () => {} }) {
+/**
+ * @param {object} options
+ * @param {any} options.autoUpdater  aus `electron-updater`
+ * @param {typeof fetch} options.fetchImpl  fragt für die portable Fassung nach der neuesten Version
+ * @param {(next: string, waiting: boolean) => Promise<'now' | 'later' | 'never' | null>} options.beforeInstall
+ *   fragt, bevor Sondra AD neu startet
+ * @param {(when: 'now' | 'later') => Promise<void>} options.endWork  bricht ab oder lädt fertig, was gerade lädt
+ * @param {() => void} options.goOn  lädt wieder normal, falls aus dem Update nichts wird
+ */
+export function setupUpdates({
+  autoUpdater,
+  fetchImpl,
+  log,
+  ipcMain,
+  window,
+  version,
+  enabled,
+  channel = 'setup',
+  beforeInstall = async () => 'now',
+  endWork = async () => {},
+  goOn = () => {},
+  onState = () => {},
+}) {
   const portable = channel === 'portable'
   const download = portable
     ? `${RELEASES}/${process.arch === 'arm64' ? 'Sondra-AD-Portable-arm64.exe' : 'Sondra-AD-Portable.exe'}`
@@ -37,18 +59,38 @@ export function setupUpdates({ log, ipcMain, window, version, enabled, channel =
 
   let checkNow = () => {}
 
-  const installNow = () => {
+  let turn = 0
+
+  const installNow = async () => {
     if (state.status !== 'ready') return false
+    const when = await beforeInstall(state.next, Boolean(state.waiting))
+    if (!when) return false
+    // Wartet schon eine frühere Antwort auf den Download, gilt ab jetzt die neue.
+    turn += 1
+    const mine = turn
+    publish({ ...state, waiting: when === 'later' })
+    if (when === 'never') {
+      goOn()
+      return false
+    }
+    if (when === 'later') log(`Update ${state.next}: nach dem laufenden Download`)
+    await endWork(when)
+    if (mine !== turn) return false
     log(`Update ${state.next}: Neustart auf Wunsch`)
-    setImmediate(() => {
-      try {
-        autoUpdater.quitAndInstall(true, true)
-      } catch (failure) {
-        const message = String(failure?.message ?? failure).split('\n')[0].slice(0, 200)
-        log(`Update installieren fehlgeschlagen: ${failure?.stack ?? failure}`)
-        publish({ status: 'error', message, next: state.next })
-      }
-    })
+    try {
+      autoUpdater.quitAndInstall(true, true)
+    } catch (failure) {
+      const message = String(failure?.message ?? failure).split('\n')[0].slice(0, 200)
+      log(`Update installieren fehlgeschlagen: ${failure?.stack ?? failure}`)
+      publish({ status: 'error', message, next: state.next })
+      goOn()
+      return false
+    }
+    // Läuft Sondra AD dann immer noch, wurde aus dem Neustart nichts.
+    setTimeout(() => {
+      if (state.waiting) publish({ ...state, waiting: false })
+      goOn()
+    }, STILL_HERE_MS).unref?.()
     return true
   }
 
@@ -64,14 +106,14 @@ export function setupUpdates({ log, ipcMain, window, version, enabled, channel =
     return {
       getState: () => state,
       checkNow: () => state,
-      installNow: () => false,
+      installNow: async () => false,
     }
   }
 
   if (portable) {
     const check = async () => {
       try {
-        const response = await net.fetch(`${RELEASES}/latest.yml`, { cache: 'no-store' })
+        const response = await fetchImpl(`${RELEASES}/latest.yml`, { cache: 'no-store' })
         if (!response.ok) throw new Error(`latest.yml: HTTP ${response.status}`)
         const newest = /^version:\s*['"]?([\d.]+)/m.exec(await response.text())?.[1]
         if (!newest) throw new Error('latest.yml nennt keine Version')
@@ -100,7 +142,7 @@ export function setupUpdates({ log, ipcMain, window, version, enabled, channel =
         checkNow()
         return state
       },
-      installNow: () => false,
+      installNow: async () => false,
     }
   }
 
@@ -138,8 +180,10 @@ export function setupUpdates({ log, ipcMain, window, version, enabled, channel =
     if (state.status !== 'ready') publish({ status: 'error', message })
   })
 
-  const check = () =>
-    autoUpdater.checkForUpdates().catch((failure) => log(`Update-Prüfung fehlgeschlagen: ${failure?.message ?? failure}`))
+  const check = async () => {
+    if (state.waiting) return
+    await autoUpdater.checkForUpdates().catch((failure) => log(`Update-Prüfung fehlgeschlagen: ${failure?.message ?? failure}`))
+  }
 
   checkNow = () => {
     if (state.status !== 'downloading' && state.status !== 'ready' && state.status !== 'checking') {

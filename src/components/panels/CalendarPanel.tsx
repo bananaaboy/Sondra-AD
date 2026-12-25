@@ -1,102 +1,76 @@
 /**
- * „Kalender“ – derselbe Kalender wie in Sondra (`src/components/panels/CalendarPanel.tsx`
- * in bananaaboy/Sondra): die Woche auf einen Blick, Serien mit eigenem Sendetag und
- * eigene Termine mit Datum, Uhrzeit, Wiederholung und Erinnerung.
+ * „Kalender“ – derselbe Kalender wie in Sondra (`src/components/panels/CalendarPanel.tsx` in bananaaboy/Sondra): die
+ * Woche auf einen Blick, mit Sendetagen, eingebundenen Release-Kalendern und eigenen Terminen.
  *
- * Sieben Spalten am Rechner, eine Liste von Tagen auf dem Handy – dieselben Einträge,
- * derselbe Klick: ein Tag öffnet einen neuen Eintrag, ein Eintrag öffnet sich selbst.
- * Gespeichert, mit Sondra über Google Drive abgeglichen und erinnert wird vom Hintergrunddienst.
+ * Sieben Spalten am Rechner, eine Liste von Tagen auf dem Handy – dieselben Einträge, derselbe Klick: ein Tag öffnet
+ * einen neuen Eintrag, ein Eintrag öffnet sich selbst. Dazu steht hier, wie weit Sondra AD mit einer Folge ist.
+ * Gespeichert, abgeglichen und erinnert wird vom Hintergrunddienst.
  */
-
 import { useEffect, useMemo, useState } from 'react'
 
+import { ACTIVE_AIRING_STATUSES } from '../../../shared/calendarRules.mjs'
 import {
   addDays,
   dayHeading,
+  dayItems,
   dayLong,
-  isTime,
-  itemsOn,
-  REMIND_OPTIONS,
-  REPEAT_OPTIONS,
+  merkItemsForCalendar,
   todayYmd,
   weekDates,
   weekLabel,
   weekStart,
-  WEEKDAYS_LONG,
-  type Airing,
-  type CalEvent,
+  type Badge,
   type DayItem,
-  type Repeat,
 } from '../../lib/calendar'
+import { isConcealed } from '../../lib/locked'
+import { isMonitored, statusOf } from '../../lib/series'
+import type { ShapeName } from '../../lib/shapes'
+import { bringsEpisode, progressOf, type EpisodeProgress } from '../../lib/upcoming'
 import { useAppStore } from '../../state/appStore'
-import type { SavedLinkItem } from '../../types'
+import type { ReleaseFeed, SavedLinkItem } from '../../types'
+import { EntryDialog, eventDraft, seriesDraft, type Draft } from '../calendar/EntryDialog'
+import { EpisodeMark } from '../calendar/EpisodeMark'
+import { feedModeLabel, ReleaseEntryDialog, ReleaseFeedDialog } from '../calendar/ReleaseDialogs'
 import { PanelHead } from '../PageHead'
-import { Button, Dialog, Field, Select, TextInput } from '../ui/primitives'
+import { ShapeMark } from '../ShapeArt'
+import { Button } from '../ui/primitives'
 
-type CalendarSeries = SavedLinkItem & { airing?: Airing }
+const BADGE_SHAPE: Record<Badge, ShapeName> = { start: 'cookie7', hiatus: 'cookie5', return: 'burst' }
 
 /** Wie `positionLabel` in Sondra (`src/lib/merkRows.ts`). */
-function positionLabel(season: number, episode: number | null, kind: 'series' | 'list' = 'series'): string {
-  if (kind === 'list') return episode ? `Nr. ${episode}` : 'ganze Liste'
+function nextLabel({ season, episode, url }: SavedLinkItem): string {
+  if (/[?&]list=|\/playlist\b|\/sets\//i.test(url)) return episode ? `Nr. ${episode}` : 'ganze Liste'
   if (season === 0) return episode ? `Film ${episode}` : 'Alle Filme'
   return episode ? `Staffel ${season}, Folge ${episode}` : `Staffel ${season}, alle Folgen`
 }
 
-const episodeKindOf = (url: string): 'series' | 'list' => (/[?&]list=|\/playlist\b|\/sets\//i.test(url) ? 'list' : 'series')
-
-/** Auswahl in einer Reihe, wie `ChoiceRow` in Sondra. */
-function ChoiceRow<T extends string>({
-  value,
-  options,
-  onChange,
-}: {
-  value: T
-  options: { value: T; label: string; title?: string }[]
-  onChange: (next: T) => void
-}) {
-  return (
-    <div role="radiogroup" className="inline-flex flex-wrap gap-[4px] self-start rounded-pill bg-panel-soft p-[3px]">
-      {options.map((option) => {
-        const active = option.value === value
-        return (
-          <button
-            key={option.value}
-            type="button"
-            role="radio"
-            aria-checked={active}
-            title={option.title}
-            onClick={() => onChange(option.value)}
-            className={`press rounded-pill px-[12px] py-[5px] text-small font-medium ${
-              active ? 'bg-ink text-on-ink' : 'text-prose hover:text-ink'
-            }`}
-          >
-            {option.label}
-          </button>
-        )
-      })}
-    </div>
-  )
-}
-
-/** Ticks each half minute, so „heute“ moves on at midnight with the page open. */
-function useToday(): string {
-  const [today, setToday] = useState(() => todayYmd())
+/** Tickt jede halbe Minute: „heute“ rückt um Mitternacht weiter, der Stand der Folgen bleibt aktuell. */
+function useNow(): number {
+  const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    const timer = window.setInterval(() => setToday(todayYmd()), 30_000)
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000)
     return () => window.clearInterval(timer)
   }, [])
-  return today
+  return now
 }
 
-const nextLabel = (item: SavedLinkItem) => positionLabel(item.season, item.episode, episodeKindOf(item.url))
+const Plus = () => (
+  <svg viewBox="0 0 16 16" className="size-[14px]" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden>
+    <path d="M8 3.4v9.2M3.4 8h9.2" />
+  </svg>
+)
 
-/** One entry of a day, a button: the time in the face of things entered, then the name. */
-function Entry({ item, series, onOpen }: { item: DayItem; series: CalendarSeries | undefined; onOpen: () => void }) {
-  const isSeries = item.kind === 'series'
-  const sub = isSeries ? (series ? nextLabel(series) : '') : item.note
+/** Ein Eintrag eines Tages, ein Knopf: die Uhrzeit, der Name, und was dazu zu sagen ist. */
+function Entry({ item, series, progress, now, onOpen }: { item: DayItem; series?: SavedLinkItem; progress: EpisodeProgress | null; now: number; onOpen: () => void }) {
+  const sub = item.release ? item.release.sub : item.kind === 'series' ? series && `Nächste: ${nextLabel(series)}` : item.note
+  const extra = [
+    item.repeat === 'weekly' ? 'jede Woche' : item.repeat === 'daily' ? 'jeden Tag' : null,
+    item.remind !== undefined ? 'mit Erinnerung' : null,
+  ].filter(Boolean)
   return (
     <button
       type="button"
+      data-calendar-entry={item.kind}
       onClick={onOpen}
       className="press rise flex w-full min-w-0 flex-col gap-[2px] rounded-nav bg-panel-soft px-[10px] py-[8px] text-left ring-1 ring-inset ring-line transition-colors duration-[var(--dur-fast)] hover:bg-panel-mid"
     >
@@ -111,285 +85,122 @@ function Entry({ item, series, onOpen }: { item: DayItem; series: CalendarSeries
           {item.title}
         </span>
       </span>
+      {item.badge && item.subLabel ? (
+        <span className="flex min-w-0 items-center gap-[5px] text-micro font-medium text-ink" title={item.subLabel}>
+          <ShapeMark shape={BADGE_SHAPE[item.badge]} tint="bg-ink" className="size-[8px]" />
+          <span className="truncate">{item.subLabel}</span>
+        </span>
+      ) : null}
       {sub ? (
         <span className="truncate text-micro text-prose" title={sub}>
-          {isSeries ? `Nächste: ${sub}` : sub}
+          {sub}
         </span>
       ) : null}
-      {item.remind !== undefined || item.repeat === 'weekly' || item.repeat === 'daily' ? (
-        <span className="text-micro text-muted">
-          {[item.repeat === 'weekly' ? 'jede Woche' : item.repeat === 'daily' ? 'jeden Tag' : null, item.remind !== undefined ? 'mit Erinnerung' : null]
-            .filter(Boolean)
-            .join(' · ')}
-        </span>
-      ) : null}
+      {progress ? <EpisodeMark progress={progress} now={now} className="text-micro" /> : null}
+      {extra.length > 0 ? <span className="text-micro text-muted">{extra.join(' · ')}</span> : null}
     </button>
   )
 }
 
-/* -- The form -------------------------------------------------------------------- */
-
-type Draft =
-  | { mode: 'event'; id?: string; title: string; date: string; time: string; endTime: string; repeat: Repeat; remind: string; note: string }
-  | { mode: 'series'; id: string; weekday: number; time: string; remind: string }
-
-const remindValue = (remind: number | undefined) => (remind === undefined ? '' : String(remind))
-const remindOf = (value: string) => (value === '' ? undefined : Number(value))
-
-function EntryDialog({ draft, onClose, series, onOpenSeries }: { draft: Draft | null; onClose: () => void; series: CalendarSeries[]; onOpenSeries: (id: string) => void }) {
-  const saveCalendarEvent = useAppStore((state) => state.saveCalendarEvent)
-  const deleteCalendarEvent = useAppStore((state) => state.deleteCalendarEvent)
-  const setSeriesAiring = useAppStore((state) => state.setSeriesAiring)
-  const [busy, setBusy] = useState(false)
-  const [form, setForm] = useState<Draft | null>(draft)
-  const [problem, setProblem] = useState<string | null>(null)
-  const [confirmDelete, setConfirmDelete] = useState(false)
-  useEffect(() => {
-    setForm(draft)
-    setProblem(null)
-    setConfirmDelete(false)
-  }, [draft])
-
-  if (!form) return <Dialog open={false} onClose={onClose} title="Eintrag" size="md">{null}</Dialog>
-
-  const isSeries = form.mode === 'series'
-  const editing = (form.mode === 'event' && Boolean(form.id)) || (isSeries && Boolean(series.find((s) => s.id === form.id)?.airing))
-  const patch = (next: Partial<Extract<Draft, { mode: 'event' }>> & Partial<Extract<Draft, { mode: 'series' }>>) => setForm({ ...form, ...next } as Draft)
-
-  const switchMode = (mode: 'event' | 'series') => {
-    if (mode === form.mode) return
-    setProblem(null)
-    setForm(
-      mode === 'event'
-        ? { mode: 'event', title: '', date: todayYmd(), time: '', endTime: '', repeat: 'none', remind: '', note: '' }
-        : { mode: 'series', id: series[0]?.id ?? '', weekday: 0, time: '', remind: '' },
-    )
-  }
-
-  const submit = async () => {
-    if (busy) return
-    if (form.mode === 'event') {
-      if (!form.title.trim()) return setProblem('Geben Sie dem Eintrag einen Namen.')
-      if (!form.date) return setProblem('Wählen Sie ein Datum.')
-      if (form.remind !== '' && !isTime(form.time)) return setProblem('Für eine Erinnerung braucht der Eintrag eine Uhrzeit.')
-      if (form.endTime && isTime(form.time) && form.endTime <= form.time) return setProblem('Das Ende liegt vor dem Anfang.')
-      setBusy(true)
-      try {
-        await saveCalendarEvent({
-          id: form.id,
-          title: form.title,
-          date: form.date,
-          time: isTime(form.time) ? form.time : undefined,
-          endTime: isTime(form.endTime) ? form.endTime : undefined,
-          repeat: form.repeat,
-          note: form.note,
-          remind: remindOf(form.remind),
-        })
-      } catch {
-        setBusy(false)
-        return setProblem('Der Eintrag konnte nicht gespeichert werden.')
-      }
-      setBusy(false)
-    } else {
-      if (!form.id) return setProblem('Wählen Sie eine Serie.')
-      if (form.remind !== '' && !isTime(form.time)) return setProblem('Für eine Erinnerung braucht die Serie eine Sendezeit.')
-      setBusy(true)
-      try {
-        await setSeriesAiring(form.id, {
-          weekday: form.weekday,
-          ...(isTime(form.time) ? { time: form.time } : {}),
-          ...(remindOf(form.remind) !== undefined ? { remind: remindOf(form.remind) } : {}),
-        })
-      } catch {
-        setBusy(false)
-        return setProblem('Der Sendetag konnte nicht gespeichert werden.')
-      }
-      setBusy(false)
-    }
-    onClose()
-  }
-
-  const remove = async () => {
-    try {
-      if (form.mode === 'event' && form.id) await deleteCalendarEvent(form.id)
-      if (form.mode === 'series') await setSeriesAiring(form.id, null)
-    } catch {
-      return setProblem('Das hat nicht geklappt. Bitte noch einmal versuchen.')
-    }
-    onClose()
-  }
-
+/** Welche Quellen eingebunden sind, wie alt ihr Stand ist und ob eine gerade nicht antwortet. */
+function FeedBar({ onEdit }: { onEdit: (feed: ReleaseFeed | null) => void }) {
+  const { feeds, refreshing } = useAppStore((s) => s.releases)
+  const refreshReleases = useAppStore((s) => s.refreshReleases)
+  if (feeds.length === 0) return null
+  const fetchedAt = Math.max(...feeds.map((feed) => feed.fetchedAt))
+  const failed = feeds.find((feed) => feed.error)
   return (
-    <Dialog open onClose={onClose} title={editing ? 'Eintrag ändern' : 'Neuer Eintrag'} size="md">
-      <form
-        className="flex flex-col gap-[16px]"
-        onSubmit={(event) => {
-          event.preventDefault()
-          void submit()
-        }}
+    <div data-release-feeds className="flex flex-wrap items-center gap-x-[8px] gap-y-[6px] text-small">
+      {feeds.map((feed) => (
+        <button
+          key={feed.id}
+          type="button"
+          onClick={() => onEdit(feed)}
+          title={`${feed.label} anpassen`}
+          className="press inline-flex max-w-full items-center gap-[7px] rounded-pill bg-panel-soft px-[12px] py-[5px] font-medium text-ink hover:bg-panel-mid"
+        >
+          <ShapeMark shape="clover" tint="bg-accent" className="size-[9px]" />
+          <span className="truncate">{feed.label}</span>
+          <span className="font-normal text-muted">{feedModeLabel(feed)}</span>
+        </button>
+      ))}
+      <button
+        type="button"
+        onClick={() => onEdit(null)}
+        aria-label="Weiteren Release-Kalender einbinden"
+        title="Weiteren Release-Kalender einbinden"
+        className="press grid size-[28px] place-items-center rounded-pill text-muted hover:bg-panel-soft hover:text-ink"
       >
-        {!editing ? (
-          <ChoiceRow
-            value={form.mode}
-            options={[
-              { value: 'event', label: 'Termin' },
-              { value: 'series', label: 'Serie, die jede Woche läuft', title: 'Eine Serie der Merkliste mit ihrem Sendetag' },
-            ]}
-            onChange={switchMode}
-          />
-        ) : null}
-
-        {form.mode === 'event' ? (
-          <div className="grid grid-cols-1 gap-x-[32px] gap-y-[4px] sm:grid-cols-2">
-            <Field label="Name" className="sm:col-span-2">
-              <TextInput autoFocus autoComplete="off" maxLength={120} value={form.title} onChange={(e) => patch({ title: e.target.value })} />
-            </Field>
-            <Field label="Datum">
-              <TextInput type="date" value={form.date} onChange={(e) => patch({ date: e.target.value })} />
-            </Field>
-            <Field label="Wiederholen">
-              <Select value={form.repeat} onChange={(e) => patch({ repeat: e.target.value as Repeat })}>
-                {REPEAT_OPTIONS.map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="Uhrzeit (leer: ganztägig)">
-              <TextInput type="time" value={form.time} onChange={(e) => patch({ time: e.target.value, ...(e.target.value ? {} : { remind: '', endTime: '' }) })} />
-            </Field>
-            <Field label="Ende (leer: offen)">
-              <TextInput type="time" disabled={!form.time} value={form.endTime} onChange={(e) => patch({ endTime: e.target.value })} />
-            </Field>
-            <Field label="Erinnerung" hint={form.time ? undefined : 'Dafür braucht der Eintrag eine Uhrzeit.'}>
-              <Select disabled={!form.time} value={form.remind} onChange={(e) => patch({ remind: e.target.value })}>
-                {REMIND_OPTIONS.map((o) => (
-                  <option key={String(o.value)} value={o.value === null ? '' : String(o.value)}>
-                    {o.label}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="Notiz">
-              <TextInput autoComplete="off" maxLength={500} value={form.note} onChange={(e) => patch({ note: e.target.value })} />
-            </Field>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-x-[32px] gap-y-[4px] sm:grid-cols-2">
-            <Field label="Serie" className="sm:col-span-2" hint={series.length === 0 ? 'Die Merkliste hat noch keine Serie.' : 'Sie erscheint jede Woche an diesem Tag, solange Sie sie schauen.'}>
-              <Select disabled={editing} value={form.id} onChange={(e) => patch({ id: e.target.value })}>
-                {series.length === 0 ? <option value="">–</option> : null}
-                {series.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.title}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="Wochentag">
-              <Select value={String(form.weekday)} onChange={(e) => patch({ weekday: Number(e.target.value) })}>
-                {WEEKDAYS_LONG.map((name, index) => (
-                  <option key={name} value={index}>
-                    {name}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="Sendezeit (leer: unbekannt)">
-              <TextInput type="time" value={form.time} onChange={(e) => patch({ time: e.target.value, ...(e.target.value ? {} : { remind: '' }) })} />
-            </Field>
-            <Field label="Erinnerung" hint={form.time ? undefined : 'Dafür braucht die Serie eine Sendezeit.'} className="sm:col-span-2">
-              <Select disabled={!form.time} value={form.remind} onChange={(e) => patch({ remind: e.target.value })}>
-                {REMIND_OPTIONS.map((o) => (
-                  <option key={String(o.value)} value={o.value === null ? '' : String(o.value)}>
-                    {o.label}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-          </div>
-        )}
-
-        {problem ? (
-          <p role="alert" className="m-0 text-small font-medium leading-[1.5] text-ink">
-            <span aria-hidden className="mr-[8px] inline-block size-[8px] rounded-pill align-middle ring-2 ring-inset ring-ink" />
-            {problem}
-          </p>
-        ) : null}
-
-        <div className="flex flex-wrap items-center gap-x-[12px] gap-y-[8px]">
-          <Button type="submit" disabled={busy || (isSeries && series.length === 0)}>
-            {editing ? 'Speichern' : 'Eintragen'}
-          </Button>
-          <Button type="button" variant="quiet" onClick={onClose}>
-            Abbrechen
-          </Button>
-          {editing && form.mode === 'series' ? (
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={() => {
-                onClose()
-                onOpenSeries(form.id)
-              }}
-            >
-              Zur Serie
-            </Button>
-          ) : null}
-          {editing ? (
-            confirmDelete ? (
-              <Button type="button" variant="ghost" onClick={() => void remove()}>
-                Wirklich {isSeries ? 'aus dem Kalender nehmen' : 'löschen'}?
-              </Button>
-            ) : (
-              <Button type="button" variant="ghost" onClick={() => setConfirmDelete(true)}>
-                {isSeries ? 'Aus dem Kalender nehmen' : 'Löschen'}
-              </Button>
-            )
-          ) : null}
-        </div>
-      </form>
-    </Dialog>
+        <Plus />
+      </button>
+      <button
+        type="button"
+        disabled={refreshing}
+        onClick={() => void refreshReleases().catch(() => {})}
+        title="Release-Kalender jetzt aktualisieren"
+        className="press inline-flex items-center gap-[6px] rounded-pill px-[8px] py-[5px] text-muted hover:text-ink"
+      >
+        <svg viewBox="0 0 16 16" className={`size-[13px] ${refreshing ? 'animate-spin' : ''}`} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M13 8a5 5 0 1 1-1.5-3.5M13 2.6v2.6h-2.6" />
+        </svg>
+        {refreshing ? 'Wird aktualisiert …' : fetchedAt > 0 ? `Stand ${new Date(fetchedAt).toTimeString().slice(0, 5)}` : 'Aktualisieren'}
+      </button>
+      {failed ? (
+        <span role="status" className="text-ink">
+          {failed.label}: {failed.error}
+        </span>
+      ) : null}
+    </div>
   )
 }
 
-/* -- The week ----------------------------------------------------------------------- */
-
 export function CalendarPanel() {
-  const calendar = useAppStore((state) => state.calendar)
+  const config = useAppStore((state) => state.config)
+  const { events, airing } = useAppStore((state) => state.calendar)
+  const releases = useAppStore((state) => state.releases)
   const merkItems = useAppStore((state) => state.merkItems)
+  const queue = useAppStore((state) => state.queue)
+  const episodeIndex = useAppStore((state) => state.episodeIndex)
+  const connected = useAppStore((state) => Boolean(state.drive?.connected))
   const openMerkliste = useAppStore((state) => state.openMerkliste)
   const openSettings = useAppStore((state) => state.openSettings)
-  const connected = useAppStore((state) => Boolean(state.drive?.connected))
-  const events = calendar.events
-  const list = useMemo<CalendarSeries[]>(
-    () => merkItems.map((item) => (calendar.airing[item.id] ? { ...item, airing: calendar.airing[item.id] } : item)),
-    [merkItems, calendar.airing],
-  )
-  const today = useToday()
+
+  const now = useNow()
+  const today = todayYmd(new Date(now))
   const [start, setStart] = useState(() => weekStart(todayYmd()))
   const [draft, setDraft] = useState<Draft | null>(null)
+  const [feed, setFeed] = useState<ReleaseFeed | null | undefined>(undefined)
+  const [release, setRelease] = useState<DayItem | null>(null)
 
-  const watched = useMemo(() => list.filter((item) => (item.status ?? 'watching') === 'watching'), [list])
-  const days = weekDates(start)
-  const byId = useMemo(() => new Map(list.map((item) => [item.id, item])), [list])
-  const week = days.map((ymd) => ({ ymd, items: itemsOn(ymd, events, list) }))
+  const byId = useMemo(() => new Map(merkItems.map((item) => [item.id, item])), [merkItems])
+  const week = useMemo(() => {
+    const series = merkItemsForCalendar(merkItems, airing)
+    return weekDates(start).map((ymd) => ({ ymd, items: dayItems(ymd, events, series, releases.entries) }))
+  }, [start, events, airing, merkItems, releases.entries])
   const total = week.reduce((sum, day) => sum + day.items.length, 0)
   const isThisWeek = start === weekStart(today)
 
-  const addOn = (ymd: string) => setDraft({ mode: 'event', title: '', date: ymd, time: '', endTime: '', repeat: 'none', remind: '', note: '' })
-  const open = (item: DayItem) => {
-    if (item.kind === 'series') {
-      const entry = byId.get(item.id)
-      const airing = entry?.airing
-      setDraft({ mode: 'series', id: item.id, weekday: airing?.weekday ?? 0, time: airing?.time ?? '', remind: remindValue(airing?.remind) })
-      return
-    }
-    const event = events.find((entry) => entry.id === item.id) as CalEvent | undefined
-    if (event) setDraft({ mode: 'event', id: event.id, title: event.title, date: event.date, time: event.time ?? '', endTime: event.endTime ?? '', repeat: event.repeat, remind: remindValue(event.remind), note: event.note ?? '' })
+  /** Serien zur Auswahl: die laufenden, die ohne Sendetag zuerst. */
+  const choices = useMemo(() => {
+    const open = merkItems.filter((item) => !isConcealed(item))
+    const active = open.filter((item) => ACTIVE_AIRING_STATUSES.includes(statusOf(item)))
+    return [...(active.length > 0 ? active : open)].sort((a, b) => Number(Boolean(airing[a.id])) - Number(Boolean(airing[b.id])))
+  }, [merkItems, airing])
+
+  const progressFor = (item: DayItem): EpisodeProgress | null => {
+    const series = byId.get(item.release ? (item.release.seriesId ?? '') : item.kind === 'series' ? item.id : '')
+    if (!series || !config || !isMonitored(series, config) || !bringsEpisode(item, series, airing)) return null
+    return progressOf(series, item, queue, episodeIndex, now)
   }
-  const openSeries = (id: string) => openMerkliste({ query: byId.get(id)?.title })
+
+  const addOn = (ymd: string) => setDraft(eventDraft({ date: ymd }))
+  const addSeries = () => setDraft(seriesDraft(choices[0]?.id ?? '', airing[choices[0]?.id ?? '']))
+  const open = (item: DayItem) => {
+    if (item.release) return setRelease(item)
+    if (item.kind === 'series') return setDraft(seriesDraft(item.id, airing[item.id], true))
+    const event = events.find((entry) => entry.id === item.id)
+    if (event) setDraft(eventDraft(event))
+  }
 
   return (
     <div className="flex flex-col gap-[20px]">
@@ -409,6 +220,14 @@ export function CalendarPanel() {
             <Button size="sm" variant="quiet" aria-label="Eine Woche weiter" onClick={() => setStart(addDays(start, 7))}>
               ›
             </Button>
+            {releases.feeds.length === 0 && total > 0 ? (
+              <Button size="sm" variant="quiet" onClick={() => setFeed(null)}>
+                <span>
+                  Release<span className="max-sm:hidden">-Kalender</span>
+                  <span className="sm:hidden">s</span>
+                </span>
+              </Button>
+            ) : null}
             <Button size="sm" onClick={() => addOn(isThisWeek ? today : start)}>
               Eintrag
             </Button>
@@ -416,7 +235,9 @@ export function CalendarPanel() {
         }
       />
 
-      {/* On a desk seven columns, on a phone one list of days. */}
+      <FeedBar onEdit={setFeed} />
+
+      {/* Am Rechner sieben Spalten, auf dem Handy eine Liste von Tagen. */}
       <div className="grid grid-cols-1 gap-x-[12px] gap-y-[4px] md:grid-cols-7">
         {week.map(({ ymd, items }) => {
           const isToday = ymd === today
@@ -433,14 +254,12 @@ export function CalendarPanel() {
                   onClick={() => addOn(ymd)}
                   className="press grid size-[24px] place-items-center rounded-nav text-muted transition-colors hover:bg-panel-soft hover:text-ink"
                 >
-                  <svg viewBox="0 0 16 16" className="size-[14px]" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden>
-                    <path d="M8 3.4v9.2M3.4 8h9.2" />
-                  </svg>
+                  <Plus />
                 </button>
               </div>
               <div className="flex flex-col gap-[6px] pb-[8px] md:pb-0">
                 {items.map((item) => (
-                  <Entry key={item.key} item={item} series={item.kind === 'series' ? byId.get(item.id) : undefined} onOpen={() => open(item)} />
+                  <Entry key={item.key} item={item} series={byId.get(item.id)} progress={progressFor(item)} now={now} onOpen={() => open(item)} />
                 ))}
               </div>
             </section>
@@ -449,18 +268,24 @@ export function CalendarPanel() {
       </div>
 
       {total === 0 ? (
-        <div className="flex max-w-[34em] flex-col gap-[10px] rounded-card bg-panel-soft p-[16px]">
+        <div className="flex max-w-[36em] flex-col gap-[10px] rounded-card bg-panel-soft p-[16px]">
           <p className="m-0 text-body font-semibold text-ink">Diese Woche ist leer.</p>
           <p className="m-0 text-small leading-[1.55] text-prose">
-            Tragen Sie einen Termin ein — mit Uhrzeit und, wenn Sie wollen, einer Erinnerung — oder sagen Sie, an welchem Tag eine Ihrer Serien läuft.
+            Tragen Sie einen Termin ein, geben Sie einer Serie ihren Sendetag oder binden Sie den Sendeplan einer Seite ein. Dann sieht Sondra AD genau zur
+            Erscheinungszeit nach.
           </p>
           <div className="flex flex-wrap gap-[8px]">
             <Button size="sm" onClick={() => addOn(isThisWeek ? today : start)}>
               Termin eintragen
             </Button>
-            {watched.length > 0 ? (
-              <Button size="sm" variant="quiet" onClick={() => setDraft({ mode: 'series', id: watched[0].id, weekday: 0, time: '', remind: '' })}>
+            {choices.length > 0 ? (
+              <Button size="sm" variant="quiet" onClick={addSeries}>
                 Serie mit Sendetag
+              </Button>
+            ) : null}
+            {releases.feeds.length === 0 ? (
+              <Button size="sm" variant="quiet" onClick={() => setFeed(null)}>
+                Release-Kalender einbinden
               </Button>
             ) : null}
           </div>
@@ -471,7 +296,7 @@ export function CalendarPanel() {
         <p className="m-0 max-w-[34em] text-small leading-[1.5] text-muted">
           Erinnerungen kommen, solange Sondra AD läuft, auch mit geschlossenem Fenster.{' '}
           {connected
-            ? 'Es ist derselbe Kalender wie in Sondra: Termine und Sendetage gleichen sich über Google Drive in beide Richtungen ab.'
+            ? 'Es ist derselbe Kalender wie in Sondra: Termine, Sendetage und Release-Kalender gleichen sich über Google Drive in beide Richtungen ab.'
             : 'Ihre Einträge liegen auf diesem Gerät. Mit Google Drive ist es derselbe Kalender wie in Sondra.'}
         </p>
         <button
@@ -481,22 +306,16 @@ export function CalendarPanel() {
         >
           Benachrichtigungen aufs Handy einrichten
         </button>
-        {total > 0 && watched.length > 0 && !list.some((item) => item.airing) ? (
-          <p className="m-0 text-small text-muted">
-            Serien erscheinen hier, wenn Sie ihnen einen Sendetag geben —{' '}
-            <button
-              type="button"
-              onClick={() => setDraft({ mode: 'series', id: watched[0].id, weekday: 0, time: '', remind: '' })}
-              className="press rounded-nav text-ink underline decoration-rule underline-offset-[3px] hover:decoration-ink"
-            >
-              Sendetag eintragen
-            </button>
-            .
-          </p>
-        ) : null}
       </footer>
 
-      <EntryDialog draft={draft} onClose={() => setDraft(null)} series={watched.length > 0 ? watched : list} onOpenSeries={openSeries} />
+      <EntryDialog
+        draft={draft}
+        series={draft?.mode === 'series' && draft.editing ? merkItems : choices}
+        onClose={() => setDraft(null)}
+        onOpenSeries={(id) => openMerkliste({ query: byId.get(id)?.title })}
+      />
+      <ReleaseFeedDialog feed={feed} onClose={() => setFeed(undefined)} />
+      <ReleaseEntryDialog entry={release?.release ?? null} progress={release && progressFor(release)} onClose={() => setRelease(null)} onEditFeed={setFeed} />
     </div>
   )
 }

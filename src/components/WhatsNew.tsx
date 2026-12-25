@@ -220,7 +220,7 @@ export function WhatsNewDialog() {
   )
 }
 
-/** Einmal nach einem Update: was diese Fassung brachte, in einer Zeile. */
+/** Einmal nach einem Update: was diese Fassung brachte, in Stichworten. An den Rändern bleibt Platz für die Festtage. */
 export function WhatsNewLine() {
   const [shown, setShown] = useState(false)
   useEffect(() => {
@@ -234,6 +234,7 @@ export function WhatsNewLine() {
   }, [])
   const release = RELEASES.find((entry) => entry.version === APP_VERSION)
   if (!shown || !release) return null
+  const leads = release.items.flatMap((item) => splitLead(item)[0] ?? [])
   const done = () => {
     setShown(false)
     try {
@@ -243,20 +244,20 @@ export function WhatsNewLine() {
     }
   }
   return (
-    <div role="status" className="shell flex flex-wrap items-center gap-x-[12px] gap-y-[4px] pt-[12px] text-small text-prose">
-      <span className="value font-semibold text-ink">Neu in {release.version}</span>
-      <span className="min-w-0 flex-1 truncate">{release.items[0]}</span>
+    <div role="status" className="shell flex items-center justify-center gap-x-[12px] pt-[14px] text-small text-prose max-sm:px-[78px] sm:px-[130px] lg:px-[160px]">
+      <span className="shrink-0 font-semibold text-ink">Neu in {release.version}</span>
+      <span className="min-w-0 truncate max-sm:hidden">{leads.length > 0 ? leads.slice(0, 4).join(' · ') : release.items[0]}</span>
       <button
         type="button"
         onClick={() => {
           done()
           openWhatsNew()
         }}
-        className="press text-ink underline decoration-rule underline-offset-[3px] hover:decoration-ink"
+        className="press shrink-0 text-ink underline decoration-rule underline-offset-[3px] hover:decoration-ink"
       >
-        Alles, was neu ist
+        Ansehen
       </button>
-      <button type="button" onClick={done} aria-label="Hinweis schliessen" className="press rounded-nav p-[2px] text-prose hover:text-ink">
+      <button type="button" onClick={done} aria-label="Hinweis schließen" className="press shrink-0 rounded-nav p-[2px] text-prose hover:text-ink">
         <svg viewBox="0 0 16 16" className="size-[14px]" fill="none" aria-hidden>
           <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
         </svg>

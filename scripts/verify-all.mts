@@ -8,51 +8,58 @@ import path from 'node:path'
 process.env.SONDRA_TEST_ALLOW_LOCAL = '1'
 
 import { createEngineServer } from '../engine/httpServer.mjs'
-import { computeNextShutdownAt } from '../engine/scheduler.mjs'
-import {
-  downloadHlsSegmentsNative,
-  getSeriesUsedBytes,
-  isInsideTimeWindow,
-  resolveEffectiveBandwidthKbps,
-} from '../engine/downloaderWorker.mjs'
+import { computeNextShutdownAt, nameOfLink } from '../engine/scheduler.mjs'
+import { getSeriesUsedBytes, isInsideTimeWindow, resolveEffectiveBandwidthKbps } from '../engine/downloaderWorker.mjs'
+import { downloadHlsSegmentsNative } from '../engine/transfer.mjs'
+import { verifyDesktop } from './verify-desktop.mts'
+import { verifyReleases } from './verify-releases.mts'
+import { verifyTransfer } from './verify-transfer.mts'
 import { dispatchPushNotifications } from '../engine/pushNotify.mjs'
 import { testWebdavConnection, uploadFileToWebdav } from '../engine/webdavClient.mjs'
 import { checkAniworldOnlineUpdates, extractAniworld } from '../api/extractors.js'
 import { decryptPairingBundle, encryptPairingBundle } from '../engine/driveAuth.mjs'
 import { checkRecord } from '../shared/deviceIdentity.mjs'
-import { serializeSondraSqlite } from '../shared/sqlite.mjs'
+import { deserializeSondraSqlite, serializeSondraSqlite } from '../shared/sqlite.mjs'
 import {
+  LOCAL_PICTURE,
   buildAniworldEpisodeUrl,
   deriveLinkTitle,
   folderMatchKey,
+  isLocked,
   localSeriesFolderName,
+  maskLocked,
   mergeAppState,
   mergeShared,
-  parseLinkEpisodeInfo,
-  seriesFolderName,
   normalizeMerkItem,
+  parseLinkEpisodeInfo,
   readSharedMerkliste,
   seasonNumberFromFolderName,
+  seriesFolderName,
+  sharedKey,
   sharedSqliteBytes,
+  upgradeStoredSeriesUrl,
+  urlsMatchSeries,
 } from '../shared/merklisteMerge.mjs'
 import { sniffMediaBuffer } from '../engine/mediaCheck.mjs'
 import {
   addDays as calAddDays,
-  createCalendarStore,
   itemsOn as calItemsOn,
-  normalizeEvent as normalizeCalEvent,
   occursOn as calOccursOn,
-  readCalendarFile,
+  restsOn,
   weekdayOf as calWeekdayOf,
-} from '../engine/calendar.mjs'
+} from '../shared/calendarRules.mjs'
+import { createCalendarStore, normalizeEvent as normalizeCalEvent, readCalendarFile } from '../engine/calendar.mjs'
 import { foldText, pastedUrl, quickSearch, type QuickEntry } from '../src/lib/quickSearch'
 import { EventEmitter } from 'node:events'
 import { spawnSync } from 'node:child_process'
 import { buildTrayIconPng } from '../desktop/trayIcon.mjs'
 import { makeStoreTiles } from './store-tiles.mjs'
 
+const md5Of = (bytes: Uint8Array) => crypto.createHash('md5').update(bytes).digest('hex')
+
 function startMockEcosystem() {
   const driveQueries = []
+  const driveReads: string[] = []
   const driveFiles = new Map()
   const uploadSessions = new Map()
   let nextId = 1
@@ -134,6 +141,7 @@ function startMockEcosystem() {
             id: f.id,
             name: f.name,
             size: String(f.data.byteLength),
+            md5Checksum: md5Of(f.data),
             modifiedTime: f.modifiedTime,
             mimeType: f.mimeType,
             parents: f.parents,
@@ -176,6 +184,7 @@ function startMockEcosystem() {
       }
       if (req.method === 'GET') {
         if (u.searchParams.get('alt') === 'media') {
+          driveReads.push(f.name)
           res.writeHead(200, { 'content-type': f.mimeType, 'content-length': String(f.data.byteLength) })
           res.end(f.data)
           return
@@ -186,6 +195,7 @@ function startMockEcosystem() {
             id: f.id,
             name: f.name,
             size: String(f.data.byteLength),
+            md5Checksum: md5Of(f.data),
             trashed: f.trashed,
             mimeType: f.mimeType,
             parents: f.parents,
@@ -220,6 +230,7 @@ function startMockEcosystem() {
             id: f.id,
             name: f.name,
             size: String(f.data.byteLength),
+            md5Checksum: md5Of(f.data),
             mimeType: f.mimeType,
             parents: f.parents,
             modifiedTime: f.modifiedTime,
@@ -270,6 +281,7 @@ function startMockEcosystem() {
             id: f.id,
             name: f.name,
             size: String(f.data.byteLength),
+            md5Checksum: md5Of(f.data),
             mimeType: f.mimeType,
             parents: f.parents,
             modifiedTime: f.modifiedTime,
@@ -309,6 +321,7 @@ function startMockEcosystem() {
           id: record.id,
           name: record.name,
           size: String(record.data.byteLength),
+          md5Checksum: md5Of(record.data),
           mimeType: record.mimeType,
           parents: record.parents,
           modifiedTime: record.modifiedTime,
@@ -356,6 +369,7 @@ function startMockEcosystem() {
           id: record.id,
           name: record.name,
           size: String(record.data.byteLength),
+          md5Checksum: md5Of(record.data),
           mimeType: record.mimeType,
           parents: record.parents,
           modifiedTime: record.modifiedTime,
@@ -510,6 +524,7 @@ function startMockEcosystem() {
         baseUrl: `http://127.0.0.1:${port}`,
         driveFiles,
         driveQueries,
+        driveReads,
         setVoeFail: (val) => {
           voeShouldFail = val
         },
@@ -542,7 +557,7 @@ async function main() {
   const png = buildTrayIconPng(32, true)
   assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
   const tileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sondra-ad-tiles-'))
-  makeStoreTiles('public/icon-512.png', tileDir)
+  makeStoreTiles(tileDir)
   assert.equal(fs.existsSync(path.join(tileDir, 'StoreLogo.png')), true)
   assert.equal(fs.existsSync(path.join(tileDir, 'Wide310x150Logo.png')), true)
   assert.equal(fs.existsSync(path.join(tileDir, 'Square44x44Logo.targetsize-256_altform-unplated.png')), true)
@@ -601,6 +616,67 @@ async function main() {
     x: { value: 2, updatedAt: 9 }, y: { value: 3, updatedAt: 1 },
   })
 
+  // Sondra 1.3.11: neue Status, Zeitraum mit Pause und Rückkehr, gesperrte Serien – nichts davon geht verloren.
+  const pausedItem = {
+    id: 's-2', title: 'Overgeared', url: 'https://aniworld.to/anime/overgeared', season: 1, episode: 4, updatedAt: 7000, status: 'hiatus',
+    airing: { weekday: 3, time: '18:00', remind: 10, from: '2026-04-02', until: '2026-06-25', returnDate: '2026-10-08', returnNote: 'Cour 2', kanal: 'neu' },
+    extra: { locked: true }, cover: LOCAL_PICTURE,
+    seasons: [{ number: 0, episodes: 1, watched: [] }, { number: 1, episodes: 12, watched: [1, 2, 3], cover: LOCAL_PICTURE }],
+  }
+  const futureItem = { ...pausedItem, id: 's-3', title: 'Zukunft', status: 'abgesetzt', extra: undefined, cover: undefined, airing: { from: '2027-01-08' } }
+  const newer = readSharedMerkliste(serializeSondraSqlite({ items: [pausedItem, futureItem], removed: {}, appState: {}, otherTables: [] }))
+  assert.equal(newer.items[0].status, 'hiatus')
+  assert.deepEqual(newer.items[0].airing, pausedItem.airing)
+  assert.deepEqual(newer.items[0].seasons.map((s) => s.number), [0, 1], 'Reihenfolge der Staffeln wie in der Datei')
+  assert.ok(isLocked(newer.items[0]))
+  assert.equal(maskLocked('Overgeared S01E04 ist da', newer.items), 'Gesperrte Serie S01E04 ist da')
+  assert.equal(
+    maskLocked('Serien/Re-Zero/Re-Zero - S01E04.mp4', [{ ...newer.items[0], title: 'Re:Zero' }]),
+    'Serien/Gesperrte Serie/Gesperrte Serie - S01E04.mp4',
+  )
+  // Ein Status, den erst eine spätere Fassung kennt: hier wie „Am Schauen“, in der Datei bleibt er stehen.
+  assert.equal(newer.items[1].status, 'watching')
+  assert.deepEqual(newer.items[1].airing, { from: '2027-01-08' })
+  const written = deserializeSondraSqlite(sharedSqliteBytes(newer.items, {}))
+  assert.deepEqual(written.items.map((i) => i.status), ['hiatus', 'abgesetzt'])
+  assert.equal(written.items[0].cover, LOCAL_PICTURE, 'Marke für ein eigenes Bild auf einem anderen Gerät bleibt')
+  assert.equal(written.items[0].seasons[1].cover, LOCAL_PICTURE)
+  assert.equal(written.items[0].extra.locked, true)
+
+  // Sondra AD 1.1.0 hat das alles verworfen. Liegen die Stände praktisch im selben Moment, kommt es zurück …
+  const oldAd = { ...newer.items[0], status: 'watching', airing: { weekday: 3, time: '18:00', remind: 10 }, cover: undefined, seasons: [{ number: 0, episodes: 1, watched: [] }, { number: 1, episodes: 12, watched: [1, 2, 3] }] }
+  for (const own of [oldAd, { ...oldAd, updatedAt: 7001 }]) {
+    const back = mergeShared([own], {}, { items: [newer.items[0]], removed: {} }).items[0]
+    assert.deepEqual([back.status, back.airing, back.cover, back.seasons[1].cover], ['hiatus', pausedItem.airing, LOCAL_PICTURE, LOCAL_PICTURE])
+  }
+  // … auch wenn ein zweiter Rechner mit der alten Fassung sie gerade in Drive überschrieben hat.
+  const fromOldAd = mergeShared([newer.items[0]], {}, { items: [{ ...oldAd, updatedAt: 7001, onlineAvailable: { maxSeason: 2, maxEpisode: 1, checkedAt: 7001 } }], removed: {} }).items[0]
+  assert.deepEqual([fromOldAd.updatedAt, fromOldAd.status, fromOldAd.airing.until, fromOldAd.onlineAvailable.maxSeason], [7001, 'hiatus', '2026-06-25', 2])
+  // Von Hand geändert (Minuten später): Dann gilt, was dort steht.
+  const byHand = mergeShared([newer.items[0]], {}, { items: [{ ...oldAd, airing: undefined, updatedAt: 7000 + 60_000 }], removed: {} }).items[0]
+  assert.deepEqual([byHand.status, byHand.airing], ['watching', undefined])
+  // Ein eigenes Bild, das hier liegt, kommt an seinen Platz zurück.
+  const mine = { ...newer.items[0], cover: 'data:image/png;base64,AAAA' }
+  assert.equal(mergeShared([mine], {}, { items: [{ ...newer.items[0], updatedAt: 8_000_000 }], removed: {} }).items[0].cover, mine.cover)
+
+  // Zwei einige Geräte schreiben nicht: Reihenfolge und Bild-Marken zählen nicht zum Stand. Die Reihenfolge gehört der Datei.
+  const reversed = [...newer.items].reverse().map((item) => Object.fromEntries(Object.entries(item).reverse()))
+  assert.equal(sharedKey(reversed, {}), sharedKey(newer.items, {}))
+  assert.equal(sharedKey([{ ...newer.items[0], cover: undefined }], {}), sharedKey([newer.items[0]], {}))
+  assert.notEqual(sharedKey([{ ...newer.items[0], status: 'ongoing' }], {}), sharedKey([newer.items[0]], {}))
+  assert.deepEqual(mergeShared([itemA, ...reversed], {}, { items: newer.items, removed: {} }).items.map((i) => i.id), ['merk-1', 's-2', 's-3'])
+
+  // Veraltete Adressen: alte Domain, `/stream/`, Filme – die Folge bleibt, was stimmt, bleibt auch.
+  assert.ok(urlsMatchSeries('https://s.to/serie/stream/breaking-bad/staffel-2/episode-1', 'https://serienstream.to/serie/breaking-bad'))
+  assert.ok(urlsMatchSeries('http://186.2.175.5/serie/stream/dark', 'https://serienstream.to/serie/dark'))
+  assert.ok(!urlsMatchSeries('https://aniworld.to/anime/frieren', 'https://aniworld.to/anime/frieren-2'))
+  const live = 'https://serienstream.to/serie/breaking-bad'
+  assert.equal(upgradeStoredSeriesUrl('https://s.to/serie/stream/breaking-bad/staffel-2/episode-1', live), `${live}/staffel-2/episode-1`)
+  assert.equal(upgradeStoredSeriesUrl('https://s.to/serie/stream/breaking-bad/filme/film-2', live), `${live}/staffel-0/episode-2`)
+  assert.equal(upgradeStoredSeriesUrl(`${live}/staffel-1`, live), `${live}/staffel-1`)
+  assert.equal(upgradeStoredSeriesUrl(live, 'https://serienstream.to/serie/stream/breaking-bad'), live)
+  assert.equal(upgradeStoredSeriesUrl('https://beispiel.invalid/serie/x', live), 'https://beispiel.invalid/serie/x')
+
   // Adressen der umgebauten Seiten (ohne /stream/) und die alten.
   assert.equal(buildAniworldEpisodeUrl('https://aniworld.to/anime/dandadan/staffel-1/episode-3', 2, 4), 'https://aniworld.to/anime/dandadan/staffel-2/episode-4')
   assert.equal(buildAniworldEpisodeUrl('https://s.to/serie/dark', 0, 2), 'https://s.to/serie/dark/staffel-0/episode-2')
@@ -608,6 +684,11 @@ async function main() {
   assert.equal(buildAniworldEpisodeUrl('https://beispiel.invalid/anime/frieren', 1, 1), null)
   assert.equal(deriveLinkTitle('https://aniworld.to/anime/kaguya-sama-love-is-war/staffel-1'), 'Kaguya Sama Love Is War')
   assert.deepEqual(parseLinkEpisodeInfo('https://s.to/serie/dark/staffel-0/episode-2'), { season: 0, episode: 2 })
+  // Links ohne Serie heißen wie ihre Datei; eine Seite verrät ihren Titel erst beim Laden.
+  assert.deepEqual(nameOfLink('https://beispiel.invalid/a/Urlaub_am-See%20(2).mp4?x=1'), { title: 'Urlaub am See (2)', unnamed: false })
+  assert.deepEqual(nameOfLink('https://beispiel.invalid/100%.mp3'), { title: '100%', unnamed: false })
+  assert.deepEqual(nameOfLink('https://www.youtube.com/watch?v=abc'), { title: 'Video von youtube.com', unnamed: true })
+  assert.deepEqual(nameOfLink('https://soundcloud.com/a/b', 'audio'), { title: 'Audio von soundcloud.com', unnamed: true })
 
   // Schnellsuche: alle Wörter müssen passen, Umlaute sind egal, der Titel wiegt schwerer als die Stichwörter.
   const quick: QuickEntry[] = [
@@ -999,6 +1080,25 @@ async function main() {
       { id: 'c', title: 'Ohne Tag', status: 'watching' },
     ])
     assert.deepEqual(onFriday.map((i) => i.title), ['Läuft'])
+    // Zeitraum, Pause und Rückkehr wie in Sondra 1.3.11: donnerstags bis 25. Juni, weiter am 8. Oktober.
+    const cour = { id: 'o', title: 'Overgeared', status: 'ongoing', airing: { weekday: 3, time: '18:00', remind: 10, from: '2026-04-02', until: '2026-06-25', returnDate: '2026-10-08', returnNote: 'Cour 2' } }
+    const on = (ymd: string, entry = cour) => calItemsOn(ymd, [], [entry]).map((i) => i.subLabel ?? 'Folge').join()
+    assert.deepEqual(
+      ['2026-03-26', '2026-04-02', '2026-05-14', '2026-06-25', '2026-07-02', '2026-10-08', '2026-10-15'].map((d) => on(d)),
+      ['', 'Startet', 'Folge', 'Bis hier · danach Pause · Cour 2', '', 'Geht weiter · Cour 2', 'Folge'],
+    )
+    const pause = { id: 'h', title: 'Hunter x Hunter', status: 'hiatus', airing: { weekday: 6, returnDate: '2027-01-03' } }
+    assert.deepEqual(['2026-12-27', '2027-01-03', '2027-01-10'].map((d) => on(d, pause)), ['', 'Geht weiter', 'Folge'])
+    assert.equal(on('2026-05-14', { ...cour, status: 'done' }), '')
+    // Ein besonderer Tag ohne Folge (Pause beginnt an einem anderen Wochentag) erinnert nicht.
+    const midweek = calItemsOn('2026-06-23', [], [{ ...cour, airing: { ...cour.airing, until: '2026-06-23' } }])
+    assert.deepEqual([midweek[0].subLabel, midweek[0].remind], ['Pause (Hiatus) · Cour 2', undefined])
+    assert.deepEqual(
+      [['2026-03-26', cour], ['2026-05-14', cour], ['2026-07-02', cour], ['2026-10-08', cour], ['2026-12-27', pause], ['2027-01-03', pause], ['2026-05-14', { status: 'upcoming' }], ['2026-05-14', { status: 'watching' }]].map(
+        ([ymd, entry]) => restsOn(entry, ymd),
+      ),
+      [true, false, true, false, true, false, true, false],
+    )
 
     const calRes = await fetch(`${engine.url}api/ad/calendar`).then((r) => r.json())
     assert.equal(calRes.ok, true)
@@ -1110,7 +1210,7 @@ async function main() {
       await new Promise((r) => auxServer.close(() => r()))
     }
 
-    console.log('12. Prüfe AES-128/fMP4-HLS, Drive-Fallback auf lokal, Direktstart & Verlauf-Löschung …')
+    console.log('12. Prüfe AES-128/fMP4-HLS, Laden in mehreren Verbindungen, Drive-Fallback auf lokal, Direktstart & Verlauf-Löschung …')
     const hlsKey = crypto.randomBytes(16)
     const hlsInit = Buffer.from('FTYP-FMP4-INIT-HEADER')
     const hlsPlainSeg = Buffer.from('DECRYPTED-VIDEO-SEGMENT-PAYLOAD-12345')
@@ -1163,6 +1263,8 @@ async function main() {
     } finally {
       await new Promise((r) => hlsServer.close(() => r()))
     }
+
+    await verifyTransfer(workDir)
 
     await engine.driveAuth.disconnect()
     engine.store.saveConfig({ enabled: false, storageTarget: 'drive_only' })
@@ -1477,11 +1579,20 @@ async function main() {
     assert.deepEqual(afterEdit.otherTables, [{ name: 'lesen_serien', createSql: lesenSql, rows: lesenRows }])
     assert.deepEqual(afterEdit.appState.ordner, { value: ['b'], updatedAt: 20 })
 
-    // Zweiter Abgleich ohne Änderung schreibt nichts.
+    // Zweiter Abgleich ohne Änderung schreibt nichts – und lädt die Datei auch nicht noch einmal.
     const stamp = driveFileNamed('Sondra-Merkliste.sqlite').modifiedTime
     await new Promise((r) => setTimeout(r, 5))
+    mock.driveReads.length = 0
     assert.equal((await ds.syncMerkliste()).uploaded, false)
     assert.equal(driveFileNamed('Sondra-Merkliste.sqlite').modifiedTime, stamp)
+    assert.ok(!mock.driveReads.includes('Sondra-Merkliste.sqlite'), 'unveränderte Merkliste wird nicht neu geladen')
+
+    // Beim Bearbeiten bleibt stehen, was nicht mitgeschickt wurde (Tonspur, Qualität, neue Status).
+    await post('merkliste/upsert', { id: 's-1', mode: 'audio', videoPref: '720p', status: 'ongoing', checkImmediately: false })
+    await post('merkliste/upsert', { id: 's-1', title: 'Dandadan', checkImmediately: false })
+    const kept = readRemote().items.find((i) => i.id === 's-1')
+    assert.deepEqual([kept.mode, kept.videoPref, kept.status, kept.rating, kept.airing], ['audio', '720p', 'ongoing', 5, sondraItem.airing])
+    await post('merkliste/upsert', { id: 's-1', mode: 'video', videoPref: 'untouched', status: 'watching', checkImmediately: false })
 
     // In Sondra archiviert → keine Downloads, wartende Folgen fallen aus der Warteschlange.
     engine.store.saveConfig({ enabled: false, seriesOverrides: { 's-1': { enabled: true } } })
@@ -1510,14 +1621,25 @@ async function main() {
     const calRemote = readCalendarFile(JSON.parse(calFile.data.toString('utf8')))
     assert.deepEqual(calRemote.events.map((e) => e.id), ['ad-1'])
     calRemote.events.push(normalizeCalEvent({ id: 'so-1', title: 'Von Sondra', date: '2026-12-02', repeat: 'weekly', updatedAt: Date.now() }))
-    calFile.data = Buffer.from(JSON.stringify(calRemote))
+    // Sondra 1.3.10/1.3.11 legt Wochenziel und eingebundene Kalender dazu, eine spätere Fassung vielleicht noch mehr.
+    const sondraFeed = { id: 'feed-1', url: 'https://aniworld.to/animekalender', provider: 'aniworld', label: 'AniWorld', mode: 'merkliste', selectedSeries: [], languages: ['ger_dub'], fields: { time: true, episode: true, language: true, link: true }, enabled: false, updatedAt: Date.now() - 9000, lastFetchedAt: 5 }
+    const fromPhone = { ...calRemote, goal: { episodes: 7, chapters: 3, at: 1000 }, feeds: [sondraFeed], feedsRemoved: { 'feed-0': Date.now() - 5000 }, neues: { x: 1 } }
+    calFile.data = Buffer.from(JSON.stringify(fromPhone))
     await engine.sharedFiles.sync(['kalender'])
     assert.deepEqual(engine.calendarStore.snapshot().events.map((e) => e.id), ['ad-1', 'so-1'])
+    assert.deepEqual(engine.calendarStore.feeds(), [sondraFeed])
+    // Nur die Uhrzeit des letzten Abrufs ist anders: Dann gilt die spätere, und niemand schreibt.
+    const phoneAgain = JSON.stringify({ ...fromPhone, feeds: [{ ...sondraFeed, lastFetchedAt: 9 }] })
+    calFile.data = Buffer.from(phoneAgain)
+    await engine.sharedFiles.sync(['kalender'])
+    assert.equal(calFile.data.toString('utf8'), phoneAgain)
     await post('calendar/event/delete', { id: 'so-1' })
     await engine.sharedFiles.sync(['kalender'])
     const calAfter = JSON.parse(calFile.data.toString('utf8'))
     assert.deepEqual(calAfter.events.map((e) => e.id), ['ad-1'])
     assert.ok(calAfter.removed['so-1'])
+    assert.deepEqual([calAfter.goal, calAfter.feeds, calAfter.neues], [fromPhone.goal, [{ ...sondraFeed, lastFetchedAt: 9 }], { x: 1 }])
+    assert.ok(calAfter.feedsRemoved['feed-0'])
     calFile.data = Buffer.from('{"etwas":"anderes"}')
     await engine.sharedFiles.sync(['kalender'])
     assert.equal(calFile.data.toString('utf8'), '{"etwas":"anderes"}')
@@ -1579,6 +1701,12 @@ async function main() {
     assert.equal(lockedImport.imported.merklisteLocked, true)
     assert.match(lockedImport.imported.merklisteHint, /PIN/)
     fs.rmSync(localDir, { recursive: true, force: true })
+
+    console.log('16. Prüfe Release-Kalender, Nachsehen zur Erscheinungszeit, Pausen, gesperrte Hoster & Abbrechen …')
+    await verifyReleases(workDir)
+
+    console.log('17. Prüfe Windows-App: Logo, Verknüpfungen, Fenster, Fragen beim Beenden und vor Updates …')
+    await verifyDesktop(workDir)
 
     console.log('Alle Prüfungen erfolgreich bestanden.')
   } finally {

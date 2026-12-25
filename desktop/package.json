@@ -1,7 +1,7 @@
 {
   "name": "sondra-ad-desktop",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Sondra AD als Windows-App: Hintergrund-Betrieb im System-Tray, Autostart und lokaler Dienst.",
   "author": "Lizge",
   "devDependencies": {
@@ -36,6 +36,10 @@
       {
         "from": "LIESMICH.txt",
         "to": "LIESMICH.txt"
+      },
+      {
+        "from": ".build/logo",
+        "to": "."
       }
     ],
     "win": {
@@ -47,7 +51,7 @@
           ]
         }
       ],
-      "icon": ".build/icon.png",
+      "icon": ".build/icon.ico",
       "artifactName": "Sondra-AD-Setup-${version}.${ext}"
     },
     "nsis": {

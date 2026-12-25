@@ -10,9 +10,9 @@ Sondra AD verbindet sich mit demselben `Sondra`-Ordner in Google Drive (`drive.f
 
 | Reiter | Aufgabe |
 |---|---|
-| **Übersicht** | Laufzeitstatus, letzte und nächste Prüfung, verbundene Sondra-Geräte, aktive Downloads, Speicherbelegung und letzte Ereignisse |
+| **Übersicht** | Laufzeitstatus, letzte und nächste Prüfung, die nächsten Folgen, aktive Downloads, Speicherbelegung und letzte Ereignisse |
 | **Merkliste** | Serien aus `Sondra-Merkliste.sqlite`, Einzelprüfung, Hinzufügen neuer Serien sowie serienbezogene Regeln für Sprache, Modus und Vorausladen |
-| **Kalender** | Derselbe Wochenkalender wie in Sondra: Sendetage Ihrer Serien und eigene Termine mit Uhrzeit, Wiederholung und Erinnerung – erinnert wird vom Hintergrunddienst, auch bei geschlossenem Fenster |
+| **Kalender** | Derselbe Wochenkalender wie in Sondra: Sendetage Ihrer Serien samt Zeitraum und Pause, eingebundene Release-Kalender und eigene Termine mit Erinnerung. Zu jeder Folge steht, ob sie lädt, wartet oder schon da ist |
 | **Warteschlange** | Laufende Downloads und Resumable-Uploads, Hoster-Wechsel, Sprach-Warteliste, Wiederholungszähler, Pause, Sofort-Wiederholung und manueller Link-Einwurf |
 | **Speicher & Archiv** | Grenzwerte für Google Drive und lokale Datenträger, automatisches Löschen gesehener Folgen, Inaktivitäts-Regeln, Archiv-Verwaltung und Wiederherstellung |
 | **Protokoll** | Durchsuchbares Ereignisprotokoll (`logs.jsonl`) für Downloads, Hoster-Fallbacks, Fehlversuche, Synchronisation, Speicherbereinigung und Archivierung |
@@ -22,12 +22,14 @@ Sondra AD verbindet sich mit demselben `Sondra`-Ordner in Google Drive (`drive.f
 
 Farben und Formen sind dieselben wie in Sondra. Nur Sondra AD trägt Bernstein (`--color-accent` in `src/styles/theme.css`): in den beiden unteren Balken des Logos, im „AD“, im Streifen am oberen Rand und unter dem offenen Reiter. Die Symbole erzeugt `node scripts/icons.mjs`.
 
+Windows merkt sich Symbole nach ihrem Pfad und zeigt sonst auch nach einem Update das alte Logo. Darum liegt neben der App eine eigene Symboldatei, deren Name aus dem Inhalt entsteht (`scripts/logo-ico.mjs`): Ändert sich das Logo, ändert sich der Name. Das Setup und die App stellen alle Verknüpfungen darauf um (`desktop/installer.nsh`, `desktop/shortcuts.mjs`).
+
 ### Was Sondra und Sondra AD teilen
 
 | Datei oder Ordner in `Sondra/` | Umgang |
 |---|---|
 | `Merkliste/Sondra-Merkliste.sqlite` | Lesen und Schreiben. „Lesen“, Archiv-Markierungen, Sendetage und alles, was Sondra AD nicht kennt, bleiben beim Zurückschreiben erhalten |
-| Kalender | Eigene Termine in beide Richtungen; Sendetage stehen in der Merkliste |
+| Kalender | Eigene Termine und die Quellen der Release-Kalender in beide Richtungen; Sendetage stehen in der Merkliste |
 | Tagebuch für Sondra Wrapped | Eigene Downloads werden ergänzt, abschaltbar unter **Einstellungen → Verbindung** |
 | `Serien/`, `Archiv/`, `Geräte/` | Eigene Ordner von Sondra AD, mehrere werden auf einmal gelesen |
 | `Lesen/`, `Galerie/` | Werden nicht gelesen und auch im Papierkorb nicht angefasst |
@@ -44,8 +46,10 @@ Zusätzlich trägt sich Sondra AD mit einem ECDSA-P-256-signierten Geräteeintra
 
 ## Automatischer Download, Hoster-Fallback & Wiederholungen
 
-- **Merklisten-Umfang:** Überwacht wahlweise Einträge mit Status `Am Schauen`, `Später` und `Fertig`. Erscheint bei einer bereits abgeschlossenen Serie online eine neue Staffel oder Zusatzfolge, wird sie automatisch erkannt und eingereiht.
-- **Hoster-Reihenfolge:** Prüft bei AniWorld- und SerienStream-Episoden nacheinander `VOE`, `FileMoon`, `Vidmoly`, `Streamtape`, `Vidoza` und `Doodstream` (Reihenfolge frei anpassbar) sowie `yt-dlp` für weitere Quellen. Antwortet ein Hoster mit einem Fehler oder abgebrochenem Stream, wechselt Sondra AD sofort zum nächsten Spiegelserver.
+- **Merklisten-Umfang:** Überwacht wahlweise Einträge mit Status `Am Schauen`, `Laufend`, `Hiatus`, `Angekündigt`, `Später`, `Pausiert` und `Fertig`. Erscheint bei einer bereits abgeschlossenen Serie online eine neue Staffel oder Zusatzfolge, wird sie automatisch erkannt und eingereiht. Während einer Pause genügt eine Prüfung am Tag.
+- **Genau zur Erscheinungszeit:** Eingebundene Release-Kalender (AniWorld, SerienStream, AniList, LiveChart, `.ics`) und eingetragene Sendezeiten sagen, wann eine Folge kommt. Dann sieht Sondra AD kurz darauf nach und bis zu drei Stunden lang immer wieder, bis sie da ist.
+- **Mehrere Verbindungen:** Dateien kommen in Teilen zu 4 MB über vier Verbindungen, HLS-Streams über sechs. Bricht eine ab, geht es an derselben Stelle weiter. Ein Tempolimit gilt für alle Downloads zusammen.
+- **Hoster-Reihenfolge:** Prüft bei AniWorld- und SerienStream-Episoden nacheinander `VOE`, `FileMoon`, `Vidmoly`, `Streamtape`, `Vidoza` und `Doodstream` (Reihenfolge frei anpassbar) sowie `yt-dlp` für weitere Quellen. Antwortet ein Hoster mit einem Fehler oder abgebrochenem Stream, wechselt Sondra AD sofort zum nächsten Spiegelserver. Verlangen alle gerade eine Prüfung im Browser, steht das in der Warteschlange, und der Auftrag kommt später noch einmal dran.
 - **Auf Wunschsprache warten:** Ist etwa `Deutsch Sub` oder `Deutsch Dub` gewählt, aber online bisher nur `Englisch Sub` verfügbar, verbleibt die Folge in der Sprach-Warteliste und wird bei den nächsten Prüfläufen geladen, sobald die Wunschsprache erscheint (optional mit Zeitgrenze für den Ausweich-Download).
 - **Exponentielle Wiederholung:** Fehlgeschlagene Aufträge werden automatisch mit wachsendem Abstand erneut versucht und bei zurückkehrender Internetverbindung sofort wieder aufgenommen.
 - **Zero-Footprint-Upload:** Im Standardmodus `Nur Google Drive` wird jede Folge in einem temporären Arbeitsordner vorbereitet, per wiederaufnehmbarem Chunk-Upload (HTTP 308) nach Google Drive übertragen und lokal unmittelbar danach gelöscht.
@@ -104,7 +108,7 @@ Optionale Umgebungsvariablen für den Server-Betrieb:
 | `npm run dev` | Vite-Entwicklungsserver |
 | `npm run typecheck` | TypeScript-Typprüfung ohne Dateiausgabe |
 | `npm run build` | Produktionsbündel nach `dist/` bauen |
-| `npm run verify` | Vollständige Funktionsprüfung (Tray-Icons, Store-Kacheln, SQLite-Merkliste, Kopplungspaket, Geräte-Signatur, Hoster-Fallback, Resumable-Upload, Staffel-Erkennung, Speicherbereinigung, Archiv) |
+| `npm run verify` | Vollständige Funktionsprüfung (Symbole und Verknüpfungen, SQLite-Merkliste, Kalender und Release-Kalender, Kopplungspaket, Geräte-Signatur, Hoster-Fallback, Laden in Teilen, Resumable-Upload, Staffel-Erkennung, Speicherbereinigung, Archiv, Updates und Beenden der Windows-App) |
 | `npm run verify:e2e` | Browser-End-to-End-Prüfung (App-Modus und statische Download-/Datenschutz-/Lizenz-Website) |
 | `npm run build:desktop` | Windows-Installer (`NSIS`) und portable Fassung bauen |
 | `node scripts/build-desktop.mjs --store` | MSIX-Paket für den Microsoft Store bauen |

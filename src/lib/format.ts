@@ -68,6 +68,13 @@ export function formatDateTime(timestamp: number | null | undefined): string {
   }
 }
 
+/** „S02E07“, wo wenig Platz ist. */
+export function episodeCode(season: number, episode: number | null): string {
+  if (season === 0) return episodeLabel(season, episode)
+  const two = (value: number) => String(value).padStart(2, '0')
+  return `S${two(season)}E${two(episode ?? 1)}`
+}
+
 export function episodeLabel(season: number, episode: number | null): string {
   if (season === 0) return `Film ${episode ?? 1}`
   return `Staffel ${season} · Folge ${episode ?? 1}`

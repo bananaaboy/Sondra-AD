@@ -16,7 +16,8 @@ import {
 import { lessMotion } from '../../lib/snow'
 import type { ThemeChoice } from '../../lib/theme'
 import { ShapeMark } from '../ShapeArt'
-import { Choice, Group } from './parts'
+import { Choice } from '../ui/primitives'
+import { Group } from './parts'
 
 const THEMES: { value: ThemeChoice; label: string }[] = [
   { value: 'light', label: 'Hell' },

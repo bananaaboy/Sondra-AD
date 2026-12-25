@@ -130,6 +130,16 @@ export function Button({ variant = 'primary', size = 'md', className = '', ...pr
   return <button className={`${base} ${sizes} ${variants} ${className}`} {...props} />
 }
 
+/** Der Name einer Serie oder Folge. Kennt Sondra AD ihre Seite, öffnet ein Klick sie im Browser. */
+export function SourceTitle({ url, className = '', children }: { url?: string | null; className?: string; children: ReactNode }) {
+  if (!url) return <span className={className}>{children}</span>
+  return (
+    <a href={url} target="_blank" rel="noreferrer" title={url} className={`${className} no-underline hover:underline`}>
+      {children}
+    </a>
+  )
+}
+
 export function Field({
   label,
   hint,
@@ -218,6 +228,86 @@ export function Toggle({
         {hint ? <span className="text-small leading-[1.45] text-muted">{hint}</span> : null}
       </span>
     </button>
+  )
+}
+
+const pill = (on: boolean) =>
+  `press rounded-pill px-[14px] py-[6px] text-small transition-colors ${on ? 'bg-ink font-semibold text-on-ink' : 'bg-panel-soft text-ink hover:bg-panel-mid'}`
+
+/** Ein paar Möglichkeiten, von denen eine gilt, als Pillen. */
+export function Choice<T extends string>({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string
+  value: T
+  options: { value: T; label: string }[]
+  onChange: (value: T) => void
+}) {
+  return (
+    <div className="flex flex-col gap-[8px]">
+      <span className="text-small text-prose">{label}</span>
+      <div role="radiogroup" aria-label={label} className="flex flex-wrap gap-[6px]">
+        {options.map((option) => {
+          const on = option.value === value
+          return (
+            <button
+              key={option.value}
+              type="button"
+              role="radio"
+              aria-checked={on}
+              onClick={() => onChange(option.value)}
+              className={pill(on)}
+            >
+              {option.label}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+/** Mehrere Möglichkeiten, von denen jede für sich an oder aus ist. */
+export function ManyChoice<T extends string>({
+  label,
+  hint,
+  options,
+  on,
+  onToggle,
+}: {
+  label: string
+  hint?: string
+  options: { id: T; label: string; hint?: string }[]
+  on: (id: T) => boolean
+  onToggle: (id: T) => void
+}) {
+  return (
+    <div role="group" aria-label={label} className="flex flex-col gap-[8px]">
+      <span className="text-small text-prose">
+        {label}
+        {hint ? <span className="text-muted"> {hint}</span> : null}
+      </span>
+      <div className="flex flex-wrap gap-[6px]">
+        {options.map((option) => (
+          <button key={option.id} type="button" aria-pressed={on(option.id)} title={option.hint} onClick={() => onToggle(option.id)} className={pill(on(option.id))}>
+            {option.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+/** Warum ein Formular so nicht geht. */
+export function Problem({ children }: { children: ReactNode }) {
+  return (
+    <p role="alert" className="m-0 text-small font-medium leading-[1.5] text-ink">
+      <span aria-hidden className="mr-[8px] inline-block size-[8px] rounded-pill align-middle ring-2 ring-inset ring-ink" />
+      {children}
+    </p>
   )
 }
 
@@ -353,6 +443,7 @@ export function Dialog({
   return createPortal(
     <dialog
       ref={ref}
+      aria-label={title}
       onClose={onClose}
       onClick={(event) => {
         if (event.target === ref.current) onClose()
@@ -363,7 +454,7 @@ export function Dialog({
           : size === 'xl'
             ? 'w-[min(1080px,calc(100vw-36px))]'
             : 'w-[min(960px,calc(100vw-28px))]'
-      } overflow-hidden rounded-[20px] bg-canvas p-0 text-prose shadow-2xl ring-1 ring-rule/70 backdrop:bg-ink/50 backdrop:backdrop-blur-[2px]`}
+      } overflow-hidden rounded-[20px] bg-canvas p-0 text-prose shadow-2xl ring-1 ring-rule/70 backdrop:bg-veil`}
     >
       <div className="flex max-h-[min(88vh,900px)] flex-col">
         <div className="flex items-center justify-between gap-[12px] border-b border-rule/60 px-[16px] py-[14px] sm:px-[26px] sm:py-[18px]">

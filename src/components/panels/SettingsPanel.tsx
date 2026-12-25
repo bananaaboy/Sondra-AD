@@ -15,12 +15,14 @@ import type {
   VideoFilePref,
 } from '../../types'
 import { RELEASES_URL, REPO_URL } from '../../lib/downloads'
+import { STATUSES } from '../../lib/series'
 import type { ThemeChoice } from '../../lib/theme'
+import { UpdateCheckButton } from '../AppUpdate'
 import { PanelHead } from '../PageHead'
 import { LookPart } from '../settings/LookPart'
 import { Group, PartArt, PartMark, PARTS, partOf } from '../settings/parts'
 import { APP_VERSION, openWhatsNew } from '../WhatsNew'
-import { Button, Card, Dialog, Field, Notice, Reveal, Select, TextInput, Toggle } from '../ui/primitives'
+import { Button, Card, Dialog, Field, ManyChoice, Notice, Reveal, Select, TextInput, Toggle } from '../ui/primitives'
 
 type PushServiceTab = 'discord' | 'telegram' | 'ntfy' | 'pushover'
 
@@ -615,27 +617,15 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
 
           <div className="grid grid-cols-1 gap-[20px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0 sm:grid-cols-2">
             <div className="flex flex-col gap-[8px]">
-              <h4 className="m-0 text-body font-semibold text-ink">Überwachte Merklisten-Status</h4>
-              <Toggle
-                label="Am Schauen"
-                checked={config.watchStatuses.includes('watching')}
-                onChange={() => toggleWatchStatus('watching')}
+              <ManyChoice
+                label="Überwachte Merklisten-Status"
+                options={STATUSES.filter(({ id }) => id !== 'dropped')}
+                on={(id) => config.watchStatuses.includes(id)}
+                onToggle={toggleWatchStatus}
               />
-              <Toggle
-                label="Später (Geplant)"
-                checked={config.watchStatuses.includes('later')}
-                onChange={() => toggleWatchStatus('later')}
-              />
-              <Toggle
-                label="Fertig (bei neuer Staffel automatisch aufwecken)"
-                checked={config.watchStatuses.includes('done')}
-                onChange={() => toggleWatchStatus('done')}
-              />
-              <Toggle
-                label="Pausiert"
-                checked={config.watchStatuses.includes('paused')}
-                onChange={() => toggleWatchStatus('paused')}
-              />
+              <p className="m-0 max-w-[32em] text-small leading-[1.5] text-muted">
+                Von Serien mit diesen Status lädt Sondra AD neue Folgen. Eine Serie, die „Fertig“ ist, wacht bei einer neuen Staffel von selbst wieder auf.
+              </p>
             </div>
 
             <div className="flex flex-col gap-[14px]">
@@ -673,7 +663,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
 
           {config.storageTarget === 'local_only' || config.storageTarget === 'drive_and_local' ? (
             <div className="grid grid-cols-1 gap-[16px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0 sm:grid-cols-2">
-              <Field label="Lokaler Ordner / NAS-Pfad (SMB)" hint="Auch Netzwerkpfade wie \\\\NAS\\Medien\\Anime sind möglich.">
+              <Field label="Lokaler Ordner / NAS-Pfad (SMB)" hint={'Auch Netzwerkpfade wie \\\\NAS\\Medien\\Anime sind möglich.'}>
                 <div className="flex gap-[8px]">
                   <TextInput
                     value={config.localDir}
@@ -1243,6 +1233,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
               <dd className="value m-0 min-w-0 break-words text-ink">{tools?.ffmpegAvailable ? tools.ffmpegPath : 'nicht gefunden, HLS läuft ohne'}</dd>
             </dl>
             <div className="flex flex-wrap gap-[8px]">
+              <UpdateCheckButton />
               <Button size="sm" variant="quiet" onClick={openWhatsNew}>
                 Was ist neu
               </Button>

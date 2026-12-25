@@ -1,11 +1,37 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useAppStore } from '../../state/appStore'
-import { episodeLabel, formatBytes, formatEta, formatRelativeTime, formatSpeed } from '../../lib/format'
-import { Button, Card, Notice, Progress, RowMark, SectionHead, Stat } from '../ui/primitives'
+import { episodeLabel, formatBytes, formatRelativeTime } from '../../lib/format'
+import { dayNear, todayYmd } from '../../lib/calendar'
+import { jobLine, jobMark } from '../../lib/jobs'
+import { isMonitored } from '../../lib/series'
+import { upcomingEpisodes } from '../../lib/upcoming'
+import { EpisodeMark } from '../calendar/EpisodeMark'
+import { Button, Notice, Progress, RowMark, SectionHead, Stat } from '../ui/primitives'
 import { PanelHead } from '../PageHead'
-import { panelMeta } from '../panelMeta'
-import { TouchMark } from '../ShapeArt'
-import { itemsOn, merkItemsForCalendar, todayYmd } from '../../lib/calendar'
+
+/** Ein Abschnitt der Übersicht: Überschrift und rechts die Wege weiter. */
+function Block({ title, links = [], children }: { title: string; links?: { label: string; onClick: () => void }[]; children: ReactNode }) {
+  return (
+    <section className="flex min-w-0 flex-col gap-[6px]">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-[14px] gap-y-[2px] border-t-2 border-rule pt-[12px]">
+        <SectionHead rule={false}>{title}</SectionHead>
+        <div className="flex flex-wrap items-center gap-x-[14px]">
+          {links.map((link) => (
+            <button
+              key={link.label}
+              type="button"
+              onClick={link.onClick}
+              className="press text-small text-ink underline decoration-rule underline-offset-[3px] hover:decoration-ink"
+            >
+              {link.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      {children}
+    </section>
+  )
+}
 
 export function OverviewPanel() {
   const config = useAppStore((s) => s.config)
@@ -17,22 +43,13 @@ export function OverviewPanel() {
   const episodeIndex = useAppStore((s) => s.episodeIndex)
   const storage = useAppStore((s) => s.storage)
   const logs = useAppStore((s) => s.logs)
-  const runtimeMode = useAppStore((s) => s.runtimeMode)
+  const calendar = useAppStore((s) => s.calendar)
+  const releases = useAppStore((s) => s.releases)
 
   const checkNow = useAppStore((s) => s.checkNow)
   const toggleEngine = useAppStore((s) => s.toggleEngine)
   const setPanel = useAppStore((s) => s.setPanel)
   const openSettings = useAppStore((s) => s.openSettings)
-  const calendar = useAppStore((s) => s.calendar)
-  // Wie die Kalender-Kachel auf der Startseite von Sondra.
-  const todays = itemsOn(
-    todayYmd(),
-    calendar.events,
-    merkItemsForCalendar(merkItems, calendar.airing),
-  )
-  const calendarLine = todays.length
-    ? `Heute: ${todays[0].time ? `${todays[0].time} ` : ''}${todays[0].title}${todays.length > 1 ? ` und ${todays.length - 1} weitere` : ''}`
-    : 'Sendetage und eigene Termine'
   const retryAllFailed = useAppStore((s) => s.retryAllFailed)
   const removeHistoryEntry = useAppStore((s) => s.removeHistoryEntry)
   const clearDownloadHistory = useAppStore((s) => s.clearDownloadHistory)
@@ -100,12 +117,8 @@ export function OverviewPanel() {
   const downloadedCount = Object.keys(episodeIndex.downloaded || {}).length
   const archivedCount = Object.keys(episodeIndex.archived || {}).length
 
-  const watchedSeriesCount = merkItems.filter((item) => {
-    if (item.archive?.state === 'in') return false
-    const ov = config.seriesOverrides?.[item.id]
-    if (ov && typeof ov.enabled === 'boolean') return ov.enabled
-    return item.url && config.watchStatuses.includes(item.status || 'watching')
-  }).length
+  const monitored = merkItems.filter((item) => isMonitored(item, config))
+  const upcoming = upcomingEpisodes({ items: monitored, airing: calendar.airing, releases: releases.entries, queue, index: episodeIndex, now, limit: 5 })
 
   const driveInfo = storage?.drive
   const driveLimit = driveInfo?.limitBytes || 0
@@ -127,9 +140,17 @@ export function OverviewPanel() {
               : 'Hintergrund-Überwachung ist pausiert'
         }
         line={
-          drive?.connected
-            ? `Verbunden mit Google Drive${drive.account?.email ? ` (${drive.account.email})` : ''}. Neue Folgen landen direkt unter Sondra/Serien.`
-            : 'Verbinden Sie Google Drive oder übernehmen Sie Ihre Sondra-Anmeldung, damit Merkliste und Serien automatisch gleich bleiben.'
+          drive?.connected ? (
+            `Verbunden mit Google Drive${drive.account?.email ? ` (${drive.account.email})` : ''}. Neue Folgen landen direkt unter Sondra/Serien.`
+          ) : config.storageTarget === 'webdav_only' ? (
+            'Neue Folgen landen auf Ihrem WebDAV-Speicher. Mit Google Drive bleibt auch die Merkliste gleich wie in Sondra.'
+          ) : (
+            <>
+              Verbinden Sie Google Drive oder übernehmen Sie Ihre Sondra-Anmeldung, damit Merkliste und Serien gleich bleiben.{' '}
+              {config.storageTarget === 'local_only' ? 'Neue Folgen landen unter ' : 'Bis dahin landen neue Folgen unter '}
+              <span className="value wrap-anywhere">{config.localDir}</span>.
+            </>
+          )
         }
         facts={[
           { value: formatRelativeTime(merkMeta.lastCheckAt, now), label: 'zuletzt geprüft' },
@@ -152,88 +173,79 @@ export function OverviewPanel() {
         }
       />
 
-      {!drive?.connected && config.storageTarget !== 'local_only' && config.storageTarget !== 'webdav_only' ? (
-        <Card tone="slate">
-          <p className="text-small font-semibold text-ink">Google Drive noch nicht verbunden</p>
-          <p className="mt-[4px] max-w-[34em] text-small text-prose">
-            Downloads werden bis zur Anmeldung automatisch lokal unter <span className="value">{config.localDir}</span> gesichert. Öffnen Sie die Einstellungen, um Google Drive zu verbinden oder Ihre Sondra-Anmeldung zu übernehmen.
-          </p>
-        </Card>
+      {retryDownloads.some((job) => job.status === 'failed') ? (
+        <Notice tone="warn" title="Einige Downloads haben das Wiederholungslimit erreicht">
+          Öffnen Sie die Warteschlange, um die betroffenen Episoden mit einem anderen Hoster erneut zu starten oder die Ursache im Protokoll einzusehen.
+        </Notice>
       ) : null}
 
-      <button
-        type="button"
-        onClick={() => setPanel('kalender')}
-        className="rise press group flex min-w-0 items-center gap-[14px] rounded-card bg-panel-soft p-[14px] text-left transition-colors duration-[var(--dur-fast)] hover:bg-panel-mid"
-      >
-        <TouchMark shape="cookie7" tint="bg-canvas">
-          <svg viewBox="0 0 24 24" className="size-[20px]" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-            {panelMeta('kalender').glyph}
-          </svg>
-        </TouchMark>
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="text-small font-semibold text-ink">Kalender</span>
-          <span className="truncate text-small text-prose">{calendarLine}</span>
-        </span>
-        <span aria-hidden className="text-muted">
-          ›
-        </span>
-      </button>
-
       <div className="grid grid-cols-1 gap-x-[clamp(28px,3vw,56px)] gap-y-[28px] lg:grid-cols-2">
-        <section className="flex flex-col">
-          <SectionHead rule={false} className="border-t-2 border-rule pb-[8px] pt-[12px]">
-            Kennzahlen
-          </SectionHead>
-          <Stat
-            label="Überwachte Serien auf der Merkliste"
-            value={String(watchedSeriesCount)}
-            note={`aus ${merkItems.length} Einträgen gesamt`}
-            emphasis
-          />
-          <Stat
-            label="Bereitliegende Episoden (Serien)"
-            value={String(downloadedCount)}
-            note="automatisch einsortiert für Sondra"
-          />
-          <Stat
-            label="Archivierte Episoden"
-            value={String(archivedCount)}
-            note={config.inactivityEnabled ? `Inaktivitäts-Regel ab ${config.inactivityDays} Tagen` : 'Archiv-Automatik aus'}
-          />
-          <Stat
-            label="Aktive & eingereihte Downloads"
-            value={String(activeDownloads.length)}
-            note={`Parallelität: max. ${config.concurrency}`}
-          />
-          <Stat
-            label="Wiederholungen & Sprach-Warteliste"
-            value={String(retryDownloads.length)}
-            note={retryDownloads.length > 0 ? 'wird automatisch erneut versucht' : 'keine offenen Fehler'}
-          />
-          <Stat
-            label="Betriebsart"
-            value={runtimeMode === 'desktop' ? 'Windows-App' : 'Server'}
-            note={
-              config.autostartWindows
-                ? 'Startet automatisch mit Windows · Standby-Schutz aktiv'
-                : 'Manueller Start'
-            }
-          />
-        </section>
+        <Block title="Als Nächstes" links={[{ label: 'Zum Kalender', onClick: () => setPanel('kalender') }]}>
+          {upcoming.length === 0 ? (
+            <p className="max-w-[34em] py-[8px] text-small text-muted">
+              Für die nächsten sieben Tage ist nichts eingetragen. Mit einem Release-Kalender oder Sendetag sieht Sondra AD genau zur Erscheinungszeit nach.
+            </p>
+          ) : (
+            <ul data-upcoming className="flex flex-col">
+              {upcoming.map(({ entry, progress }) => (
+                <li key={`${entry.date}-${entry.key}`} className="flex items-baseline gap-[14px] border-t border-line py-[9px] first:border-t-0">
+                  <span className="value w-[92px] shrink-0 text-small text-prose">
+                    {dayNear(entry.date, todayYmd(new Date(now)))} {entry.time}
+                  </span>
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate text-small font-semibold text-ink">{entry.title}</span>
+                    <span className="truncate text-small text-prose">
+                      {[entry.release ? entry.release.sub : 'Neue Folge', entry.subLabel].filter(Boolean).join(' · ')}
+                    </span>
+                  </span>
+                  <EpisodeMark progress={progress} now={now} className="shrink-0 text-small" />
+                </li>
+              ))}
+            </ul>
+          )}
+        </Block>
 
-        <section className="flex flex-col">
-          <div className="flex items-baseline justify-between border-t-2 border-rule pb-[8px] pt-[12px]">
-            <SectionHead rule={false}>Speicher & Löschgrenzen</SectionHead>
-            <button
-              type="button"
-              onClick={() => setPanel('speicher')}
-              className="press text-small text-ink underline decoration-rule underline-offset-[3px] hover:decoration-ink"
-            >
-              Regeln anpassen
-            </button>
+        <Block
+          title="Laufende & anstehende Aufgaben"
+          links={[
+            ...(retryDownloads.length > 0 ? [{ label: 'Wiederholungen sofort starten', onClick: () => void retryAllFailed() }] : []),
+            { label: 'Zur Warteschlange', onClick: () => setPanel('warteschlange') },
+          ]}
+        >
+          {activeDownloads.length === 0 && retryDownloads.length === 0 ? (
+            <p className="max-w-[34em] py-[8px] text-small text-muted">
+              Aktuell laufen keine Downloads. Neue Staffeln und Episoden Ihrer Merkliste werden beim nächsten Prüflauf automatisch eingereiht.
+            </p>
+          ) : (
+            <ul className="rise-list flex flex-col">
+              {[...activeDownloads, ...retryDownloads].slice(0, 5).map((job) => (
+                <li key={job.id} className="flex flex-col gap-[4px] border-t border-line py-[9px] first:border-t-0">
+                  <div className="flex min-w-0 items-center gap-[8px]">
+                    <RowMark state={jobMark(job)} />
+                    <span className="truncate text-small font-semibold text-ink">{job.title}</span>
+                  </div>
+                  {job.status === 'downloading' || job.status === 'uploading' ? <Progress value={job.progress > 0 ? job.progress / 100 : null} /> : null}
+                  <span className="value text-micro text-muted">{jobLine(job, now)}</span>
+                  {job.error ? <p className="text-small text-prose">{job.error}</p> : null}
+                </li>
+              ))}
+            </ul>
+          )}
+        </Block>
+
+        <Block title="Kennzahlen">
+          <div className="flex flex-col pt-[2px]">
+            <Stat label="Überwachte Serien" value={String(monitored.length)} note={`von ${merkItems.length} auf der Merkliste`} emphasis />
+            <Stat label="Geladene Folgen" value={String(downloadedCount)} note="einsortiert für Sondra" />
+            <Stat
+              label="Archivierte Folgen"
+              value={String(archivedCount)}
+              note={config.inactivityEnabled ? `nach ${config.inactivityDays} Tagen ohne Öffnen` : 'Archiv-Automatik aus'}
+            />
           </div>
+        </Block>
 
+        <Block title="Speicher & Löschgrenzen" links={[{ label: 'Regeln anpassen', onClick: () => setPanel('speicher') }]}>
           {driveInfo ? (
             <div className="flex flex-col gap-[12px] pt-[8px]">
               <div className="flex flex-col gap-[6px]">
@@ -304,164 +316,46 @@ export function OverviewPanel() {
               />
             </div>
           )}
-        </section>
-      </div>
+        </Block>
 
-      <section className="flex flex-col gap-[12px]">
-        <div className="flex items-baseline justify-between border-t-2 border-rule pt-[12px]">
-          <SectionHead rule={false}>Laufende & anstehende Aufgaben</SectionHead>
-          <div className="flex items-center gap-[14px]">
-            {retryDownloads.length > 0 ? (
-              <button
-                type="button"
-                onClick={() => void retryAllFailed()}
-                className="press text-small text-ink underline decoration-rule underline-offset-[3px] hover:decoration-ink"
-              >
-                Alle Wiederholungen sofort starten
-              </button>
-            ) : null}
-            <button
-              type="button"
-              onClick={() => setPanel('warteschlange')}
-              className="press text-small text-ink underline decoration-rule underline-offset-[3px] hover:decoration-ink"
-            >
-              Zur Warteschlange
-            </button>
-          </div>
-        </div>
-
-        {activeDownloads.length === 0 && retryDownloads.length === 0 ? (
-          <p className="py-[8px] text-small text-muted">
-            Aktuell laufen keine Downloads. Neue Staffeln und Episoden Ihrer Merkliste werden beim nächsten Prüflauf automatisch eingereiht.
-          </p>
-        ) : (
-          <ul className="rise-list flex flex-col">
-            {[...activeDownloads, ...retryDownloads].slice(0, 6).map((job) => (
-              <li
-                key={job.id}
-                className="flex flex-col gap-[6px] border-t border-line py-[10px] first:border-t-0"
-              >
-                <div className="flex items-baseline justify-between gap-[12px]">
-                  <div className="flex min-w-0 items-center gap-[8px]">
-                    <RowMark
-                      state={
-                        job.status === 'downloading' || job.status === 'uploading'
-                          ? 'running'
-                          : job.status === 'failed' || job.status === 'retrying'
-                            ? 'error'
-                            : 'pending'
-                      }
-                    />
-                    <span className="truncate text-small font-semibold text-ink">{job.title}</span>
-                  </div>
-                  <span className="value shrink-0 text-micro text-muted">
-                    {job.status === 'downloading'
-                      ? `Lädt${job.activeHoster ? ` · ${job.activeHoster}` : ''} · ${formatSpeed(job.speedBps)}${job.etaSeconds ? ` · ${formatEta(job.etaSeconds)}` : ''}`
-                      : job.status === 'uploading'
-                        ? `Upload · ${formatSpeed(job.speedBps)}`
-                        : job.status === 'retrying'
-                          ? `Versuch ${job.attempts} · erneut ${formatRelativeTime(job.nextRetryAt, now)}`
-                          : job.status === 'waiting_language'
-                            ? 'Wartet auf Wunschsprache'
-                            : job.status === 'failed'
-                              ? 'Fehlgeschlagen'
-                              : 'Eingereiht'}
-                  </span>
-                </div>
-                {job.status === 'downloading' || job.status === 'uploading' ? (
-                  <Progress value={job.progress > 0 ? job.progress / 100 : null} />
-                ) : null}
-                {job.error ? <p className="text-micro text-muted">{job.error}</p> : null}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      {recentDownloads.length > 0 ? (
-        <section className="flex flex-col gap-[8px]">
-          <div className="flex items-baseline justify-between border-t-2 border-rule pt-[12px]">
-            <SectionHead rule={false}>Download-Verlauf</SectionHead>
-            <button
-              type="button"
-              onClick={() => void clearDownloadHistory(true)}
-              className="press text-small text-ink underline decoration-rule underline-offset-[3px] hover:decoration-ink"
-            >
-              Verlauf leeren
-            </button>
-          </div>
-          <ul className="flex flex-col">
-            {recentDownloads.slice(0, 5).map((item) => (
-              <li
-                key={item.id}
-                className="flex flex-col justify-between gap-[4px] border-t border-line py-[8px] first:border-t-0 sm:flex-row sm:items-baseline sm:gap-[16px]"
-              >
-                <div className="flex min-w-0 items-baseline gap-[8px]">
+        {recentDownloads.length > 0 ? (
+          <Block title="Download-Verlauf" links={[{ label: 'Verlauf leeren', onClick: () => void clearDownloadHistory(true) }]}>
+            <ul className="flex flex-col">
+              {recentDownloads.slice(0, 5).map((item) => (
+                <li key={item.id} className="flex items-baseline gap-[10px] border-t border-line py-[8px] first:border-t-0">
                   <RowMark state="done" />
-                  <span className="truncate text-small font-medium text-ink">{item.title}</span>
-                  {item.sizeBytes > 0 ? (
-                    <span className="value hidden shrink-0 text-micro text-muted md:inline">
-                      {formatBytes(item.sizeBytes)}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="flex shrink-0 items-baseline gap-[10px]">
-                  {item.at > 0 ? (
-                    <span className="value text-micro text-muted">{formatRelativeTime(item.at, now)}</span>
-                  ) : null}
+                  <span className="min-w-0 flex-1 truncate text-small font-medium text-ink">{item.title}</span>
+                  {item.sizeBytes > 0 ? <span className="value hidden shrink-0 text-micro text-muted sm:inline">{formatBytes(item.sizeBytes)}</span> : null}
+                  {item.at > 0 ? <span className="value shrink-0 text-micro text-muted">{formatRelativeTime(item.at, now)}</span> : null}
                   <button
                     type="button"
                     onClick={() => void removeHistoryEntry({ key: item.key, jobId: item.jobId })}
-                    className="press text-micro text-muted hover:text-ink"
+                    className="press shrink-0 text-micro text-muted hover:text-ink"
                   >
                     Löschen
                   </button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
+                </li>
+              ))}
+            </ul>
+          </Block>
+        ) : null}
 
-      <section className="flex flex-col gap-[8px]">
-        <div className="flex items-baseline justify-between border-t-2 border-rule pt-[12px]">
-          <SectionHead rule={false}>Letzte Ereignisse im Protokoll</SectionHead>
-          <button
-            type="button"
-            onClick={() => setPanel('protokoll')}
-            className="press text-small text-ink underline decoration-rule underline-offset-[3px] hover:decoration-ink"
-          >
-            Vollständiges Protokoll
-          </button>
-        </div>
-        {logs.length === 0 ? (
-          <p className="py-[8px] text-small text-muted">Noch keine Einträge im Protokoll.</p>
-        ) : (
-          <ul className="flex flex-col">
-            {logs.slice(0, 5).map((entry) => (
-              <li
-                key={entry.id}
-                className="flex flex-col justify-between gap-[4px] border-t border-line py-[8px] first:border-t-0 sm:flex-row sm:items-baseline sm:gap-[16px]"
-              >
-                <div className="flex min-w-0 items-baseline gap-[8px]">
-                  <span className="value text-small font-bold text-ink">
-                    {entry.level === 'error' ? '!' : entry.level === 'warn' ? '·' : '●'}
-                  </span>
-                  <span className="truncate text-small font-medium text-ink">{entry.title}</span>
-                  <span className="hidden truncate text-small text-muted md:inline">— {entry.message}</span>
-                </div>
-                <span className="value shrink-0 text-micro text-muted">{formatRelativeTime(entry.at, now)}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      {retryDownloads.some((j) => j.status === 'failed') ? (
-        <Notice tone="warn" title="Einige Downloads haben das Wiederholungslimit erreicht">
-          Öffnen Sie die Warteschlange, um die betroffenen Episoden mit einem anderen Hoster erneut zu starten oder die Ursache im Protokoll einzusehen.
-        </Notice>
-      ) : null}
+        <Block title="Letzte Ereignisse im Protokoll" links={[{ label: 'Vollständiges Protokoll', onClick: () => setPanel('protokoll') }]}>
+          {logs.length === 0 ? (
+            <p className="py-[8px] text-small text-muted">Noch keine Einträge im Protokoll.</p>
+          ) : (
+            <ul className="flex flex-col">
+              {logs.slice(0, 5).map((entry) => (
+                <li key={entry.id} title={entry.message} className="flex items-baseline gap-[10px] border-t border-line py-[8px] first:border-t-0">
+                  <RowMark state={entry.level === 'error' ? 'error' : 'pending'} />
+                  <span className="min-w-0 flex-1 truncate text-small font-medium text-ink">{entry.title}</span>
+                  <span className="value shrink-0 text-micro text-muted">{formatRelativeTime(entry.at, now)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Block>
+      </div>
     </div>
   )
 }

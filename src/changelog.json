@@ -1,6 +1,24 @@
 {
   "versions": [
     {
+      "version": "1.1.1",
+      "date": "2026-12-25",
+      "items": [
+        "Neues Logo überall: Nach diesem Update zeigen auch die Verknüpfungen auf dem Desktop, im Startmenü und in der Taskleiste das neue Zeichen mit den beiden Balken in Bernstein. Das gilt auch für Verknüpfungen, die Sie selbst kopiert oder umbenannt haben.",
+        "Release-Kalender: Binden Sie den Sendeplan von AniWorld, SerienStream, AniList, LiveChart oder eine .ics-Adresse in Ihren Kalender ein. Sondra AD sieht dann genau zur Erscheinungszeit nach und lädt die Folge. Mit Google Drive sind die Quellen dieselben wie in Sondra.",
+        "Wie weit eine Folge ist: Im Kalender und neu unter „Als Nächstes“ auf der Übersicht steht, ob sie lädt, wartet oder schon da ist.",
+        "Neue Stände: „Laufend“, „Hiatus“ und „Angekündigt“ gelten jetzt auch hier, samt Zeitraum, Pause und Rückkehr. Während einer Pause fragt Sondra AD nur noch einmal am Tag nach.",
+        "Schneller laden: Dateien kommen in mehreren Teilen gleichzeitig, Streams mit sechs Verbindungen. Ein Tempolimit gilt für alle Downloads zusammen und wirkt sofort.",
+        "Veraltete Adressen: Links von s.to, mit „/anime/stream/“ oder auf umbenannte Serien stellt Sondra AD von selbst auf die gültige Adresse um.",
+        "Nichts geht verloren: Alles, was eine neuere Sondra-Fassung in der gemeinsamen Merkliste ablegt, bleibt beim Zurückschreiben erhalten. Neue Staffeln werden von selbst eingetragen.",
+        "Klare Auskunft: Verlangen alle Hoster gerade eine Prüfung im Browser, steht das da, und Sondra AD versucht es später noch einmal. Was Sie abbrechen, bleibt abgebrochen.",
+        "Gesperrte Serien: Ist eine Serie in Sondra einzeln gesperrt, lädt Sondra AD sie wie gewohnt, nennt ihren Namen aber nicht mehr, auch nicht in Meldungen aufs Handy.",
+        "Windows-App: Der Fortschritt steht im Symbol der Taskleiste und neben der Uhr. Beenden oder aktualisieren Sie mitten im Download, fragt Sondra AD vorher und lädt die Folge auf Wunsch noch fertig. Das Fenster merkt sich Größe und Platz.",
+        "Sauber beendet: Nach dem Abbrechen oder Beenden laufen keine Hilfsprogramme mehr weiter, und liegen gebliebene Teildateien werden aufgeräumt.",
+        "Aufgeräumt: Merkliste, Warteschlange und Kopfzeile zeigen nur noch, was Sie brauchen. Ein Klick auf den Namen öffnet die Seite der Folge, ein Klick auf die Versionsnummer sucht nach Updates. Videos ohne Serie heißen jetzt wie das Video."
+      ]
+    },
+    {
       "version": "1.1.0",
       "date": "2026-12-23",
       "items": [

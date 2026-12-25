@@ -241,7 +241,7 @@ function DefenderDialog({
       onClick={(e) => {
         if (e.target === dialogRef.current) onClose()
       }}
-      className="m-auto max-h-[calc(100dvh-32px)] w-[min(580px,calc(100vw-32px))] overflow-hidden overflow-y-auto rounded-[20px] bg-raised p-0 text-prose shadow-2xl ring-1 ring-rule/40 backdrop:bg-ink/60 backdrop:backdrop-blur-[3px]"
+      className="m-auto max-h-[calc(100dvh-32px)] w-[min(580px,calc(100vw-32px))] overflow-hidden overflow-y-auto rounded-[20px] bg-raised p-0 text-prose shadow-2xl ring-1 ring-rule/40 backdrop:bg-veil"
     >
       <div className="flex flex-col gap-[20px] p-[24px] sm:p-[32px]">
         <div className="flex items-start justify-between gap-[16px]">
@@ -675,8 +675,9 @@ export function WebsiteView({
                 <p className="text-body text-prose">
                   Prüfungen auf neue Staffeln und Episoden sowie Medien-Downloads werden unmittelbar von Ihrem eigenen
                   Rechner über Ihre Internetverbindung ausgeführt. Es steht kein Vermittlungsserver von Sondra
-                  dazwischen. Wenn Sie optional eine Discord-Webhook-Adresse hinterlegen, sendet Ihr Gerät
-                  Statusmeldungen direkt an die von Ihnen eingetragene Webhook-URL.
+                  dazwischen. Einen Release-Kalender, den Sie einbinden, ruft Ihr Gerät direkt bei der angegebenen Seite
+                  ab. Richten Sie Meldungen über Discord, Telegram, ntfy oder Pushover ein, sendet Ihr Gerät sie
+                  unmittelbar dorthin.
                 </p>
               </div>
 

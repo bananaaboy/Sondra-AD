@@ -1,59 +1,8 @@
-import type { Airing } from './lib/calendar'
+import type { CalendarFeed } from '../shared/releaseFeeds.mjs'
+import type { AniworldLanguagePref, AudioFilePref, AudioOutputFormat, SavedLinkStatus, VideoFilePref } from '../shared/merklisteMerge.mjs'
 
-export type SavedLinkStatus = 'watching' | 'later' | 'paused' | 'done' | 'dropped'
-export type AniworldLanguagePref = 'auto' | 'ger_sub' | 'ger_dub' | 'eng_sub'
-export type AudioOutputFormat = 'original' | 'mp3' | 'wav' | 'm4a' | 'flac' | 'opus'
-export type VideoFilePref = 'untouched' | 'best' | '1080p' | '720p' | '480p' | '360p'
-export type AudioFilePref = 'untouched' | 'high' | 'medium' | 'low' | 'lossless'
-
-export interface MerkSeason {
-  number: number
-  episodes: number | null
-  watched: number[]
-  title?: string
-  cover?: string
-}
-
-export interface WatchHistoryEntry {
-  id: string
-  season: number
-  episode: number
-  at: number
-}
-
-export interface OnlineAvailableInfo {
-  maxSeason: number
-  maxEpisode: number
-  checkedAt: number
-  hasNew?: boolean
-}
-
-export interface SavedLinkItem {
-  id: string
-  url: string
-  title: string
-  language: AniworldLanguagePref
-  season: number
-  episode: number | null
-  mode: 'video' | 'audio'
-  audioFormat: AudioOutputFormat
-  videoPref: VideoFilePref
-  audioPref: AudioFilePref
-  autoTranscribe: boolean
-  updatedAt: number
-  status?: SavedLinkStatus
-  lastOpenedAt?: number
-  seasons?: MerkSeason[]
-  cover?: string
-  notes?: string
-  rating?: number
-  tags?: string[]
-  history?: WatchHistoryEntry[]
-  onlineAvailable?: OnlineAvailableInfo
-  /** Sendeplatz und Archiv-Markierung, wie Sondra sie in der gemeinsamen Merkliste führt. */
-  airing?: Airing
-  archive?: { state: 'in' | 'out'; at: number }
-}
+export type { CalendarFeed, FeedFields, FeedMode } from '../shared/releaseFeeds.mjs'
+export type { AniworldLanguagePref, AudioFilePref, AudioOutputFormat, SavedLinkItem, SavedLinkStatus, VideoFilePref } from '../shared/merklisteMerge.mjs'
 
 export type PanelId = 'uebersicht' | 'merkliste' | 'kalender' | 'warteschlange' | 'speicher' | 'protokoll' | 'einstellungen'
 
@@ -275,9 +224,54 @@ export interface QueueJob {
   drivePath?: string | null
   localPath?: string | null
   error: string | null
+  /** So oft hat gerade kein Hoster ein Video herausgegeben – kein Fehlversuch, nur eine längere Wartezeit. */
+  blockedCount?: number
+  /** Ersetzt eine geladene Folge durch eine Fassung in besserer Sprache. */
+  isUpgrade?: boolean
   createdAt: number
   updatedAt: number
   completedAt?: number
+}
+
+/** Eine eingebundene Quelle samt dem Stand ihres letzten Abrufs. */
+export interface ReleaseFeed extends CalendarFeed {
+  fetchedAt: number
+  /** Warum der letzte Abruf scheiterte; die Termine davor bleiben stehen. */
+  error: string | null
+}
+
+/** Ein Termin aus einem Release-Kalender, fertig zum Anzeigen. */
+export interface ReleaseEntry {
+  id: string
+  feedId: string
+  /** Die Serie der Merkliste, zu der er gehört. */
+  seriesId: string | null
+  title: string
+  /** Folge und Sprache, sonst der Name der Quelle. */
+  sub: string
+  date: string
+  time: string
+  season: number | null
+  episode: number | null
+  released: boolean
+  url: string
+  seriesUrl: string
+  coverUrl: string
+}
+
+export interface ReleaseSnapshot {
+  refreshing: boolean
+  feeds: ReleaseFeed[]
+  entries: ReleaseEntry[]
+}
+
+/** Was eine Adresse liefert, bevor sie eingebunden ist. */
+export interface ReleasePreview {
+  provider: string
+  label: string
+  url: string
+  count: number
+  series: { key: string; title: string; count: number; languages: string[]; onMerkliste: boolean }[]
 }
 
 export interface LogRecord {
@@ -361,6 +355,8 @@ export interface UpdateState {
   percent?: number
   download?: string
   message?: string
+  /** Das Update wartet, bis fertig ist, was gerade lädt. */
+  waiting?: boolean
 }
 
 declare global {

@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useAppStore } from '../../state/appStore'
-import { episodeLabel, formatBytes, formatEta, formatRelativeTime, formatSpeed } from '../../lib/format'
+import { episodeLabel, formatBytes, formatRelativeTime } from '../../lib/format'
+import { jobLine, jobMark } from '../../lib/jobs'
 import type { EpisodeRecord, QueueJob } from '../../types'
 import { PanelHead } from '../PageHead'
-import { Button, Card, Notice, Progress, RowMark, SectionHead, Select, TextInput } from '../ui/primitives'
+import { Button, Card, Notice, Progress, RowMark, SectionHead, Select, SourceTitle, TextInput } from '../ui/primitives'
 
 type QueueFilter = 'all' | 'active' | 'retry' | 'completed'
 
@@ -102,6 +103,7 @@ export function QueuePanel() {
   const showStandaloneInView = filter === 'completed' || filter === 'all'
   const standaloneVisible = showStandaloneInView ? standaloneHistory : []
 
+  const running = queue.filter((q) => q.status === 'downloading' || q.status === 'uploading').length
   const waitingAutoCount = queue.filter((q) => q.status === 'queued').length
   const cancellableCount = queue.filter(
     (q) =>
@@ -134,10 +136,20 @@ export function QueuePanel() {
         panel="warteschlange"
         line="Alles, was Sondra AD lädt, von selbst oder von Ihnen eingereiht. Fällt ein Hoster aus, nimmt es den nächsten."
         facts={[
-          { value: String(queue.filter((q) => q.status === 'downloading' || q.status === 'uploading').length), label: 'läuft' },
+          { value: String(running), label: running === 1 ? 'läuft' : 'laufen' },
           { value: String(waitingAutoCount), label: 'eingereiht' },
           { value: String(historyCount), label: 'im Verlauf' },
         ]}
+        actions={
+          <Button
+            variant={shutdownAfterQueue ? 'primary' : 'quiet'}
+            size="sm"
+            aria-pressed={shutdownAfterQueue}
+            onClick={() => void setShutdownAfterQueue(!shutdownAfterQueue)}
+          >
+            {shutdownAfterQueue ? 'Danach herunterfahren: An' : 'Danach herunterfahren'}
+          </Button>
+        }
       />
 
       {config && !config.enabled && waitingAutoCount > 0 ? (
@@ -198,26 +210,14 @@ export function QueuePanel() {
           })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-[10px]">
-          <button
-            type="button"
-            aria-pressed={shutdownAfterQueue}
-            onClick={() => void setShutdownAfterQueue(!shutdownAfterQueue)}
-            className={`press rounded-pill border px-[12px] py-[6px] text-micro font-medium transition-colors ${
-              shutdownAfterQueue
-                ? 'border-ink bg-ink text-on-ink'
-                : 'border-line bg-surface text-prose hover:border-ink hover:text-ink'
-            }`}
-          >
-            {shutdownAfterQueue ? 'Danach herunterfahren: An' : 'Danach herunterfahren'}
-          </button>
+        <div className="-mx-[12px] flex flex-wrap items-center">
           {cancellableCount > 0 ? (
-            <Button variant="quiet" size="sm" onClick={() => void cancelAllJobs()}>
+            <Button variant="ghost" size="sm" onClick={() => void cancelAllJobs()}>
               Alle abbrechen ({cancellableCount})
             </Button>
           ) : null}
           {retryCount > 0 ? (
-            <Button variant="quiet" size="sm" onClick={() => void retryAllFailed()}>
+            <Button variant="ghost" size="sm" onClick={() => void retryAllFailed()}>
               Fehlversuche wiederholen
             </Button>
           ) : null}
@@ -262,26 +262,28 @@ export function QueuePanel() {
                   {entry.rec.at ? ` · ${formatRelativeTime(entry.rec.at, now)}` : ''}
                 </span>
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-[10px]">
-                <span className="value truncate text-micro text-muted">
-                  {entry.rec.drivePath
-                    ? `Gespeichert in Google Drive: Sondra/${entry.rec.drivePath}`
-                    : entry.rec.localPath
-                      ? `Lokal gespeichert: ${entry.rec.localPath}`
-                      : episodeLabel(entry.rec.season, entry.rec.episode)}
-                </span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => void removeHistoryEntry({ key: entry.key })}
-                >
+              <RowFoot note={savedAt(entry.rec)}>
+                <Button variant="ghost" size="sm" onClick={() => void removeHistoryEntry({ key: entry.key })}>
                   Löschen
                 </Button>
-              </div>
+              </RowFoot>
             </li>
           ))}
         </ul>
       )}
+    </div>
+  )
+}
+
+const savedAt = ({ drivePath, localPath }: { drivePath?: string | null; localPath?: string | null }) =>
+  drivePath ? `Gespeichert in Google Drive: Sondra/${drivePath}` : localPath ? `Lokal gespeichert: ${localPath}` : ''
+
+/** Unter jeder Zeile: links höchstens eine Angabe, rechts, was man tun kann. */
+function RowFoot({ note, children }: { note: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center justify-end gap-x-[16px]">
+      <p className="value m-0 min-w-0 max-w-none flex-1 basis-[180px] truncate text-micro text-muted">{note}</p>
+      <div className="-mr-[12px] flex flex-wrap items-center justify-end gap-[4px]">{children}</div>
     </div>
   )
 }
@@ -301,42 +303,20 @@ function QueueRow({
 }) {
   const [hosterChoice, setHosterChoice] = useState(job.preferredHoster || '')
   const isRunning = job.status === 'downloading' || job.status === 'uploading'
+  const troubled = job.status === 'retrying' || job.status === 'failed'
+  const tried = job.triedHosters?.length ? `Geprüfte Hoster: ${job.triedHosters.join(' → ')}` : ''
 
   return (
     <li className="flex flex-col gap-[8px] border-t border-line py-[14px] first:border-t-0">
       <div className="flex flex-col justify-between gap-[8px] sm:flex-row sm:items-baseline">
         <div className="flex min-w-0 items-center gap-[8px]">
-          <RowMark
-            state={
-              job.status === 'completed'
-                ? 'done'
-                : isRunning
-                  ? 'running'
-                  : job.status === 'failed' || job.status === 'retrying'
-                    ? 'error'
-                    : 'pending'
-            }
-          />
-          <span className="truncate text-body font-semibold text-ink">{job.title}</span>
+          <RowMark state={jobMark(job)} />
+          <SourceTitle url={job.url} className="truncate text-body font-semibold text-ink">
+            {job.title}
+          </SourceTitle>
         </div>
 
-        <span className="value shrink-0 text-small text-prose">
-          {job.status === 'downloading'
-            ? `Lädt${job.activeHoster ? ` (${job.activeHoster})` : ''} · ${formatSpeed(job.speedBps)}${job.etaSeconds ? ` · Rest ${formatEta(job.etaSeconds)}` : ''}`
-            : job.status === 'uploading'
-              ? `Upload läuft · ${formatSpeed(job.speedBps)}`
-              : job.status === 'completed'
-                ? `Fertig · ${formatBytes(job.totalBytes)}${job.activeHoster ? ` · ${job.activeHoster}` : ''}`
-                : job.status === 'retrying'
-                  ? `Fehlversuch ${job.attempts} · Nächster Versuch ${formatRelativeTime(job.nextRetryAt, now)}`
-                  : job.status === 'waiting_language'
-                    ? `Wartet auf Wunschsprache · Prüft ${formatRelativeTime(job.nextRetryAt, now)}`
-                    : job.status === 'failed'
-                      ? `Dauerhaft fehlgeschlagen (${job.attempts} Versuche)`
-                      : job.status === 'cancelled'
-                        ? 'Abgebrochen'
-                        : 'Wartet in Schlange'}
-        </span>
+        <span className="value shrink-0 text-small text-prose">{jobLine(job, now)}</span>
       </div>
 
       {isRunning ? (
@@ -350,58 +330,38 @@ function QueueRow({
         />
       ) : null}
 
-      {job.drivePath ? (
-        <p className="value text-micro text-muted">Gespeichert in Google Drive: Sondra/{job.drivePath}</p>
-      ) : job.localPath ? (
-        <p className="value text-micro text-muted">Lokal gespeichert: {job.localPath}</p>
-      ) : null}
+      {job.error ? <p className="m-0 text-small text-ink">{job.error}</p> : null}
 
-      {job.error ? <p className="text-small text-ink">! {job.error}</p> : null}
-
-      {job.triedHosters && job.triedHosters.length > 0 ? (
-        <p className="value text-micro text-muted">Geprüfte Hoster: {job.triedHosters.join(' → ')}</p>
-      ) : null}
-
-      <div className="flex flex-wrap items-center justify-between gap-[10px] pt-[2px]">
-        <span className="value truncate text-micro text-faint">{job.url}</span>
-
-        <div className="flex flex-wrap items-center gap-[8px]">
-          {job.status === 'retrying' || job.status === 'failed' || job.status === 'waiting_language' || job.status === 'cancelled' ? (
-            <>
-              <div className="w-[150px]">
-                <Select
-                  value={hosterChoice}
-                  onChange={(e) => setHosterChoice(e.target.value)}
-                  aria-label="Hoster wählen"
-                >
-                  <option value="">Hoster automatisch</option>
-                  <option value="voe">VOE bevorzugen</option>
-                  <option value="filemoon">FileMoon bevorzugen</option>
-                  <option value="vidmoly">Vidmoly bevorzugen</option>
-                  <option value="streamtape">Streamtape bevorzugen</option>
-                  <option value="vidoza">Vidoza bevorzugen</option>
-                  <option value="dood">Doodstream bevorzugen</option>
-                </Select>
-              </div>
-              <Button variant="quiet" size="sm" onClick={() => onRetry(hosterChoice || null)}>
-                Sofort wiederholen
-              </Button>
-            </>
-          ) : null}
-
-          {isRunning || job.status === 'queued' ? (
-            <Button variant="ghost" size="sm" onClick={onCancel}>
-              Abbrechen
-            </Button>
-          ) : null}
-
-          {!isRunning ? (
-            <Button variant="ghost" size="sm" onClick={onRemove}>
-              {job.status === 'completed' || job.status === 'cancelled' ? 'Löschen' : 'Entfernen'}
-            </Button>
-          ) : null}
-        </div>
-      </div>
+      <RowFoot note={savedAt(job) || tried}>
+        {troubled ? (
+          <div className="w-[190px]">
+            <Select value={hosterChoice} onChange={(e) => setHosterChoice(e.target.value)} aria-label="Hoster wählen">
+              <option value="">Hoster automatisch</option>
+              <option value="voe">VOE bevorzugen</option>
+              <option value="filemoon">FileMoon bevorzugen</option>
+              <option value="vidmoly">Vidmoly bevorzugen</option>
+              <option value="streamtape">Streamtape bevorzugen</option>
+              <option value="vidoza">Vidoza bevorzugen</option>
+              <option value="dood">Doodstream bevorzugen</option>
+            </Select>
+          </div>
+        ) : null}
+        {troubled || job.status === 'waiting_language' || job.status === 'cancelled' ? (
+          <Button variant="ghost" size="sm" onClick={() => onRetry(hosterChoice || null)}>
+            Sofort wiederholen
+          </Button>
+        ) : null}
+        {isRunning || job.status === 'queued' ? (
+          <Button variant="ghost" size="sm" onClick={onCancel}>
+            Abbrechen
+          </Button>
+        ) : null}
+        {!isRunning ? (
+          <Button variant="ghost" size="sm" onClick={onRemove}>
+            {job.status === 'completed' || job.status === 'cancelled' ? 'Löschen' : 'Entfernen'}
+          </Button>
+        ) : null}
+      </RowFoot>
     </li>
   )
 }

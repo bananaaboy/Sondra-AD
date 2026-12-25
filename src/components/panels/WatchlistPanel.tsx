@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useAppStore } from '../../state/appStore'
-import { episodeLabel, formatRelativeTime } from '../../lib/format'
-import { WEEKDAYS_LONG } from '../../lib/calendar'
+import { episodeCode, episodeLabel, formatRelativeTime } from '../../lib/format'
+import { WEEKDAYS_LONG, type Airing } from '../../lib/calendar'
+import { isConcealed } from '../../lib/locked'
+import { isArchived, isLocked, isMonitored, statusLabel, statusOf, STATUSES } from '../../lib/series'
 import type {
   AniworldLanguagePref,
   BacklogMode,
@@ -13,18 +15,16 @@ import type {
 } from '../../types'
 import { PanelHead } from '../PageHead'
 import { ShapeMark, stateShape } from '../ShapeArt'
-import { Button, Card, Dialog, Field, SectionHead, Select, TextInput, Toggle } from '../ui/primitives'
+import { Button, Card, Dialog, Field, SectionHead, Select, SourceTitle, TextInput, Toggle } from '../ui/primitives'
 
-const STATUS_LABELS: Record<SavedLinkStatus, string> = {
-  watching: 'Am Schauen',
-  later: 'Später',
-  done: 'Fertig',
-  paused: 'Pausiert',
-  dropped: 'Abgebrochen',
+const EMPTY_FORM = {
+  title: '',
+  url: '',
+  status: 'watching' as SavedLinkStatus,
+  season: 1,
+  episode: 1,
+  language: 'auto' as AniworldLanguagePref,
 }
-
-/** In Sondra ins Archiv gelegt: Sondra AD lässt die Serie dann in Ruhe. Nicht das Drive-Archiv unter „Speicher“. */
-const isArchived = (item: SavedLinkItem) => item.archive?.state === 'in'
 
 export function WatchlistPanel() {
   const config = useAppStore((s) => s.config)
@@ -33,6 +33,8 @@ export function WatchlistPanel() {
   const merkItems = useAppStore((s) => s.merkItems)
   const episodeIndex = useAppStore((s) => s.episodeIndex)
   const merkFocus = useAppStore((s) => s.merkFocus)
+  const showLocked = useAppStore((s) => s.showLocked)
+  const setShowLocked = useAppStore((s) => s.setShowLocked)
 
   const syncMerkliste = useAppStore((s) => s.syncMerkliste)
   const checkNow = useAppStore((s) => s.checkNow)
@@ -46,25 +48,11 @@ export function WatchlistPanel() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'archived' | SavedLinkStatus>('all')
   const [syncing, setSyncing] = useState(false)
   const [checkingId, setCheckingId] = useState<string | null>(null)
+  const [checkedId, setCheckedId] = useState<string | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
 
   const [addOpen, setAddOpen] = useState(false)
-  const [formItem, setFormItem] = useState<{
-    id?: string
-    title: string
-    url: string
-    status: SavedLinkStatus
-    season: number
-    episode: number
-    language: AniworldLanguagePref
-  }>({
-    title: '',
-    url: '',
-    status: 'watching',
-    season: 1,
-    episode: 1,
-    language: 'auto',
-  })
+  const [formItem, setFormItem] = useState<typeof EMPTY_FORM & { id?: string }>(EMPTY_FORM)
 
   const [overrideTarget, setOverrideTarget] = useState<SavedLinkItem | null>(null)
 
@@ -75,7 +63,11 @@ export function WatchlistPanel() {
       setSearch(merkFocus.query)
       setStatusFilter('all')
     }
-    if (merkFocus.add) setAddOpen(true)
+    if (merkFocus.add) {
+      // Mit Namen kommt die Serie aus einem Release-Kalender: Dann läuft sie gerade.
+      setFormItem(merkFocus.title ? { ...EMPTY_FORM, title: merkFocus.title, status: 'ongoing' } : EMPTY_FORM)
+      setAddOpen(true)
+    }
     // Verbraucht: ein späterer Besuch der Merkliste beginnt wieder mit der ganzen Liste.
     useAppStore.setState({ merkFocus: null })
   }, [merkFocus])
@@ -105,6 +97,7 @@ export function WatchlistPanel() {
       at: number
     }> = []
     for (const item of merkItems) {
+      if (isConcealed(item)) continue
       for (const h of item.history || []) {
         entries.push({
           seriesId: item.id,
@@ -122,45 +115,37 @@ export function WatchlistPanel() {
 
   if (!config) return null
 
-  const filtered = merkItems.filter((item) => {
+  const lockedCount = merkItems.filter(isLocked).length
+  const visible = merkItems.filter((item) => !isConcealed(item))
+  const filtered = visible.filter((item) => {
     if (statusFilter === 'archived') {
       if (!isArchived(item)) return false
-    } else if (statusFilter !== 'all' && (item.status || 'watching') !== statusFilter) return false
-    if (!search.trim()) return true
+    } else if (statusFilter !== 'all' && statusOf(item) !== statusFilter) return false
     const q = search.trim().toLowerCase()
-    return item.title.toLowerCase().includes(q) || item.url.toLowerCase().includes(q)
+    return !q || item.title.toLowerCase().includes(q) || item.url.toLowerCase().includes(q)
   })
-
-  const isSeriesAutoEnabled = (item: SavedLinkItem): boolean => {
-    if (isArchived(item)) return false
-    const ov = config.seriesOverrides?.[item.id]
-    if (ov && typeof ov.enabled === 'boolean') return ov.enabled
-    return Boolean(item.url) && config.watchStatuses.includes(item.status || 'watching')
-  }
-
-  const archivedCount = merkItems.filter(isArchived).length
+  const archivedCount = visible.filter(isArchived).length
+  // Nur Status, die vorkommen – acht leere Knöpfe helfen niemandem.
+  const filters: { key: typeof statusFilter; label: string }[] = [
+    { key: 'all', label: `Alle (${visible.length})` },
+    ...STATUSES.filter(({ id }) => statusFilter === id || visible.some((item) => statusOf(item) === id)).map(({ id, label }) => ({ key: id, label })),
+    ...(archivedCount > 0 || statusFilter === 'archived' ? [{ key: 'archived' as const, label: `Archiviert (${archivedCount})` }] : []),
+  ]
 
   const openAddDialog = (existing?: SavedLinkItem) => {
-    if (existing) {
-      setFormItem({
-        id: existing.id,
-        title: existing.title,
-        url: existing.url,
-        status: existing.status || 'watching',
-        season: existing.season ?? 1,
-        episode: existing.episode ?? 1,
-        language: existing.language || 'auto',
-      })
-    } else {
-      setFormItem({
-        title: '',
-        url: '',
-        status: 'watching',
-        season: 1,
-        episode: 1,
-        language: 'auto',
-      })
-    }
+    setFormItem(
+      existing
+        ? {
+            id: existing.id,
+            title: existing.title,
+            url: existing.url,
+            status: statusOf(existing),
+            season: existing.season ?? 1,
+            episode: existing.episode ?? 1,
+            language: existing.language || 'auto',
+          }
+        : EMPTY_FORM,
+    )
     setAddOpen(true)
   }
 
@@ -172,7 +157,8 @@ export function WatchlistPanel() {
       title: formItem.title.trim(),
       url: formItem.url.trim(),
       status: formItem.status,
-      season: Math.max(0, Number(formItem.season) || 1),
+      // Staffel 0 sind die Filme.
+      season: Math.max(0, Math.trunc(formItem.season) || 0),
       episode: Math.max(1, Number(formItem.episode) || 1),
       language: formItem.language,
       checkImmediately: true,
@@ -193,6 +179,8 @@ export function WatchlistPanel() {
     setCheckingId(id)
     try {
       await checkNow(id)
+      setCheckedId(id)
+      window.setTimeout(() => setCheckedId((now) => (now === id ? null : now)), 4000)
     } finally {
       setCheckingId(null)
     }
@@ -205,7 +193,7 @@ export function WatchlistPanel() {
         line="Dieselbe Merkliste wie in Sondra. Erscheint zu einer dieser Serien eine neue Folge, lädt Sondra AD sie von selbst."
         facts={[
           { value: String(merkItems.length), label: merkItems.length === 1 ? 'Serie' : 'Serien' },
-          { value: String(merkItems.filter(isSeriesAutoEnabled).length), label: 'werden überwacht' },
+          { value: String(merkItems.filter((item) => isMonitored(item, config)).length), label: 'werden überwacht' },
           ...(archivedCount > 0 ? [{ value: String(archivedCount), label: 'in Sondra archiviert' }] : []),
         ]}
         actions={
@@ -230,16 +218,7 @@ export function WatchlistPanel() {
 
       <div className="flex flex-col justify-between gap-[12px] sm:flex-row sm:items-center">
         <div className="flex flex-wrap gap-[6px]">
-          {(
-            [
-              ['all', `Alle (${merkItems.length})`],
-              ['watching', 'Am Schauen'],
-              ['later', 'Später'],
-              ['done', 'Fertig'],
-              ['paused', 'Pausiert'],
-              ...(archivedCount > 0 || statusFilter === 'archived' ? ([['archived', `Archiviert (${archivedCount})`]] as const) : []),
-            ] as const
-          ).map(([key, label]) => {
+          {filters.map(({ key, label }) => {
             const active = statusFilter === key
             return (
               <button
@@ -287,7 +266,7 @@ export function WatchlistPanel() {
       ) : (
         <ul className="rise-list grid grid-cols-1 gap-x-[48px] min-[1900px]:grid-cols-2">
           {filtered.map((item) => {
-            const autoOn = isSeriesAutoEnabled(item)
+            const autoOn = isMonitored(item, config)
             const counts = countsBySeries.get(item.id) || { downloaded: 0, archived: 0 }
             const ov = config.seriesOverrides?.[item.id]
             const online = item.onlineAvailable
@@ -297,7 +276,7 @@ export function WatchlistPanel() {
                 key={item.id}
                 className="flex flex-col justify-between gap-[14px] border-t border-line py-[16px] lg:flex-row lg:items-center"
               >
-                <div className="flex min-w-0 items-start gap-[14px]">
+                <div className="flex min-w-0 items-center gap-[14px]">
                   {item.cover && !item.cover.startsWith('sondra:') ? (
                     <img
                       src={item.cover}
@@ -312,10 +291,12 @@ export function WatchlistPanel() {
 
                   <div className="flex min-w-0 flex-col gap-[4px]">
                     <div className="flex flex-wrap items-center gap-[8px]">
-                      <span className="text-body font-semibold text-ink">{item.title}</span>
+                      <SourceTitle url={item.url} className="text-body font-semibold text-ink">
+                        {item.title}
+                      </SourceTitle>
                       <span className="inline-flex items-center gap-[6px] rounded-pill bg-panel-soft px-[8px] py-[2px] text-micro font-medium text-ink">
-                        <ShapeMark shape={stateShape(item.status || 'watching')} tint="bg-ink" className="size-[9px]" />
-                        {STATUS_LABELS[item.status || 'watching']}
+                        <ShapeMark shape={stateShape(statusOf(item))} tint="bg-ink" className="size-[9px]" />
+                        {statusLabel(statusOf(item))}
                       </span>
                       {isArchived(item) ? (
                         <span
@@ -326,6 +307,9 @@ export function WatchlistPanel() {
                           In Sondra archiviert
                         </span>
                       ) : null}
+                      {isLocked(item) ? (
+                        <span className="rounded-pill px-[8px] py-[1px] text-micro font-medium text-ink ring-1 ring-inset ring-rule">Gesperrt</span>
+                      ) : null}
                       {ov ? (
                         <span className="rounded-pill bg-panel-mid px-[8px] py-[2px] text-micro font-medium text-ink">
                           Eigene Regel
@@ -333,23 +317,14 @@ export function WatchlistPanel() {
                       ) : null}
                     </div>
 
-                    <p className="value text-small text-prose">
-                      Stand: {episodeLabel(item.season ?? 1, item.episode ?? 1)}
-                      {online ? ` · Online bis S${String(online.maxSeason).padStart(2, '0')}E${String(online.maxEpisode).padStart(2, '0')}` : ''}
-                      {counts.downloaded > 0 ? ` · ${counts.downloaded} in Drive` : ''}
+                    <p className="value m-0 max-w-none text-small text-prose">
+                      Stand {episodeCode(item.season ?? 1, item.episode ?? 1)}
+                      {online ? ` · online bis ${episodeCode(online.maxSeason, online.maxEpisode)}` : ''}
+                      {counts.downloaded > 0 ? ` · ${counts.downloaded} geladen` : ''}
                       {counts.archived > 0 ? ` · ${counts.archived} im Archiv` : ''}
                     </p>
 
-                    <p className="truncate text-micro text-muted">
-                      {item.url ? (
-                        <>
-                          <span className="value">{item.url}</span>
-                          {online?.checkedAt ? ` · geprüft ${formatRelativeTime(online.checkedAt)}` : ''}
-                        </>
-                      ) : (
-                        'Keine Quell-Adresse hinterlegt (nur Fortschritts-Eintrag)'
-                      )}
-                    </p>
+                    {item.url ? null : <p className="m-0 max-w-none text-micro text-muted">Ohne Adresse lädt Sondra AD hier nichts.</p>}
                   </div>
                 </div>
 
@@ -359,7 +334,7 @@ export function WatchlistPanel() {
                       Aus dem Archiv holen
                     </Button>
                   ) : (
-                    <div className="w-[172px]">
+                    <div className="w-full sm:w-[172px]">
                       <Toggle
                         label={autoOn ? 'Auto-Download an' : 'Auto-Download aus'}
                         checked={autoOn}
@@ -374,9 +349,10 @@ export function WatchlistPanel() {
                       variant="quiet"
                       size="sm"
                       disabled={checkingId === item.id}
+                      title={online?.checkedAt ? `Zuletzt geprüft ${formatRelativeTime(online.checkedAt)}` : undefined}
                       onClick={() => void handleCheckSingle(item.id)}
                     >
-                      {checkingId === item.id ? 'Prüft …' : 'Prüfen'}
+                      {checkingId === item.id ? 'Prüft …' : checkedId === item.id ? 'Geprüft' : 'Prüfen'}
                     </Button>
                   ) : null}
 
@@ -393,6 +369,22 @@ export function WatchlistPanel() {
           })}
         </ul>
       )}
+
+      {lockedCount > 0 ? (
+        <div data-locked-series className="flex flex-wrap items-baseline justify-between gap-x-[16px] gap-y-[4px] border-t border-line pt-[12px] text-small">
+          <p className="m-0 max-w-[44em] leading-[1.5] text-muted">
+            <span className="font-medium text-ink">{lockedCount === 1 ? 'Eine gesperrte Serie' : `${lockedCount} gesperrte Serien`}.</span> Sondra AD lädt wie
+            gewohnt, nennt aber nirgends einen Namen. Einblenden geht hier ohne PIN und gilt, bis das Fenster in den Hintergrund rückt.
+          </p>
+          <button
+            type="button"
+            onClick={() => setShowLocked(!showLocked)}
+            className="press shrink-0 rounded-nav text-ink underline decoration-rule underline-offset-[3px] hover:decoration-ink"
+          >
+            {showLocked ? 'Ausblenden' : 'Einblenden'}
+          </button>
+        </div>
+      ) : null}
 
       <Dialog
         open={addOpen}
@@ -423,20 +415,20 @@ export function WatchlistPanel() {
               />
             </Field>
 
-            <Field label="Status">
+            <Field label="Status" hint={STATUSES.find(({ id }) => id === formItem.status)?.hint}>
               <Select
                 value={formItem.status}
                 onChange={(e) => setFormItem({ ...formItem, status: e.target.value as SavedLinkStatus })}
               >
-                <option value="watching">Am Schauen</option>
-                <option value="later">Später</option>
-                <option value="done">Fertig (neue Staffeln trotzdem überwachen)</option>
-                <option value="paused">Pausiert</option>
-                <option value="dropped">Abgebrochen</option>
+                {STATUSES.map(({ id, label }) => (
+                  <option key={id} value={id}>
+                    {label}
+                  </option>
+                ))}
               </Select>
             </Field>
 
-            <Field label="Aktuelle Staffel">
+            <Field label="Aktuelle Staffel (0 = Filme)">
               <TextInput
                 type="number"
                 min={0}
@@ -584,7 +576,10 @@ function SeriesOverrideDialog({
   onClose: () => void
   onSave: (override: SeriesOverride | null) => Promise<void>
 }) {
-  const [enabled, setEnabled] = useState<boolean>(current?.enabled ?? true)
+  const config = useAppStore((s) => s.config)
+  /** Ohne eigenen Schalter entscheidet der Status der Serie. */
+  const [wasOn] = useState(() => Boolean(config) && isMonitored(item, config!))
+  const [enabled, setEnabled] = useState(wasOn)
   const [language, setLanguage] = useState<AniworldLanguagePref | ''>(current?.language ?? '')
   const [mode, setMode] = useState<'video' | 'audio' | ''>(current?.mode ?? '')
   const [videoPref, setVideoPref] = useState<VideoFilePref | ''>(current?.videoPref ?? '')
@@ -597,7 +592,7 @@ function SeriesOverrideDialog({
   )
   const currentAiring = useAppStore((s) => s.calendar.airing[item.id])
   const setSeriesAiring = useAppStore((s) => s.setSeriesAiring)
-  const [airWeekday, setAirWeekday] = useState<string>(currentAiring ? String(currentAiring.weekday) : '')
+  const [airWeekday, setAirWeekday] = useState<string>(currentAiring?.weekday === undefined ? '' : String(currentAiring.weekday))
 
   const discoveredNumbers = (() => {
     const nums = new Set<number>()
@@ -686,13 +681,16 @@ function SeriesOverrideDialog({
       }
     }
 
-    const nextWeekday = airWeekday === '' ? null : Number(airWeekday)
-    if (nextWeekday !== (currentAiring ? currentAiring.weekday : null)) {
-      void setSeriesAiring(item.id, nextWeekday === null ? null : { ...(currentAiring ?? {}), weekday: nextWeekday }).catch(() => {})
+    const weekday = airWeekday === '' ? undefined : Number(airWeekday)
+    if (weekday !== currentAiring?.weekday) {
+      // Ohne Sendetag bleibt eine eingetragene Pause stehen; ist auch die nicht da, fällt der Eintrag weg.
+      const next: Airing = { ...currentAiring, weekday }
+      const dated = next.from || next.until || next.returnDate
+      void setSeriesAiring(item.id, weekday !== undefined || dated ? next : null).catch(() => {})
     }
 
-    void onSave({
-      enabled,
+    const next: SeriesOverride = {
+      ...(typeof current?.enabled === 'boolean' || enabled !== wasOn ? { enabled } : {}),
       ...(language ? { language } : {}),
       ...(mode ? { mode } : {}),
       ...(videoPref ? { videoPref } : {}),
@@ -700,7 +698,8 @@ function SeriesOverrideDialog({
       ...(lookaheadLimit.trim() !== '' ? { lookaheadLimit: Math.max(0, Number(lookaheadLimit) || 0) } : {}),
       ...(maxStorageGb.trim() !== '' ? { maxStorageGb: Math.max(0, Number(maxStorageGb) || 0) } : {}),
       ...(hasCustomSeasonRule ? { seasonRules: cleanedRules } : {}),
-    })
+    }
+    void onSave(Object.keys(next).length > 0 ? next : null)
   }
 
   return (
@@ -717,7 +716,7 @@ function SeriesOverrideDialog({
             <div>
               <SectionHead rule={false}>Staffel-spezifische Downloads</SectionHead>
               <p className="text-micro text-muted">
-                Lege für jede Staffel fest, ob sie geladen werden darf, ab/bis welcher Folge und wie viele Folgen maximal.
+                Legen Sie für jede Staffel fest, ob sie geladen werden darf, ab/bis welcher Folge und wie viele Folgen maximal.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-[6px]">
@@ -871,7 +870,7 @@ function SeriesOverrideDialog({
 
           <Field
             label="Sendetag (Kalender)"
-            hint="Die Serie erscheint jede Woche an diesem Tag im Kalender, solange Sie sie schauen. Uhrzeit und Erinnerung stellen Sie im Kalender ein."
+            hint="Die Serie erscheint jede Woche an diesem Tag im Kalender, solange sie aktiv ist. Uhrzeit, Erinnerung und Pausen stellen Sie im Kalender ein."
             className="sm:col-span-2"
           >
             <Select value={airWeekday} onChange={(e) => setAirWeekday(e.target.value)}>

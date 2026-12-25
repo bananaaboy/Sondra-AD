@@ -172,44 +172,6 @@ export function PartArt({ part, size, beat }: { part: PartInfo; size: number; be
   )
 }
 
-/** Ein paar Möglichkeiten, von denen eine gilt, als Pillen. */
-export function Choice<T extends string>({
-  label,
-  value,
-  options,
-  onChange,
-}: {
-  label: string
-  value: T
-  options: { value: T; label: string }[]
-  onChange: (value: T) => void
-}) {
-  return (
-    <div className="flex flex-col gap-[8px]">
-      <span className="text-small text-prose">{label}</span>
-      <div role="radiogroup" aria-label={label} className="flex flex-wrap gap-[6px]">
-        {options.map((option) => {
-          const on = option.value === value
-          return (
-            <button
-              key={option.value}
-              type="button"
-              role="radio"
-              aria-checked={on}
-              onClick={() => onChange(option.value)}
-              className={`press rounded-pill px-[14px] py-[6px] text-small transition-colors ${
-                on ? 'bg-ink font-semibold text-on-ink' : 'bg-panel-soft text-ink hover:bg-panel-mid'
-              }`}
-            >
-              {option.label}
-            </button>
-          )
-        })}
-      </div>
-    </div>
-  )
-}
-
 /** Eine Gruppe im Teil: eigene Überschrift und Luft darüber, eine Linie nur zwischen den Gruppen. */
 export function Group({ title, action, children }: { title?: string; action?: ReactNode; children: ReactNode }) {
   return (

@@ -1,6 +1,7 @@
 import { coerceToSqliteBytes, deserializeSondraSqlite, serializeSondraSqlite } from './sqlite.mjs'
 
-const STATUSES = ['watching', 'later', 'paused', 'done', 'dropped']
+/** Alle Status der Merkliste. „Laufend“, „Hiatus“ und „Angekündigt“ gibt es in Sondra seit 1.3.11. */
+export const STATUSES = ['watching', 'ongoing', 'hiatus', 'upcoming', 'later', 'paused', 'done', 'dropped']
 export const LOCAL_PICTURE = 'sondra:lokal'
 export const HINT_KEYS = { series: 'sondraSerie', season: 'sondraStaffel', episode: 'sondraFolge' }
 
@@ -135,16 +136,93 @@ export function buildAniworldEpisodeUrl(rawUrl, season, episode) {
   return `${origin}${base}/staffel-${season}/episode-${episode}`
 }
 
-/** Sendetag einer Serie, wie Sondra ihn auf dem Merklisten-Eintrag ablegt (0 = Montag … 6 = Sonntag). */
+/** Andere Adressen derselben Seiten: alte Spiegel, die auf die heutige Domain führen. */
+const PORTAL_HOST_ALIASES = {
+  's.to': 'serienstream.to',
+  'www.s.to': 'serienstream.to',
+  'serienstream.sx': 'serienstream.to',
+  'www.serienstream.sx': 'serienstream.to',
+  'www.serienstream.to': 'serienstream.to',
+  '186.2.175.5': 'serienstream.to',
+  'aniworld.la': 'aniworld.to',
+  'www.aniworld.la': 'aniworld.to',
+  'www.aniworld.to': 'aniworld.to',
+}
+
+/**
+ * Vergleichsschlüssel einer Serienadresse, wie Sondra ihn bildet: alte und neue Domain,
+ * mit und ohne `/stream/`, Serie, Staffel und Folge ergeben alle denselben.
+ */
+export function canonicalSeriesKey(rawUrl) {
+  const trimmed = String(rawUrl ?? '').trim()
+  if (!trimmed) return ''
+  try {
+    const u = new URL(trimmed)
+    const host = PORTAL_HOST_ALIASES[u.hostname.toLowerCase()] ?? u.hostname.toLowerCase().replace(/^www\./, '')
+    const path = u.pathname.replace(/\/+$/, '')
+    const portal = path.match(/^\/(anime|serie)(?:\/stream)?\/(?!stream(?:\/|$))([^/]+)/i)
+    return portal ? `${host}/${portal[1].toLowerCase()}/${portal[2].toLowerCase()}` : `${host}${path.toLowerCase()}`
+  } catch {
+    return trimmed
+      .toLowerCase()
+      .replace(/^https?:\/\/(www\.)?/, '')
+      .replace(/\/+$/, '')
+  }
+}
+
+/** Gehören zwei Adressen zur selben Serie – auch über alte Domains und `/stream/` hinweg? */
+export function urlsMatchSeries(a, b) {
+  if (!a || !b) return false
+  const key = canonicalSeriesKey(a)
+  return Boolean(key) && key === canonicalSeriesKey(b)
+}
+
+/**
+ * Eine veraltete Adresse der Merkliste (`s.to`, `/anime/stream/…`, umbenannte Serie) auf die
+ * heutige umschreiben. Zeigt sie auf eine Staffel oder Folge, bleibt dieser Teil erhalten.
+ * Was schon stimmt, bleibt unverändert – ein `/stream/` kommt nie dazu.
+ */
+export function upgradeStoredSeriesUrl(storedUrl, liveCanonicalUrl) {
+  const stored = String(storedUrl ?? '')
+  const live = aniworldSeriesPath(liveCanonicalUrl)
+  const own = aniworldSeriesPath(stored)
+  if (!live || !own) return stored
+  if (own.origin === live.origin && own.slug === live.slug && (!own.legacy || live.legacy)) return stored
+  const suffix = new URL(stored).pathname.match(/(\/(?:staffel-\d+(?:\/episode-\d+)?|filme(?:\/film-\d+)?))\/?$/i)?.[1] ?? ''
+  const today = live.legacy
+    ? suffix
+    : suffix.replace(/^\/filme\/film-(\d+)$/i, '/staffel-0/episode-$1').replace(/^\/filme$/i, '/staffel-0')
+  return `${live.origin}${live.base}${today}`
+}
+
+const YMD = /^\d{4}-\d{2}-\d{2}$/
+const AIRING_KEYS = ['weekday', 'time', 'remind', 'from', 'until', 'returnDate', 'returnNote']
+
+/**
+ * Sendetag einer Serie, wie Sondra ihn auf dem Merklisten-Eintrag ablegt (0 = Montag … 6 = Sonntag).
+ * Seit Sondra 1.3.11 gehört der Zeitraum dazu: ab wann, bis wann, und wann es nach der Pause
+ * weitergeht. Der Tag darf dabei fehlen. Angaben einer noch neueren Sondra-App bleiben stehen.
+ */
 export function normalizeAiring(raw) {
   if (!raw || typeof raw !== 'object') return undefined
   const { weekday, time, remind } = raw
-  if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6) return undefined
+  const day = (value) => (typeof value === 'string' && YMD.test(value.trim()) ? value.trim() : undefined)
+  const hasWeekday = Number.isInteger(weekday) && weekday >= 0 && weekday <= 6
+  const from = day(raw.from)
+  const until = day(raw.until)
+  const returnDate = day(raw.returnDate)
+  if (!hasWeekday && !from && !until && !returnDate) return undefined
   const clock = typeof time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(time) ? time : undefined
+  const note = typeof raw.returnNote === 'string' && raw.returnNote.trim() ? raw.returnNote.trim().slice(0, 80) : undefined
   return {
-    weekday,
+    ...(hasWeekday ? { weekday } : {}),
     ...(clock ? { time: clock } : {}),
     ...(clock && Number.isInteger(remind) && remind >= 0 && remind <= 7 * 1440 ? { remind } : {}),
+    ...(from ? { from } : {}),
+    ...(until ? { until } : {}),
+    ...(returnDate ? { returnDate } : {}),
+    ...(note && (from || until || returnDate) ? { returnNote: note } : {}),
+    ...Object.fromEntries(Object.entries(raw).filter(([key, value]) => !AIRING_KEYS.includes(key) && value !== undefined)),
   }
 }
 
@@ -156,6 +234,26 @@ export function normalizeArchiveMark(raw) {
 }
 
 export const isArchivedInSondra = (item) => item?.archive?.state === 'in'
+
+/** In Sondra einzeln gesperrt („Diese Serie sperren“). Sondra AD reicht die Angabe unverändert durch. */
+export const isLocked = (item) => item?.locked === true || item?.extra?.locked === true
+
+export const LOCKED_NAME = 'Gesperrte Serie'
+
+/**
+ * Ersetzt die Namen gesperrter Serien in einem Text – für Meldungen und Listen, die auch andere sehen können.
+ * Ordner und Dateien schreiben manche Namen etwas anders; auch diese Schreibweisen zählen.
+ */
+export function maskLocked(text, items) {
+  const names = (items ?? [])
+    .filter(isLocked)
+    .map((item) => String(item.title ?? '').trim())
+    .filter((name) => name.length > 1)
+    .flatMap((name) => [name, seriesFolderName(name), localSeriesFolderName(name)])
+  let out = String(text ?? '')
+  for (const name of [...new Set(names)].sort((a, b) => b.length - a.length)) out = out.split(name).join(LOCKED_NAME)
+  return out
+}
 
 const uniqueSorted = (numbers) =>
   Array.from(new Set((Array.isArray(numbers) ? numbers : []).filter((n) => Number.isInteger(n) && n >= 1))).sort(
@@ -187,11 +285,13 @@ export function normalizeMerkItem(raw) {
             ...(Array.isArray(s.parts) ? { parts: s.parts } : {}),
           }
         })
-        .sort((a, b) => (a.number === 0 ? 1 : b.number === 0 ? -1 : a.number - b.number))
     : undefined
 
   const airing = normalizeAiring(raw?.airing)
   const archive = normalizeArchiveMark(raw?.archive)
+  const known = STATUSES.includes(raw?.status)
+  // Ein Status, den erst eine neuere Sondra-App kennt: hier wie „Am Schauen“, in der Datei bleibt er stehen.
+  const unknownStatus = known ? raw?.unknownStatus : raw?.status
 
   return {
     id: raw?.id || `merk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -206,7 +306,8 @@ export function normalizeMerkItem(raw) {
     audioPref: raw?.audioPref || 'high',
     autoTranscribe: Boolean(raw?.autoTranscribe),
     updatedAt: typeof raw?.updatedAt === 'number' ? raw.updatedAt : Date.now(),
-    status: raw?.status && STATUSES.includes(raw.status) ? raw.status : 'watching',
+    status: known ? raw.status : 'watching',
+    ...(typeof unknownStatus === 'string' && unknownStatus && !STATUSES.includes(unknownStatus) ? { unknownStatus: unknownStatus.slice(0, 40) } : {}),
     ...(typeof raw?.lastOpenedAt === 'number' ? { lastOpenedAt: raw.lastOpenedAt } : {}),
     ...(seasons ? { seasons } : {}),
     ...(raw?.cover ? { cover: raw.cover } : {}),
@@ -232,8 +333,10 @@ export function normalizeMerkItem(raw) {
 export function travelling(item) {
   const away = (holder) =>
     holder?.cover?.startsWith?.('data:') ? { ...holder, cover: LOCAL_PICTURE, coverFrame: undefined } : holder
+  const { unknownStatus, ...known } = item
   return {
-    ...away(item),
+    ...away(known),
+    ...(unknownStatus ? { status: unknownStatus } : {}),
     ...(item.seasons
       ? {
           seasons: item.seasons.map((s) => ({
@@ -245,12 +348,15 @@ export function travelling(item) {
   }
 }
 
+/**
+ * Eigene Bilder, die auf einem anderen Gerät liegen, kommen nur als Marke an. Liegt das Bild auch
+ * hier, wird es wieder eingesetzt; sonst bleibt die Marke stehen. Fehlte sie nach einer Änderung
+ * durch Sondra AD, würde das andere Gerät sein eigenes Titelbild verlieren.
+ */
 function withLocalPictures(item, local) {
   const back = (holder, mine) =>
-    holder?.cover === LOCAL_PICTURE
-      ? mine?.cover?.startsWith?.('data:')
-        ? { ...holder, cover: mine.cover, coverFrame: mine.coverFrame }
-        : { ...holder, cover: undefined, coverFrame: undefined }
+    holder?.cover === LOCAL_PICTURE && mine?.cover?.startsWith?.('data:')
+      ? { ...holder, cover: mine.cover, coverFrame: mine.coverFrame }
       : holder
   const localSeasons = local?.seasons ?? []
   return {
@@ -270,24 +376,70 @@ function withLocalPictures(item, local) {
 }
 
 const EXTRA_FIELDS = ['airing', 'archive', 'extra']
+/** Status, die Sondra AD bis 1.1.0 nicht kannte und beim Lesen zu „Am Schauen“ gemacht hat. */
+const NEWER_STATUSES = ['ongoing', 'hiatus', 'upcoming']
+/**
+ * Sondra AD ändert Zeitstempel nur um eine Winzigkeit (+1 je Prüfung). Liegen zwei Fassungen so nah
+ * beieinander, hat dazwischen niemand etwas von Hand geändert.
+ */
+const SAME_MOMENT = 1000
 
 /** Füllt Sendetag, Archiv-Markierung & Co. aus der anderen Seite auf, wo sie hier fehlen. */
 function withMissingExtras(item, other) {
   if (!EXTRA_FIELDS.some((field) => item[field] === undefined && other[field] !== undefined)) return item
   const next = { ...item }
-  // Feste Reihenfolge, damit gleiche Einträge auch gleich aussehen (`sharedKey`).
-  for (const field of EXTRA_FIELDS) {
-    const value = item[field] ?? other[field]
-    delete next[field]
-    if (value !== undefined) next[field] = value
-  }
+  for (const field of EXTRA_FIELDS) if (next[field] === undefined && other[field] !== undefined) next[field] = other[field]
   return next
 }
 
+/** Fehlt dem Sendetag nur, was ältere Versionen beim Lesen verworfen haben? */
+function lostAiring(mine, theirs) {
+  if (!mine || !theirs) return false
+  const plain = ({ weekday, time, remind }) => JSON.stringify([weekday ?? null, time ?? null, remind ?? null])
+  const more = (airing) => Object.keys(airing).some((key) => !['weekday', 'time', 'remind'].includes(key))
+  return more(theirs) && !more(mine) && plain(mine) === plain(theirs)
+}
+
+/** Setzt die Marke „eigenes Bild auf einem anderen Gerät“ wieder ein, wo sie hier fehlt. */
+function withPictureMarks(item, other) {
+  const own = (cover) => cover === LOCAL_PICTURE || Boolean(cover?.startsWith?.('data:'))
+  const mark = (holder, theirs) => (holder && !holder.cover && own(theirs?.cover) ? { ...holder, cover: LOCAL_PICTURE } : holder)
+  const marked = mark(item, other)
+  if (!Array.isArray(item.seasons) || !Array.isArray(other.seasons)) return marked
+  let changed = false
+  const seasons = item.seasons.map((season) => {
+    const theirs = other.seasons.find((entry) => entry.number === season.number)
+    let next = mark(season, theirs)
+    if (Array.isArray(season.parts) && Array.isArray(theirs?.parts)) {
+      const parts = season.parts.map((part, i) => mark(part, theirs.parts[i]))
+      if (parts.some((part, i) => part !== season.parts[i])) next = { ...next, parts }
+    }
+    if (next !== season) changed = true
+    return next
+  })
+  return changed ? { ...marked, seasons } : marked
+}
+
 /**
- * Pro Serie gewinnt die zuletzt geänderte Fassung. Bei gleichem Stand wird ergänzt, was
- * nur eine Seite hat: Ältere Sondra-AD-Versionen haben Sendetag und Archiv-Markierung
- * beim Speichern verworfen, ohne den Zeitstempel zu ändern. `fillOlder` ergänzt beim
+ * Holt aus der anderen Fassung zurück, was ältere Sondra-AD-Versionen beim Lesen verworfen haben:
+ * neue Status, Pausen und Zeiträume, Archiv-Markierung und die Marke für eigene Bilder.
+ */
+function withLostDetails(item, other) {
+  let next = withPictureMarks(withMissingExtras(item, other), other)
+  if (item.status === 'watching' && !item.unknownStatus) {
+    if (other.unknownStatus) next = { ...next, unknownStatus: other.unknownStatus }
+    else if (NEWER_STATUSES.includes(other.status)) next = { ...next, status: other.status }
+  }
+  if (lostAiring(item.airing, other.airing)) next = { ...next, airing: other.airing }
+  return next
+}
+
+const nameOf = (item) => String(item.title ?? '').trim().toLowerCase()
+
+/**
+ * Pro Serie gewinnt die zuletzt geänderte Fassung. Liegen beide praktisch im selben Moment, wird
+ * ergänzt, was nur eine Seite hat: Ältere Sondra-AD-Versionen haben Angaben beim Speichern
+ * verworfen, ohne dass jemand etwas geändert hätte. `fillOlder` ergänzt fehlende Angaben beim
  * ersten Abgleich nach dem Update auch dann, wenn hier bereits etwas geändert wurde.
  */
 export function mergeMerkliste(current, incoming, { fillOlder = false } = {}) {
@@ -296,24 +448,28 @@ export function mergeMerkliste(current, incoming, { fillOlder = false } = {}) {
   let updated = 0
   let same = 0
   let kept = 0
-  const nameOf = (item) => String(item.title ?? '').trim().toLowerCase()
   for (const entry of incoming) {
     const index = next.findIndex((item) => item.id === entry.id || nameOf(item) === nameOf(entry))
     if (index === -1) {
       next.push(entry)
       added += 1
-    } else if (entry.updatedAt > next[index].updatedAt) {
-      next[index] = { ...entry, id: next[index].id }
+      continue
+    }
+    const mine = next[index]
+    const near = Math.abs(entry.updatedAt - mine.updatedAt) < SAME_MOMENT
+    if (entry.updatedAt > mine.updatedAt) {
+      next[index] = { ...(near ? withLostDetails(entry, mine) : entry), id: mine.id }
       updated += 1
-    } else if (entry.updatedAt === next[index].updatedAt) {
-      const own = withMissingExtras(next[index], entry)
+    } else if (entry.updatedAt === mine.updatedAt) {
+      const own = withLostDetails(mine, entry)
       const online = entry.onlineAvailable
       // Prüfungen ändern den Zeitstempel nicht: die jüngere gilt, sonst schreiben sich zwei Geräte ewig gegenseitig um.
       next[index] =
         (online?.checkedAt ?? 0) > (own.onlineAvailable?.checkedAt ?? 0) ? { ...own, onlineAvailable: online } : own
       same += 1
     } else {
-      if (fillOlder) next[index] = withMissingExtras(next[index], entry)
+      if (near) next[index] = withLostDetails(mine, entry)
+      else if (fillOlder) next[index] = withMissingExtras(mine, entry)
       kept += 1
     }
   }
@@ -326,10 +482,16 @@ export function mergeShared(current, currentRemoved, remote, options = {}) {
     if (typeof at === 'number' && !(removed[id] >= at)) removed[id] = at
   }
   const gone = (item) => removed[item.id] !== undefined && removed[item.id] >= item.updatedAt
-  const merged = mergeMerkliste(current, (remote.items ?? []).filter((item) => !gone(item)), options)
+  const arriving = (remote.items ?? []).filter((item) => !gone(item))
+  const merged = mergeMerkliste(current, arriving, options)
+  // Die Reihenfolge gehört Sondra: Was hier neu ist, steht wie dort zuoberst, der Rest wie in der Datei.
+  const place = new Map(arriving.flatMap((item, index) => [[nameOf(item), index], [item.id, index]]))
   const items = merged.items
     .filter((item) => !gone(item))
     .map((item) => withLocalPictures(item, current.find((entry) => entry.id === item.id)))
+    .map((item, index) => ({ item, index, at: place.get(item.id) ?? place.get(nameOf(item)) ?? -1 }))
+    .sort((a, b) => a.at - b.at || a.index - b.index)
+    .map(({ item }) => item)
   for (const item of items) if (removed[item.id] !== undefined) delete removed[item.id]
   return { items, removed, added: merged.added, updated: merged.updated }
 }
@@ -343,8 +505,25 @@ export function mergeAppState(local = {}, remote = {}) {
   return next
 }
 
+/**
+ * Entscheidet, ob die Datei neu geschrieben werden muss. Was sich zwischen zwei einigen Geräten
+ * unterscheidet, zählt nicht: die Reihenfolge der Einträge und Felder und die Marke für Bilder,
+ * die auf dem anderen Gerät liegen. Sonst schreiben sich Geräte in jeder Runde gegenseitig um.
+ */
 export function sharedKey(list, removed) {
-  return JSON.stringify({ items: list.map(travelling), removed })
+  const plain = (value) => {
+    if (Array.isArray(value)) return value.map(plain)
+    if (!value || typeof value !== 'object') return value
+    return Object.fromEntries(
+      Object.keys(value)
+        .filter((key) => value[key] !== undefined && value[key] !== LOCAL_PICTURE)
+        .sort()
+        .map((key) => [key, plain(value[key])]),
+    )
+  }
+  const id = (item) => String(item?.id ?? '')
+  const items = list.map(travelling).sort((a, b) => (id(a) < id(b) ? -1 : id(a) > id(b) ? 1 : 0))
+  return JSON.stringify({ items: items.map(plain), removed: plain(removed ?? {}) })
 }
 
 export function sharedSqliteBytes(list, removed, appState = {}, otherTables = []) {
@@ -381,6 +560,46 @@ export function readSharedMerkliste(input) {
   } catch {
     return null
   }
+}
+
+/** Eine Staffel, die jetzt bis Folge `to` reicht. Ist sie in Teile geteilt, wächst der letzte. */
+function extendSeason(season, to) {
+  if (season.episodes !== null && season.episodes >= to) return season
+  if (!Array.isArray(season.parts) || season.parts.length < 2) return { ...season, episodes: to }
+  const last = season.parts.length - 1
+  const before = season.parts.slice(0, last).reduce((sum, part) => sum + (part.episodes ?? 0), 0)
+  const parts = season.parts.map((part, i) =>
+    i === last ? { ...part, episodes: Math.max(1, to - before) } : { ...part, episodes: part.episodes ?? 1 },
+  )
+  return { ...season, parts, episodes: parts.reduce((sum, part) => sum + part.episodes, 0) }
+}
+
+/**
+ * Nimmt auf, was es online gibt: fehlende Staffeln an ihrer Stelle (Filme zuletzt), mehr Folgen in
+ * den vorhandenen. Weniger wird es nie, Titel, Bilder und Teile bleiben. Eine Serie, die bisher nur
+ * eine Folge als Stand kennt, behält ihn: Alles davor gilt wie in Sondra als gesehen.
+ */
+export function mergeOnlineSeasons(item, online) {
+  const seasons = item?.seasons?.length
+    ? [...item.seasons]
+    : item?.episode > 1
+      ? [{ number: item.season, episodes: null, watched: Array.from({ length: item.episode - 1 }, (_, i) => i + 1) }]
+      : []
+  let changed = false
+  for (const { number, episodes } of online ?? []) {
+    if (!Number.isInteger(number) || number < 0 || !(episodes > 0)) continue
+    const at = seasons.findIndex((season) => season.number === number)
+    if (at !== -1) {
+      const grown = extendSeason(seasons[at], episodes)
+      if (grown === seasons[at]) continue
+      seasons[at] = grown
+    } else {
+      const place = number === 0 ? -1 : seasons.findIndex((season) => season.number === 0 || season.number > number)
+      seasons.splice(place === -1 ? seasons.length : place, 0, { number, episodes, watched: [] })
+    }
+    changed = true
+  }
+  return { seasons, changed }
 }
 
 export function isEpisodeWatched(item, seasonNum, episodeNum) {

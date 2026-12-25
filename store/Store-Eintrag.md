@@ -30,13 +30,13 @@ FERTIG SORTIERT IN GOOGLE DRIVE
 Jede Folge wird in den bestehenden Serienordner einsortiert und mit Serie, Staffel und Folge gekennzeichnet. Große Dateien werden in Abschnitten hochgeladen und setzen nach einem Verbindungsabbruch genau dort fort, wo sie stehen geblieben sind.
 
 KALENDER WIE IN SONDRA STUDIO
-Die Woche auf einen Blick: Sendetage Ihrer Serien und eigene Termine mit Uhrzeit, Wiederholung, Notiz und Erinnerung. Erinnerungen kommen als Windows-Meldung und auf Wunsch aufs Handy – auch bei geschlossenem Fenster.
+Die Woche auf einen Blick: Sendetage Ihrer Serien, eingebundene Release-Kalender und eigene Termine mit Uhrzeit, Wiederholung, Notiz und Erinnerung. Sondra Studio AD sieht genau zur Erscheinungszeit nach und zeigt zu jeder Folge, ob sie lädt oder schon da ist. Erinnerungen kommen als Windows-Meldung und auf Wunsch aufs Handy – auch bei geschlossenem Fenster.
 
 IMMER ABSPIELBARE DATEIEN
 Jede geladene Folge wird vor dem Hochladen geprüft und bei Bedarf verlustfrei in ein normales MP4 umgepackt, damit sie in Google Drive, im Browser und in jedem Player sofort startet.
 
 WARTESCHLANGE MIT WIEDERHOLUNGEN
-Laufende Downloads und Uploads mit Fortschritt, Geschwindigkeit und Restzeit. Fehlgeschlagene Aufträge werden mit wachsendem Abstand erneut versucht und bei zurückkehrender Internetverbindung sofort fortgesetzt.
+Laufende Downloads und Uploads mit Fortschritt, Geschwindigkeit und Restzeit, auch im Symbol der Taskleiste. Dateien kommen in mehreren Teilen gleichzeitig. Fehlgeschlagene Aufträge werden mit wachsendem Abstand erneut versucht und bei zurückkehrender Internetverbindung sofort fortgesetzt.
 
 SPEICHER IM GRIFF
 Grenzwerte für Google Drive und die lokale Festplatte, automatisches Löschen bereits gesehener Folgen und ein Archiv für lange nicht genutzte Serien – ungesehene Folgen bleiben immer geschützt.
@@ -54,11 +54,12 @@ Kein eigenes Konto, keine Werbung, kein Abo. Ihre Google-Anmeldung wird verschl�
 
 ```
 Laufende Produktpflege, neue Funktionen und Stabilitätsoptimierungen:
-- Gleiche Farben wie Sondra Studio, mit eigenem Zeichen in Bernstein: So unterscheiden Sie beide Apps auf einen Blick.
-- Ein Kalender für beide Apps: Termine und Sendetage gleichen sich über Google Drive ab. In Sondra Studio archivierte Serien werden nicht mehr automatisch geladen.
-- Neue Gestaltung mit neu geordneten Einstellungen, voller Fensterbreite, Schnellsuche (Strg+K) und Festtagen.
-- Schnellerer Abgleich, und alle Angaben aus Sondra Studio bleiben in der gemeinsamen Merkliste erhalten.
-- Allgemeine Fehlerbehebungen und optimierte Ressourcennutzung.
+- Release-Kalender: Binden Sie den Sendeplan einer Seite oder eine .ics-Adresse ein. Sondra Studio AD sieht dann genau zur Erscheinungszeit nach.
+- Im Kalender und auf der Übersicht steht zu jeder Folge, ob sie lädt, wartet oder schon da ist.
+- Neue Stände „Laufend“, „Hiatus“ und „Angekündigt“ mit Zeitraum, Pause und Rückkehr, wie in Sondra Studio.
+- Schnellere Downloads in mehreren Teilen gleichzeitig und ein Tempolimit für alle zusammen.
+- Fortschritt im Symbol der Taskleiste, eine Rückfrage vor dem Beenden während eines Downloads, und das Fenster merkt sich Größe und Platz.
+- Aufgeräumte Oberfläche, gestochen scharfe Symbole und viele Fehlerbehebungen.
 (Detaillierte Einblicke zu jeder Aktualisierung finden Sie jederzeit direkt in der App unter „Was ist neu“.)
 ```
 
@@ -72,7 +73,7 @@ Gemeinsame Merkliste mit Sondra Studio über Google Drive
 Fertig sortierte Ablage in „Sondra/Serien/<Titel>/Staffel <n>“
 Erkennung neuer Staffeln und Episoden, auch bei abgeschlossenen Serien
 Wochenkalender mit Sendetagen und eigenen Terminen wie in Sondra Studio
-Erinnerungen als Windows-Meldung und aufs Handy, auch bei geschlossenem Fenster
+Eingebundene Release-Kalender und Prüfung genau zur Erscheinungszeit
 Regeln pro Serie und Staffel für Sprache, Qualität und Vorausladen
 Warteschlange mit Fortschritt, Geschwindigkeit, Restzeit und Abbrechen
 Automatische Wiederholung fehlgeschlagener Downloads mit wachsendem Abstand
@@ -83,7 +84,7 @@ Automatisches Löschen gesehener Folgen, ungesehene bleiben geschützt
 Archiv für lange nicht genutzte Serien mit Wiederherstellung per Klick
 Download-Zeitfenster und Bandbreitenbegrenzung (Nachtmodus)
 Geplantes Herunterfahren nach der Warteschlange mit Countdown
-Meldungen über Telegram, ntfy, Pushover und Discord
+Erinnerungen und Meldungen in Windows und aufs Handy (Telegram, ntfy, Pushover, Discord)
 Start mit Windows, Betrieb im Infobereich und Standby-Schutz
 Verschlüsselte Geräte-Kopplung für Laptop und Heimserver ohne Browser
 Dunkles Studio-Design („Waldschwarz“) passend zu Sondra Studio

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { apiCall, useAppStore } from '../../state/appStore'
 import { episodeLabel, formatBytes } from '../../lib/format'
+import { concealText } from '../../lib/locked'
 import type { InactivityAction } from '../../types'
 import { PanelHead } from '../PageHead'
 import { Button, Card, Field, Notice, SectionHead, Select, Stat, TextInput, Toggle } from '../ui/primitives'
@@ -141,17 +142,14 @@ export function StorageArchivePanel() {
   const handleRestore = async (key: string) => {
     const rec = episodeIndex.archived[key]
     if (!rec) return
-    const series = merkItems.find((m) => m.id === rec.seriesId)
     setBusyAction(`restore-${key}`)
     try {
       await apiCall('archive/restore', {
         body: {
           driveFileId: rec.driveFileId || null,
-          localArchivePath: rec.localArchivePath || null,
           seriesId: rec.seriesId,
           season: rec.season,
           episode: rec.episode,
-          seriesTitle: series?.title || 'Serie',
         },
       })
       await refreshStorage()
@@ -237,11 +235,7 @@ export function StorageArchivePanel() {
           <Stat
             label="Freier Speicherplatz lokal"
             value={storage?.local?.totalBytes ? formatBytes(storage.local.freeBytes) : '—'}
-            note={
-              storage?.local?.totalBytes
-                ? `von ${formatBytes(storage.local.totalBytes)} (${storage.local.path})`
-                : config.localDir
-            }
+            note={storage?.local?.totalBytes ? `von ${formatBytes(storage.local.totalBytes)} · ${config.localDir}` : config.localDir}
             emphasis
           />
           <Stat
@@ -255,7 +249,7 @@ export function StorageArchivePanel() {
             note={`${storage?.local?.archiveFiles || 0} ausgelagerte Dateien`}
           />
           <Stat
-            label="Temporärer Staging-Ordner"
+            label="Temporärer Arbeitsordner"
             value={formatBytes(storage?.local?.tempBytes || 0)}
             note="wird nach jedem Upload automatisch bereinigt"
           />
@@ -392,7 +386,7 @@ export function StorageArchivePanel() {
                 {cleanupPreview.candidates.map((c) => (
                   <li key={c.id} className="flex items-baseline justify-between gap-[12px] border-t border-line py-[6px] text-small">
                     <span className="truncate text-prose">
-                      {c.name} <span className="text-muted">({c.reason})</span>
+                      {concealText(c.name)} <span className="text-muted">({c.reason})</span>
                     </span>
                     <span className="value shrink-0 text-ink">{formatBytes(c.sizeBytes)}</span>
                   </li>
@@ -497,7 +491,7 @@ export function StorageArchivePanel() {
                 {archivePreview.planned.map((p) => (
                   <li key={p.id} className="flex items-baseline justify-between gap-[12px] border-t border-line py-[6px] text-small">
                     <span className="truncate text-prose">
-                      {p.name} <span className="text-muted">(seit {p.inactiveDays} Tagen ungenutzt)</span>
+                      {concealText(p.name)} <span className="text-muted">(seit {p.inactiveDays} Tagen ungenutzt)</span>
                     </span>
                     <span className="value shrink-0 text-ink">{formatBytes(p.sizeBytes)}</span>
                   </li>

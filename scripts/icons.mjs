@@ -1,4 +1,6 @@
 // App-Symbole aus dem Zeichen in desktop/trayIcon.mjs. Aufruf im Repo-Ordner: node scripts/icons.mjs
+// Sieht das Logo danach anders aus, das „?2“ hinter den Symbolen in index.html, public/*.html und
+// public/manifest.webmanifest hochzählen: Browser und installierte Web-Apps holen es nur unter einer neuen Adresse.
 import fs from 'node:fs'
 import { drawMark, encodePng } from '../desktop/trayIcon.mjs'
 

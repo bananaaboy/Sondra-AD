@@ -9,6 +9,7 @@ import { chromium } from 'playwright-core'
 process.env.SONDRA_TEST_ALLOW_LOCAL = '1'
 
 import { createEngineServer } from '../../engine/httpServer.mjs'
+import { todayYmd } from '../../shared/calendarRules.mjs'
 
 function startE2EMockServer() {
   const driveFiles = new Map()
@@ -190,6 +191,19 @@ function startE2EMockServer() {
       return
     }
 
+    if (u.pathname === '/animekalender') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<h1>Kalender</h1>')
+      return
+    }
+
+    if (u.pathname === '/api/calendar') {
+      const entry = (title, slug) => ({ title, url: `/anime/${slug}/staffel-1/episode-2`, season: 1, episode: 2, time: '23:59', language_id: 3 })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ [todayYmd()]: [entry('Dandadan', 'dandadan'), entry('Fremde Serie', 'fremde-serie')] }))
+      return
+    }
+
     res.writeHead(404)
     res.end()
   })
@@ -259,7 +273,7 @@ async function runE2E() {
     await page.click('dialog button:has-text("Speichern & prüfen")')
 
     await page.waitForFunction(
-      () => document.body.innerText.includes('Dandadan') && document.body.innerText.includes('1 in Drive'),
+      () => document.body.innerText.includes('Dandadan') && document.body.innerText.includes('1 geladen'),
       null,
       { timeout: 15_000 },
     )
@@ -347,6 +361,49 @@ async function runE2E() {
     await page.waitForSelector('text=Auto-Download an', { state: 'attached' }).catch(() => {})
     assert.equal(engine.store.getMerkItems()[0].archive.state, 'out')
 
+    // Release-Kalender: einbinden, nur die Merkliste zeigen, dann alle; eine fremde Serie auf die Merkliste setzen.
+    await page.click('[data-tab][data-panel="kalender"]')
+    await page.click('[data-page-head] button:has-text("Release")')
+    await page.fill('dialog input[placeholder*="animekalender"]', `${mock.baseUrl}/animekalender`)
+    await page.click('dialog button:text-is("Laden")')
+    await page.waitForSelector('text=2 Einträge aus 2 Serien gefunden, 1 davon auf Ihrer Merkliste.')
+    await page.click('dialog button:has-text("In den Kalender übernehmen")')
+    await page.waitForSelector('[data-calendar-entry="release"]:has-text("S01E02")')
+    assert.equal(await page.locator('[data-calendar-entry="release"]').count(), 1)
+    await page.click('[data-tab][data-panel="uebersicht"]')
+    await page.waitForSelector('[data-upcoming] li:has-text("Dandadan"):has-text("S01E02")')
+    await page.click('[data-tab][data-panel="kalender"]')
+    await page.click('[data-release-feeds] button:has-text("AniWorld")')
+    await page.click('dialog button[role="radio"]:text-is("Alle")')
+    await page.click('dialog button:has-text("Änderungen speichern")')
+    await page.click('[data-calendar-entry="release"]:has-text("Fremde Serie")')
+    await page.click('dialog button:has-text("Auf die Merkliste")')
+    // Die Testadresse ist keine von AniWorld: Dann öffnet sich das Formular, der Name steht schon da.
+    await page.waitForSelector('dialog[open]:has-text("Serie auf die Merkliste setzen")')
+    assert.equal(await page.inputValue('dialog input[placeholder*="Frieren"]'), 'Fremde Serie')
+    await page.selectOption('dialog label:has-text("Status") select', 'hiatus')
+    await page.click('dialog button:has-text("Speichern & prüfen")')
+    // Filterknöpfe gibt es nur für Status, die vorkommen.
+    await page.click('main button[aria-pressed]:has-text("Hiatus")')
+    assert.equal(await page.locator('main button[aria-pressed]:has-text("Pausiert")').count(), 0)
+    await page.waitForFunction(() => !document.querySelector('main').innerText.includes('Dandadan'))
+    assert.equal(engine.store.getMerkItems().find((item) => item.title === 'Fremde Serie')?.status, 'hiatus')
+
+    // Gesperrte Serie: Ihr Name steht nirgends, bis man sie einblendet.
+    const lock = (locked) =>
+      engine.store.saveMerkliste(engine.store.getMerkItems().map((item) => (item.title === 'Dandadan' ? { ...item, extra: { ...item.extra, locked } } : item)))
+    lock(true)
+    await page.waitForSelector('[data-locked-series]')
+    for (const panel of ['uebersicht', 'kalender', 'warteschlange', 'speicher', 'protokoll', 'merkliste']) {
+      await page.click(`[data-tab][data-panel="${panel}"]`)
+      await page.waitForTimeout(150)
+      assert.equal(/dandadan/i.test(await page.evaluate(() => document.body.innerHTML)), false, panel)
+    }
+    await page.click('[data-locked-series] button:has-text("Einblenden")')
+    await page.waitForSelector('li:has-text("Dandadan"):has-text("Gesperrt")')
+    lock(false)
+    await page.waitForSelector('[data-locked-series]', { state: 'detached' })
+
     // Schnellsuche: Strg+K, tippen, Eingabetaste.
     await page.keyboard.press('Control+k')
     await page.waitForSelector('[data-command-palette][open]')
@@ -387,11 +444,91 @@ async function runE2E() {
 
     await page.click('footer button:has-text("Was ist neu in")')
     await page.waitForSelector('dialog:has-text("Was ist neu")')
-    await page.waitForSelector(`dialog [data-release="${JSON.parse(fs.readFileSync('package.json', 'utf8')).version}"]`)
+    const { version } = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+    await page.waitForSelector(`dialog [data-release="${version}"]`)
     await page.keyboard.press('Escape')
 
     await page.click('header button[aria-label^="Erscheinungsbild"]')
     await page.waitForTimeout(200)
+
+    // Die Windows-App, mit nachgebauter Brücke: Updates melden sich nur, wenn es etwas zu tun gibt, und in jeder Fensterbreite.
+    const appPage = await browser.newPage({ viewport: { width: 1366, height: 700 } })
+    appPage.on('pageerror', (err) => pageErrors.push(err.message))
+    await appPage.addInitScript(() => {
+      let state = { status: 'current', version: '1.0.0', channel: 'setup' }
+      let tell = () => {}
+      window.fakeUpdate = (next, quietly) => {
+        state = { version: '1.0.0', channel: 'setup', ...next }
+        if (!quietly) tell(state)
+      }
+      window.sondraAd = {
+        isDesktopApp: true,
+        updateState: async () => state,
+        checkForUpdates: async () => {
+          state = { ...state, status: 'checking' }
+          setTimeout(() => window.fakeUpdate({ status: 'current' }), 400)
+          return state
+        },
+        installUpdate: async () => (window.installAsked = true),
+        onUpdate: (listener) => {
+          tell = listener
+          return () => {}
+        },
+      }
+    })
+    await appPage.goto(engine.url, { waitUntil: 'networkidle' })
+    const chip = appPage.locator('header [data-version-chip]')
+    assert.equal(await chip.innerText(), 'v1.0.0')
+    assert.equal(await appPage.locator('header [data-update]').count(), 0)
+    await chip.click()
+    await appPage.waitForSelector('header [data-version-chip] :text-is("Suche Updates …")')
+    await appPage.waitForSelector('header [data-version-chip] :text-is("v1.0.0 ist aktuell")')
+    for (const width of [1366, 1000, 768, 640, 430, 360]) {
+      await appPage.setViewportSize({ width, height: 700 })
+      for (const next of [{ status: 'current' }, { status: 'downloading', next: '1.0.1', percent: 100 }, { status: 'error', message: 'Kein Netz' }, { status: 'ready', next: '1.0.1' }, { status: 'ready', next: '1.0.1', waiting: true }]) {
+        await appPage.evaluate((state) => window.fakeUpdate(state), next)
+        await appPage.waitForFunction((status) => (document.querySelector('header [data-update]')?.dataset.update ?? 'current') === status, next.status)
+        const row = await appPage.evaluate(() => {
+          const line = document.querySelector('header .shell')
+          return { over: line.scrollWidth - line.clientWidth, height: line.getBoundingClientRect().height }
+        })
+        assert.ok(row.over <= 0 && row.height < 56, `Kopf bei ${width} px mit ${JSON.stringify(next)}: ${JSON.stringify(row)}`)
+      }
+    }
+    await appPage.setViewportSize({ width: 1366, height: 700 })
+    await appPage.waitForSelector('header [data-update]:has-text("1.0.1 folgt nach dem Download")')
+    // Geht die Meldung „fertig geladen“ verloren, fragt die Seite selbst nach.
+    await appPage.evaluate(() => window.fakeUpdate({ status: 'downloading', next: '1.0.1', percent: 100 }))
+    await appPage.evaluate(() => window.fakeUpdate({ status: 'ready', next: '1.0.1' }, true))
+    await appPage.click('header button:has-text("Auf 1.0.1 aktualisieren")')
+    await appPage.waitForFunction(() => window.installAsked === true)
+    await appPage.close()
+
+    // Nach einem Update steht einmal, was neu ist – lesbar neben dem Schmuck der Festtage.
+    const newsPage = await browser.newPage({ viewport: { width: 1366, height: 700 } })
+    newsPage.on('pageerror', (err) => pageErrors.push(err.message))
+    await newsPage.addInitScript(() => {
+      if (localStorage.getItem('sondra-ad:gesehene-version')) return
+      localStorage.setItem('sondra-ad:gesehene-version', '0.9.0')
+      localStorage.setItem('sondra:festtage', JSON.stringify({ halloween: 'always' }))
+    })
+    await newsPage.goto(engine.url, { waitUntil: 'networkidle' })
+    for (const width of [1366, 768, 390, 344]) {
+      await newsPage.setViewportSize({ width, height: 700 })
+      const news = await newsPage.evaluate(() => {
+        const line = [...document.querySelectorAll('[role="status"]')].find((el) => el.textContent.startsWith('Neu in'))
+        const parts = [...line.children].map((el) => el.getBoundingClientRect()).filter((box) => box.width > 0)
+        const decor = [...document.querySelectorAll('[data-fest-decor]')].map((el) => el.getBoundingClientRect())
+        const covered = decor.some((d) => parts.some((b) => b.left < d.right && b.right > d.left && b.top < d.bottom && b.bottom > d.top))
+        return { decor: decor.length, covered, over: line.scrollWidth - line.clientWidth }
+      })
+      assert.ok(news.decor > 0 && !news.covered && news.over <= 0, `„Neu in“ bei ${width} px: ${JSON.stringify(news)}`)
+    }
+    await newsPage.click('[role="status"] button:has-text("Ansehen")')
+    await newsPage.waitForSelector(`dialog [data-release="${version}"]`)
+    await newsPage.reload({ waitUntil: 'networkidle' })
+    assert.equal(await newsPage.locator('[role="status"]:has-text("Neu in")').count(), 0)
+    await newsPage.close()
 
     const webPage = await browser.newPage({ viewport: { width: 1366, height: 860 } })
     webPage.on('pageerror', (err) => pageErrors.push(err.message))

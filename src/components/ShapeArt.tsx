@@ -53,12 +53,18 @@ export function ShapeMark({ shape, tint = 'bg-panel-mid', className = 'size-[14p
   )
 }
 
-/** Each state of a series has its shape, the same in the Merkliste and in „Lesen“. */
+/** Each state of a series has its shape, the same on the Merkliste, in the Kalender and in Sondra. */
 export function stateShape(state: string): ShapeName {
   switch (state) {
     case 'watching':
     case 'reading':
       return 'cookie9'
+    case 'ongoing':
+      return 'burst'
+    case 'hiatus':
+      return 'cookie5'
+    case 'upcoming':
+      return 'cookie7'
     case 'later':
       return 'squircle'
     case 'paused':

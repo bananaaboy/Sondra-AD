@@ -21,8 +21,30 @@ export const BARS = [
   [9, 23.35, 13.99],
 ]
 export const AMBER_FROM = 3
-const RADIUS = 1.65
+const BAR = 3.3
+const PITCH = 4.5
 const SAMPLES = 4
+
+/**
+ * Die Balken in Pixeln. In kleinen Bildern liegen sie auf ganzen Pixeln, mit mindestens einem Pixel Luft: Sonst wird
+ * aus fünf Balken im Infobereich und auf der Taskleiste ein grauer Fleck.
+ */
+function barsIn(width, height, unit) {
+  const left = (width - 32 * unit) / 2
+  if (Math.min(width, height) > 48) {
+    const top = (height - 32 * unit) / 2
+    return BARS.map(([x, y, w]) => ({ left: left + x * unit, right: left + (x + w) * unit, top: top + y * unit, radius: (BAR * unit) / 2 }))
+  }
+  const thick = Math.max(1, Math.round(BAR * unit))
+  const pitch = Math.max(thick + 1, Math.round(PITCH * unit))
+  const top = Math.round((height - (BARS.length - 1) * pitch - thick) / 2)
+  return BARS.map(([x, , w], index) => ({
+    left: Math.round(left + x * unit),
+    right: Math.round(left + (x + w) * unit),
+    top: top + index * pitch,
+    radius: thick / 2,
+  }))
+}
 
 /**
  * Zeichnet das Zeichen auf eine Fläche. `share` ist der Anteil der kürzeren Seite, `corner` die Rundung der Kachel im
@@ -31,9 +53,7 @@ const SAMPLES = 4
 export function drawMark(width, height, share, { corner = 0, active = true } = {}) {
   const tile = active ? TILE : PAUSED_TILE
   const pixels = Buffer.alloc(width * height * 4)
-  const unit = (Math.min(width, height) * share) / 32
-  const left = (width - 32 * unit) / 2
-  const top = (height - 32 * unit) / 2
+  const bars = barsIn(width, height, (Math.min(width, height) * share) / 32)
   const cornerPx = (corner / 32) * Math.min(width, height)
   const inTile = (x, y) => {
     if (!cornerPx) return true
@@ -41,10 +61,10 @@ export function drawMark(width, height, share, { corner = 0, active = true } = {
     const cy = Math.max(cornerPx, Math.min(height - cornerPx, y))
     return (x - cx) ** 2 + (y - cy) ** 2 <= cornerPx * cornerPx
   }
-  const barAt = (u, v) =>
-    BARS.findIndex(([x, y, w]) => {
-      const cx = Math.max(x + RADIUS, Math.min(x + w - RADIUS, u))
-      return (u - cx) ** 2 + (v - (y + RADIUS)) ** 2 <= RADIUS * RADIUS
+  const barAt = (x, y) =>
+    bars.findIndex(({ left, right, top, radius }) => {
+      const cx = Math.max(left + radius, Math.min(right - radius, x))
+      return (x - cx) ** 2 + (y - (top + radius)) ** 2 <= radius * radius
     })
   for (let py = 0; py < height; py += 1) {
     for (let px = 0; px < width; px += 1) {
@@ -56,7 +76,7 @@ export function drawMark(width, height, share, { corner = 0, active = true } = {
           const y = py + (sy + 0.5) / SAMPLES
           if (!inTile(x, y)) continue
           covered += 1
-          const bar = barAt((x - left) / unit, (y - top) / unit)
+          const bar = barAt(x, y)
           const colour = bar < 0 ? tile : !active ? PAUSED_BAR : bar >= AMBER_FROM ? AMBER : WHITE
           for (let c = 0; c < 3; c += 1) sum[c] += colour[c]
         }
@@ -110,9 +130,12 @@ export function encodePng({ width, height, pixels }) {
 
 const trayIcons = new Map()
 
+/** Das App-Symbol in einer Größe. Klein braucht das Zeichen mehr von der Kachel. */
+export const drawLogo = (size, active = true) => drawMark(size, size, size <= 32 ? 0.88 : 0.78, { corner: 7, active })
+
 /** Das Symbol im Infobereich; pausiert ist es grau und ohne Bernstein. */
 export function buildTrayIconPng(size = 32, active = true) {
   const key = `${size}:${active}`
-  if (!trayIcons.has(key)) trayIcons.set(key, encodePng(drawMark(size, size, 0.88, { corner: 7, active })))
+  if (!trayIcons.has(key)) trayIcons.set(key, encodePng(drawLogo(size, active)))
   return trayIcons.get(key)
 }

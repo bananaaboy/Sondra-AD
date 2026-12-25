@@ -31,7 +31,7 @@ export const PANELS: PanelMeta[] = [
   {
     id: 'kalender',
     label: 'Kalender',
-    summary: 'Die Woche auf einen Blick: Sendetage Ihrer Serien und eigene Termine mit Erinnerung',
+    summary: 'Die Woche auf einen Blick: neue Folgen, Sendetage und eigene Termine mit Erinnerung',
     shapes: ['squircle', 'cookie7', 'gem'],
     glyph: (
       <>

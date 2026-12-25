@@ -1,7 +1,7 @@
 {
   "name": "sondra-ad",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.1.1",
   "license": "MIT",
   "type": "module",
   "description": "Sondra AD — Automatischer Hintergrund-Downloader für die Sondra-Merkliste.",
@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "start": "node desktop/headless.mjs",
     "typecheck": "tsc -b --noEmit",
-    "verify": "esbuild scripts/verify-all.mts --bundle --platform=node --format=esm --packages=external --log-level=warning --outfile=node_modules/.verify-all.mjs && node node_modules/.verify-all.mjs",
+    "verify": "node scripts/verify-extractors.mjs && esbuild scripts/verify-all.mts --bundle --platform=node --format=esm --packages=external --log-level=warning --outfile=node_modules/.verify-all.mjs && node node_modules/.verify-all.mjs",
     "verify:e2e": "node scripts/e2e/run.mjs",
     "build:desktop": "npm run build && node scripts/build-desktop.mjs"
   },

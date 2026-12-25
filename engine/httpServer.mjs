@@ -8,9 +8,11 @@ import { createMediaTools } from './mediaTools.mjs'
 import { createDownloaderWorker } from './downloaderWorker.mjs'
 import { createScheduler } from './scheduler.mjs'
 import { createCalendarStore } from './calendar.mjs'
+import { createReleaseCalendar } from './releaseCalendar.mjs'
 import { createSharedFiles } from './sharedFiles.mjs'
 import { dispatchPushNotifications } from './pushNotify.mjs'
 import { testWebdavConnection } from './webdavClient.mjs'
+import { normalizeMerkItem } from '../shared/merklisteMerge.mjs'
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -119,6 +121,7 @@ export async function createEngineServer({
     onNotify,
   })
   const calendarStore = createCalendarStore({ dataDir, store })
+  const releases = createReleaseCalendar({ dataDir, store, calendarStore })
   const sharedFiles = createSharedFiles({ store, driveAuth, driveService, calendarStore })
   // Nach jedem Abgleich ist bekannt, welche Sendetage Sondra schon hat – dann ziehen alte Einträge um.
   driveService.onMerklisteSynced(() => {
@@ -133,6 +136,7 @@ export async function createEngineServer({
     mediaTools,
     worker,
     calendarStore,
+    releases,
     sharedFiles,
     onNotify,
     ...(onPowerAction ? { onPowerAction } : {}),
@@ -221,7 +225,33 @@ export async function createEngineServer({
             episodeIndex: store.getEpisodeIndex(),
             logs: store.getLogs(400),
             calendar: calendarStore.snapshot(),
+            releases: releases.snapshot(),
           })
+        }
+
+        if (route === 'releases' && req.method === 'GET') {
+          return sendJson(res, 200, { ok: true, releases: releases.snapshot() })
+        }
+
+        if (route === 'releases/preview' && req.method === 'POST') {
+          const preview = await releases.preview(body.url)
+          return sendJson(res, 200, { ok: true, preview })
+        }
+
+        if (route === 'releases/save' && req.method === 'POST') {
+          const feed = releases.saveFeed(body.feed || {})
+          if (!feed) return sendJson(res, 400, { ok: false, error: 'Der Kalender konnte nicht hinzugefügt werden.' })
+          return sendJson(res, 200, { ok: true, feed, releases: releases.snapshot() })
+        }
+
+        if (route === 'releases/delete' && req.method === 'POST') {
+          releases.deleteFeed(String(body.id || ''))
+          return sendJson(res, 200, { ok: true, releases: releases.snapshot() })
+        }
+
+        if (route === 'releases/refresh' && req.method === 'POST') {
+          await releases.refresh()
+          return sendJson(res, 200, { ok: true, releases: releases.snapshot() })
         }
 
         if (route === 'calendar' && req.method === 'GET') {
@@ -319,6 +349,7 @@ export async function createEngineServer({
             reason: 'manual',
             seriesId: body.seriesId || null,
           })
+          if (result.busy) return sendJson(res, 409, { ok: false, error: 'Es läuft schon eine Prüfung. Neue Folgen erscheinen gleich in der Warteschlange.' })
           return sendJson(res, 200, {
             ...result,
             merkItems: store.getMerkItems(),
@@ -340,17 +371,16 @@ export async function createEngineServer({
         }
 
         if (route === 'merkliste/upsert' && req.method === 'POST') {
-          const { normalizeMerkItem } = await import('../shared/merklisteMerge.mjs')
           const current = store.getMerkItems()
+          const existing = body.id ? current.find((i) => i.id === body.id) : null
+          // Geändert wird nur, was mitgeschickt wurde – alles andere bleibt, wie es in Sondra steht.
           const incoming = normalizeMerkItem({
+            ...existing,
             ...body,
+            ...(existing && body.status && body.status !== existing.status ? { unknownStatus: undefined } : {}),
             updatedAt: Date.now(),
           })
-          const existingIdx = current.findIndex((i) => i.id === incoming.id)
-          const next =
-            existingIdx >= 0
-              ? current.map((entry, idx) => (idx === existingIdx ? { ...entry, ...incoming, updatedAt: Date.now() } : entry))
-              : [incoming, ...current]
+          const next = existing ? current.map((entry) => (entry === existing ? incoming : entry)) : [incoming, ...current]
           const removed = store.getMerkRemoved()
           delete removed[incoming.id]
           store.saveMerkliste(next, removed)
@@ -699,6 +729,8 @@ export async function createEngineServer({
   const close = async () => {
     scheduler.stop()
     sharedFiles.stop()
+    await worker.stop()
+    mediaTools.stop()
     clearInterval(sseHeartbeat)
     for (const c of sseClients) {
       try {
@@ -707,7 +739,10 @@ export async function createEngineServer({
     }
     sseClients.clear()
     store.flushQueue()
-    await new Promise((resolve) => server.close(() => resolve()))
+    await new Promise((resolve) => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
   }
 
   return {
@@ -721,6 +756,7 @@ export async function createEngineServer({
     worker,
     scheduler,
     calendarStore,
+    releases,
     sharedFiles,
     close,
   }

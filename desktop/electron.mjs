@@ -9,15 +9,21 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
+  net,
   Notification,
   powerSaveBlocker,
   safeStorage,
+  screen,
   shell,
   Tray,
 } from 'electron'
+import electronUpdater from 'electron-updater'
 import { createEngineServer } from '../engine/httpServer.mjs'
+import { createLeaving, workOf } from './background.mjs'
+import { renewShortcuts, shortcutFolders } from './shortcuts.mjs'
 import { buildTrayIconPng } from './trayIcon.mjs'
 import { setupUpdates } from './updater.mjs'
+import { createWindowMemory, placeWindow } from './window.mjs'
 
 const IN_STORE = process.windowsStore === true
 const PORTABLE_EXE_DIR = IN_STORE ? null : (process.env.PORTABLE_EXECUTABLE_DIR ?? null)
@@ -42,6 +48,8 @@ const PORTABLE_DATA = resolvePortableDataDir()
 if (PORTABLE_DATA) app.setPath('userData', PORTABLE_DATA)
 
 const SMOKE = process.env.SONDRA_SMOKE
+/** Das Logo als eigene Datei neben der App, siehe `scripts/logo-ico.mjs`. */
+const LOGO = process.env.SONDRA_LOGO_INLINED || ''
 const START_MINIMIZED = process.argv.includes('--minimized') || process.argv.includes('--hidden')
 
 const primary = app.requestSingleInstanceLock()
@@ -50,7 +58,8 @@ if (!primary) app.exit(0)
 let mainWindow = null
 let tray = null
 let engine = null
-let isQuitting = false
+let leaving = null
+let maximizeOnShow = false
 let blockerId = null
 
 function logFile() {
@@ -126,14 +135,30 @@ function readWindowsAutostart() {
 function showMainWindow() {
   if (!mainWindow) return
   if (mainWindow.isMinimized()) mainWindow.restore()
+  if (maximizeOnShow) mainWindow.maximize()
+  maximizeOnShow = false
   mainWindow.show()
   mainWindow.focus()
 }
 
+function notify(title, body) {
+  try {
+    if (!Notification.isSupported()) return
+    const n = new Notification({ title, body })
+    n.on('click', () => showMainWindow())
+    n.show()
+  } catch {}
+}
+
+const currentWork = () => workOf(engine.store.getQueue(), engine.store.getMerkItems(), Boolean(engine.store.getConfig().enabled))
+
 let trayRefreshTimer = null
+let trayLook = ''
+let trayMenu = null
+let trayMenuText = ''
+let trayMenuOpen = false
 
 function scheduleTrayRebuild() {
-  if (!tray || !engine) return
   if (trayRefreshTimer) return
   trayRefreshTimer = setTimeout(() => {
     trayRefreshTimer = null
@@ -141,34 +166,29 @@ function scheduleTrayRebuild() {
   }, 600)
 }
 
+/** Neben der Uhr zeichnet Windows das Symbol in genau dieser Größe; jede andere würde unscharf. */
+function trayImage(active) {
+  return nativeImage.createFromBuffer(buildTrayIconPng(Math.round(16 * screen.getPrimaryDisplay().scaleFactor), active))
+}
+
 function rebuildTrayMenu() {
-  if (!tray || !engine) return
+  if (!engine) return
   const cfg = engine.store.getConfig()
-  const queue = engine.store.getQueue()
-  const shutdownState = engine.scheduler.getShutdownState()
-  const activeJob = queue.find((j) => j.status === 'downloading' || j.status === 'uploading')
-  const queuedCount = queue.filter((j) => j.status === 'queued').length
+  const work = currentWork()
+  mainWindow?.setProgressBar(work.loading ? work.percent / 100 : -1)
+  if (!tray) return
 
-  let statusLabel = cfg.enabled ? 'Bereit · keine aktiven Downloads' : 'Pausiert'
-  let tooltip = cfg.enabled ? 'Sondra AD — Überwacht Merkliste im Hintergrund' : 'Sondra AD — Pausiert'
-  if (activeJob) {
-    const verb = activeJob.status === 'uploading' ? 'Upload' : 'Download'
-    const pct = Math.max(0, Math.min(100, Math.round(activeJob.progress || 0)))
-    const shortTitle = String(activeJob.seriesTitle || activeJob.title || 'Folge').slice(0, 28)
-    statusLabel = `${verb}: ${shortTitle} · ${pct} %`
-    tooltip = `Sondra AD — ${statusLabel}`
-  } else if (queuedCount > 0) {
-    statusLabel = `Warteschlange: ${queuedCount} offen`
-    tooltip = `Sondra AD — ${statusLabel}`
+  const look = `${screen.getPrimaryDisplay().scaleFactor}:${Boolean(cfg.enabled)}`
+  if (look !== trayLook) {
+    trayLook = look
+    tray.setImage(trayImage(Boolean(cfg.enabled)))
   }
+  tray.setToolTip(`Sondra AD — ${work.line}`)
 
-  const iconPng = buildTrayIconPng(32, Boolean(cfg.enabled))
-  tray.setImage(nativeImage.createFromBuffer(iconPng))
-  tray.setToolTip(tooltip)
-
+  const shutdownState = engine.scheduler.getShutdownState()
   const template = [
     {
-      label: statusLabel,
+      label: work.line,
       enabled: false,
     },
     { type: 'separator' },
@@ -230,10 +250,7 @@ function rebuildTrayMenu() {
           updater.getState().status === 'ready'
             ? {
                 label: `Auf ${updater.getState().next || ''} aktualisieren`,
-                click: () => {
-                  isQuitting = true
-                  updater.installNow()
-                },
+                click: () => void updater.installNow(),
               }
             : {
                 label: 'Nach Updates suchen',
@@ -245,30 +262,63 @@ function rebuildTrayMenu() {
       : []),
     {
       label: 'Beenden',
-      click: () => {
-        isQuitting = true
-        app.quit()
-      },
+      click: () => void leaving?.leave(),
     },
   )
 
-  const menu = Menu.buildFromTemplate(template)
-  tray.setContextMenu(menu)
+  // Ein offenes Menü bleibt, wie es ist: Sonst fiele es beim Laden alle paar Augenblicke unter der Maus weg.
+  const text = JSON.stringify(template.map(({ label, checked }) => [label, checked]))
+  if (trayMenuOpen || text === trayMenuText) return
+  trayMenuText = text
+  trayMenu = Menu.buildFromTemplate(template)
+  trayMenu.on('menu-will-show', () => {
+    trayMenuOpen = true
+  })
+  trayMenu.on('menu-will-close', () => {
+    trayMenuOpen = false
+    scheduleTrayRebuild()
+  })
+  tray.setContextMenu(trayMenu)
 }
 
 function setupTray() {
   if (SMOKE) return
+  for (const event of ['queue', 'status', 'config']) engine.store.events.on(event, scheduleTrayRebuild)
   try {
-    const icon = nativeImage.createFromBuffer(buildTrayIconPng(32, true))
-    tray = new Tray(icon)
+    tray = new Tray(trayImage(true))
     tray.on('click', () => showMainWindow())
     tray.on('double-click', () => showMainWindow())
-    engine?.store.events.on('queue', scheduleTrayRebuild)
-    engine?.store.events.on('status', scheduleTrayRebuild)
-    engine?.store.events.on('config', scheduleTrayRebuild)
     rebuildTrayMenu()
   } catch (err) {
     writeLog(`System-Tray nicht verfügbar: ${err?.message ?? err}`)
+  }
+}
+
+/** Die Verknüpfungen dieses Kontos zeigen das aktuelle Logo, siehe `shortcuts.mjs`. */
+async function renewOwnShortcuts() {
+  if (process.platform !== 'win32' || !app.isPackaged || IN_STORE || !LOGO) return null
+  try {
+    let logo = path.join(path.dirname(process.execPath), LOGO)
+    // Die portable Fassung entpackt sich jedes Mal woandershin: Dort liegt das Logo bei den Daten.
+    if (PORTABLE_EXE_FILE) {
+      const kept = path.join(app.getPath('userData'), LOGO)
+      if (!fs.existsSync(kept)) fs.copyFileSync(logo, kept)
+      logo = kept
+    }
+    if (!fs.existsSync(logo)) return null
+    const result = await renewShortcuts({
+      folders: shortcutFolders(app.getPath('desktop')),
+      exe: PORTABLE_EXE_FILE ?? process.execPath,
+      logo,
+      shell,
+    })
+    if (result.renewed || result.kept) {
+      writeLog(`Logo: ${result.renewed} Verknüpfungen umgestellt${result.kept ? `, ${result.kept} ohne Schreibrecht` : ''}`)
+    }
+    return result
+  } catch (err) {
+    writeLog(`Logo der Verknüpfungen: ${err?.message ?? err}`)
+    return null
   }
 }
 
@@ -294,11 +344,9 @@ ipcMain.handle('sondra-ad:open-folder', async (_event, dirPath) => {
 })
 
 ipcMain.handle('sondra-ad:hide-to-tray', () => {
-  if (mainWindow && tray) {
-    mainWindow.hide()
-    return true
-  }
-  return false
+  if (!mainWindow || !tray) return false
+  leaving?.hide()
+  return true
 })
 
 ipcMain.handle('sondra-ad:get-autostart', () => readWindowsAutostart())
@@ -318,8 +366,21 @@ app.on('second-instance', () => {
   showMainWindow()
 })
 
-app.on('before-quit', () => {
-  isQuitting = true
+let settled = false
+let settling = null
+
+// Bevor Sondra AD geht, hören laufende Downloads mitsamt ihren Hilfsprogrammen auf und stehen wieder in der Warteschlange.
+app.on('before-quit', (event) => {
+  leaving?.now()
+  if (settled || !engine) return
+  event.preventDefault()
+  mainWindow?.hide()
+  settling ??= Promise.race([engine.close(), new Promise((resolve) => setTimeout(resolve, 4_000))])
+    .catch((err) => writeLog(`Beenden: ${err?.message ?? err}`))
+    .then(() => {
+      settled = true
+      app.quit()
+    })
 })
 
 process.on('uncaughtException', (err) => writeLog(`Unbehandelt: ${err?.stack ?? err}`))
@@ -352,14 +413,7 @@ async function boot() {
     onFocus: () => showMainWindow(),
     builtClientId: BUILT_GOOGLE.clientId,
     builtClientSecret: BUILT_GOOGLE.clientSecret,
-    onNotify: ({ title, body }) => {
-      try {
-        if (!Notification.isSupported()) return
-        const n = new Notification({ title, body })
-        n.on('click', () => showMainWindow())
-        n.show()
-      } catch {}
-    },
+    onNotify: ({ title, body }) => notify(title, body),
     onAutostartChange: (flag) => {
       applyWindowsAutostart(flag)
       rebuildTrayMenu()
@@ -378,28 +432,47 @@ async function boot() {
   }
   updatePowerSaveBlocker(Boolean(initialCfg.preventSuspend && initialCfg.enabled))
 
+  const memory = createWindowMemory(path.join(app.getPath('userData'), 'fenster.json'))
+  leaving = createLeaving({
+    work: currentWork,
+    staysOpen: () => Boolean(engine.store.getConfig().closeToTray),
+    canHide: () => Boolean(tray),
+    window: () => mainWindow,
+    dialog,
+    memory,
+    notify,
+    quit: () => app.quit(),
+  })
+
   updater = setupUpdates({
+    autoUpdater: electronUpdater.autoUpdater,
+    fetchImpl: net.fetch,
     log: writeLog,
     ipcMain,
     window: () => mainWindow,
     version: app.getVersion(),
     enabled: Boolean(app.isPackaged && process.platform === 'win32' && !IN_STORE && !SMOKE),
     channel: IN_STORE ? 'store' : PORTABLE_EXE_DIR ? 'portable' : 'setup',
-    onState: (next) => {
-      if (next.status === 'ready') isQuitting = false
-      scheduleTrayRebuild()
-    },
+    beforeInstall: (next, waiting) => leaving.beforeUpdate(next, waiting),
+    // Vor dem Setup, nicht erst beim Beenden: Es wartet nur einen Augenblick, dann schließt es Sondra AD selbst.
+    endWork: (when) => (when === 'later' ? engine.worker.finishActive() : engine.worker.stop()),
+    goOn: () => engine.worker.resume(),
+    onState: scheduleTrayRebuild,
   })
 
   setupTray()
 
+  const primaryId = screen.getPrimaryDisplay().id
+  const displays = screen.getAllDisplays().sort((a, b) => Number(b.id === primaryId) - Number(a.id === primaryId))
+  const size = { width: 1280, height: 860, minWidth: 360, minHeight: 520 }
+  const show = !SMOKE && !START_MINIMIZED
+  maximizeOnShow = memory.get().maximized === true
+
   mainWindow = new BrowserWindow({
     title: 'Sondra AD',
-    width: 1280,
-    height: 860,
-    minWidth: 360,
-    minHeight: 520,
-    show: !SMOKE && !START_MINIMIZED,
+    ...size,
+    ...placeWindow(memory.get(), displays.map((display) => display.workArea), size),
+    show: show && !maximizeOnShow,
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#0a110d' : '#f8faf8',
     autoHideMenuBar: true,
     webPreferences: {
@@ -409,6 +482,18 @@ async function boot() {
       preload: path.join(app.getAppPath(), 'preload.cjs'),
     },
   })
+
+  if (show && maximizeOnShow) showMainWindow()
+
+  let rememberTimer = null
+  const remember = () => {
+    clearTimeout(rememberTimer)
+    rememberTimer = setTimeout(() => {
+      if (SMOKE || !mainWindow || mainWindow.isMinimized() || !mainWindow.isVisible()) return
+      memory.save({ ...mainWindow.getNormalBounds(), maximized: mainWindow.isMaximized() })
+    }, 500)
+  }
+  for (const event of ['resize', 'move', 'maximize', 'unmaximize']) mainWindow.on(event, remember)
 
   mainWindow.on('page-title-updated', (e) => e.preventDefault())
 
@@ -420,17 +505,17 @@ async function boot() {
   })
 
   mainWindow.on('close', (event) => {
-    if (isQuitting || SMOKE) return
-    const cfg = engine.store.getConfig()
-    if (cfg.closeToTray && tray) {
-      event.preventDefault()
-      mainWindow.hide()
-    }
+    if (!SMOKE) leaving.onClose(event)
+  })
+  mainWindow.on('closed', () => {
+    mainWindow = null
   })
 
   mainWindow.webContents.on('did-finish-load', () => {
     writeLog(`Geladen: ${mainWindow?.webContents.getURL()}`)
   })
+
+  if (!SMOKE) setTimeout(() => void renewOwnShortcuts(), 5_000)
 
   if (SMOKE) {
     mainWindow.webContents.once('did-finish-load', async () => {
@@ -438,8 +523,8 @@ async function boot() {
       const seen = await mainWindow.webContents.executeJavaScript(
         `({ isolated: crossOriginIsolated, heading: document.querySelector('h1,h2')?.textContent ?? null, tabs: document.querySelectorAll('[data-tab]').length })`,
       )
-      fs.writeFileSync(SMOKE, JSON.stringify({ url: engine.url, ...seen, userData: app.getPath('userData') }))
-      isQuitting = true
+      const shortcuts = await renewOwnShortcuts()
+      fs.writeFileSync(SMOKE, JSON.stringify({ url: engine.url, ...seen, userData: app.getPath('userData'), logo: LOGO, shortcuts }))
       await engine.close()
       app.exit(0)
     })
@@ -459,7 +544,6 @@ async function boot() {
 
   if (lastErr && SMOKE) {
     fs.writeFileSync(SMOKE, JSON.stringify({ error: String(lastErr?.message ?? lastErr) }))
-    isQuitting = true
     await engine.close()
     app.exit(1)
   }
