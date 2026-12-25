@@ -742,6 +742,8 @@ async function main() {
       triggeredPowerActions.push(action)
     },
   })
+  // Nichts davon gehört in den Downloads-Ordner dessen, der die Prüfung startet.
+  engine.store.saveConfig({ localDir: path.join(workDir, 'geladen') })
 
   try {
     console.log('4. Prüfe lokale Sondra-Übernahme & Geräte-Registrierung …')
