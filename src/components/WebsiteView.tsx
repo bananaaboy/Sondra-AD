@@ -589,7 +589,7 @@ export function WebsiteView({
                 </OtherWay>
               </ul>
 
-              <section className="flex flex-col gap-[16px] border-t border-rule pt-[24px]">
+              <section className="flex flex-col gap-[16px]">
                 <h3 className="display-sm">Was die Sondra-AD-App übernimmt</h3>
                 <div className="grid grid-cols-1 gap-[16px] md:grid-cols-3">
                   <Card tone="mint" className="p-[20px]">
@@ -602,10 +602,11 @@ export function WebsiteView({
                   </Card>
 
                   <Card tone="mint" className="p-[20px]">
-                    <p className="text-body font-semibold text-ink">Neue Staffeln & Hoster-Fallback</p>
+                    <p className="text-body font-semibold text-ink">Neue Folgen & Hoster-Fallback</p>
                     <p className="mt-[6px] text-small text-prose">
-                      Prüft Ihre Merkliste im eingestellten Takt auf neue Staffeln und Folgen, wartet optional auf Ihre
-                      Wunschsprache, wechselt bei Fehlern automatisch den Hoster und wiederholt abgebrochene Downloads.
+                      Prüft Ihre Merkliste im eingestellten Takt und mit einem Release-Kalender genau zur
+                      Erscheinungszeit, wartet auf Wunsch auf Ihre Sprache und wechselt bei Fehlern automatisch den
+                      Hoster.
                     </p>
                   </Card>
 
