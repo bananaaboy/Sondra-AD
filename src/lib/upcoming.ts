@@ -3,10 +3,10 @@
  * Kalender. Rein gerechnet aus dem, was schon da ist: Termine, Warteschlange und geladene Folgen.
  */
 import { airsOn } from '../../shared/calendarRules.mjs'
-import { isEpisodeWatched } from '../../shared/merklisteMerge.mjs'
 import type { EpisodeRecord, QueueJob, ReleaseEntry, SavedLinkItem } from '../types'
 import { addDays, dayItems, isTime, merkItemsForCalendar, startsAt, todayYmd, type Airing, type DayItem } from './calendar'
 import { jobWord } from './jobs'
+import { isSeen } from './series'
 
 /** `due`: der Termin ist vorbei, die Folge aber noch nicht hier. */
 export type EpisodeState = 'loaded' | 'loading' | 'waiting' | 'failed' | 'seen' | 'due' | 'planned'
@@ -36,10 +36,6 @@ const EARLY = 12 * 60 * 60_000
 /** Kommt mit diesem Eintrag eine Folge? Der erste Tag einer Pause oder ein Startdatum allein bringt keine. */
 export const bringsEpisode = (entry: DayItem, item: SavedLinkItem, airing: Record<string, Airing>) =>
   Boolean(entry.release) || merkItemsForCalendar([item], airing).some((series) => airsOn(series, entry.date))
-
-/** Schon geschaut – einzeln abgehakt oder vor dem Stand der Merkliste. */
-const isSeen = (item: SavedLinkItem, season: number, episode: number) =>
-  isEpisodeWatched(item, season, episode) || season < item.season || (season === item.season && episode < (item.episode ?? 1))
 
 /**
  * Wie weit ist die Folge dieses Termins? Nennt der Termin Staffel und Folge, zählt genau diese; sonst das, was seit

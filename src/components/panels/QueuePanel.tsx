@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useAppStore } from '../../state/appStore'
 import { episodeLabel, formatBytes, formatRelativeTime } from '../../lib/format'
-import { addedLine, canSwitchHoster, jobLine, jobMark, orderJobs } from '../../lib/jobs'
+import { addedLine, canSwitchHoster, jobLine, jobMark, orderJobs, placeOf } from '../../lib/jobs'
 import type { EpisodeRecord, QueueJob } from '../../types'
 import { PanelHead } from '../PageHead'
 import { SeasonChooser } from '../queue/SeasonChooser'
@@ -285,8 +285,10 @@ export function QueuePanel() {
   )
 }
 
-const savedAt = ({ drivePath, localPath }: { drivePath?: string | null; localPath?: string | null }) =>
-  drivePath ? `Gespeichert in Google Drive: Sondra/${drivePath}` : localPath ? `Lokal gespeichert: ${localPath}` : ''
+const savedAt = (file: Parameters<typeof placeOf>[0]) => {
+  const place = placeOf(file)
+  return place ? `Gespeichert${file.drivePath ? ' in Google Drive' : ''}: ${place}` : ''
+}
 
 /** Unter jeder Zeile: links höchstens eine Angabe, rechts, was man tun kann. */
 function RowFoot({ note, children }: { note: string; children: ReactNode }) {

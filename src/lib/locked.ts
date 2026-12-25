@@ -47,7 +47,7 @@ export function conceal<T extends Concealable>(patch: T, shown: boolean): T {
         // Der Anbieter schreibt den Namen manchmal anders als die Merkliste: dann bleibt nur die Folge.
         title: own && !title.includes(LOCKED_NAME) ? `${LOCKED_NAME} - S${job.season}E${job.episode}` : title,
         seriesTitle: own ? LOCKED_NAME : job.seriesTitle && concealText(job.seriesTitle),
-        ...(own ? { url: '', drivePath: null, localPath: null } : {}),
+        ...(own ? { url: '', drivePath: null, localPath: null, webdavPath: null } : {}),
         error: job.error && concealText(job.error),
       }
     })

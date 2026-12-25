@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useAppStore } from '../../state/appStore'
 import { episodeLabel, formatAmount, formatBytes, formatNames, formatRelativeTime, groupByText } from '../../lib/format'
 import { dayNear, todayYmd } from '../../lib/calendar'
-import { jobLine, jobMark, orderJobs } from '../../lib/jobs'
+import { jobLine, jobMark, orderJobs, placeOf } from '../../lib/jobs'
 import { isMonitored, unreadSeries } from '../../lib/series'
 import { upcomingEpisodes } from '../../lib/upcoming'
 import { EpisodeMark } from '../calendar/EpisodeMark'
@@ -88,7 +88,7 @@ export function OverviewPanel() {
         sizeBytes: job.totalBytes || 0,
         hoster: job.activeHoster || null,
         at: job.completedAt || job.updatedAt || 0,
-        target: job.drivePath ? `Sondra/${job.drivePath}` : job.localPath || null,
+        target: placeOf(job),
       })
     }
 
@@ -102,7 +102,7 @@ export function OverviewPanel() {
         sizeBytes: rec.sizeBytes || 0,
         hoster: rec.hoster || null,
         at: rec.at || 0,
-        target: rec.drivePath ? `Sondra/${rec.drivePath}` : rec.localPath || null,
+        target: placeOf(rec),
       })
     }
 
@@ -124,10 +124,11 @@ export function OverviewPanel() {
 
   const driveInfo = storage?.drive
   const driveLimit = driveInfo?.limitBytes || 0
-  const seriesPct = driveLimit > 0 ? Math.min(100, ((driveInfo?.seriesBytes || 0) / driveLimit) * 100) : 0
-  const archivePct = driveLimit > 0 ? Math.min(100, ((driveInfo?.archiveBytes || 0) / driveLimit) * 100) : 0
-  const otherDriveBytes = Math.max(0, (driveInfo?.usageBytes || 0) - (driveInfo?.sondraTotalBytes || 0))
-  const otherPct = driveLimit > 0 ? Math.min(100, (otherDriveBytes / driveLimit) * 100) : 0
+  const drivePieces = [
+    { name: 'Sondra Serien', bytes: driveInfo?.seriesBytes || 0, tint: 'bg-ink' },
+    { name: 'Sondra Archiv', bytes: driveInfo?.archiveBytes || 0, tint: 'bg-ink/55' },
+    { name: 'Übriges Drive', bytes: (driveInfo?.usageBytes || 0) - (driveInfo?.sondraTotalBytes || 0), tint: 'bg-rule' },
+  ].filter(({ bytes }) => bytes > 0)
 
   return (
     <div className="flex flex-col gap-[28px]">
@@ -271,22 +272,15 @@ export function OverviewPanel() {
                   </span>
                 </div>
                 {driveLimit > 0 ? (
-                  <div className="flex h-[8px] w-full overflow-hidden rounded-pill bg-ink/10">
-                    <div
-                      style={{ width: `${seriesPct}%` }}
-                      className="bg-ink transition-[width] duration-[var(--dur-base)]"
-                      title={`Sondra Serien: ${formatBytes(driveInfo.seriesBytes)}`}
-                    />
-                    <div
-                      style={{ width: `${archivePct}%` }}
-                      className="bg-ink/55 transition-[width] duration-[var(--dur-base)]"
-                      title={`Sondra Archiv: ${formatBytes(driveInfo.archiveBytes)}`}
-                    />
-                    <div
-                      style={{ width: `${otherPct}%` }}
-                      className="bg-rule transition-[width] duration-[var(--dur-base)]"
-                      title={`Übriges Drive: ${formatBytes(otherDriveBytes)}`}
-                    />
+                  <div className="flex h-[8px] w-full gap-[2px] overflow-hidden rounded-pill ring-1 ring-rule ring-inset">
+                    {drivePieces.map(({ name, bytes, tint }) => (
+                      <div
+                        key={name}
+                        style={{ width: `${Math.min(100, (bytes / driveLimit) * 100)}%` }}
+                        className={`${tint} transition-[width] duration-[var(--dur-base)]`}
+                        title={`${name}: ${formatBytes(bytes)}`}
+                      />
+                    ))}
                   </div>
                 ) : null}
               </div>

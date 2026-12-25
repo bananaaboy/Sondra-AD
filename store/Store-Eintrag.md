@@ -24,7 +24,7 @@ Mit der gemeinsamen Merkliste in Google Drive arbeiten Sondra Studio und Sondra 
 KERNFUNKTIONEN IM ÜBERBLICK:
 
 AUTOMATISCHE MERKLISTE
-Sondra Studio AD liest Ihre Sondra-Merkliste, prüft in festen Abständen, ob neue Folgen erschienen sind, und reiht sie automatisch ein. Pro Serie legen Sie Sprache, Qualität, Vorausladen und eigene Staffel-Regeln fest.
+Sondra Studio AD liest Ihre Sondra-Merkliste, prüft in festen Abständen, ob neue Folgen erschienen sind, und reiht sie automatisch ein. Ein Balken zeigt zu jeder Serie Staffel für Staffel, wie viel vom Ungesehenen schon geladen ist. Pro Serie legen Sie Sprache, Qualität, Vorausladen und eigene Staffel-Regeln fest.
 
 FERTIG SORTIERT IN GOOGLE DRIVE
 Jede Folge wird in den bestehenden Serienordner einsortiert und mit Serie, Staffel und Folge gekennzeichnet. Große Dateien werden in Abschnitten hochgeladen und setzen nach einem Verbindungsabbruch genau dort fort, wo sie stehen geblieben sind.
@@ -39,7 +39,7 @@ WARTESCHLANGE MIT WIEDERHOLUNGEN
 Laufende Downloads und Uploads mit Fortschritt, Geschwindigkeit und Restzeit, auch im Symbol der Taskleiste. Dateien kommen in mehreren Teilen gleichzeitig. Aus dem Link einer Serie wählen Sie ganze Staffeln, Filme oder einzelne Folgen. Geht etwas gerade nicht, steht der Grund dabei; fehlgeschlagene Aufträge werden mit wachsendem Abstand erneut versucht und bei zurückkehrender Internetverbindung sofort fortgesetzt.
 
 SPEICHER IM GRIFF
-Grenzwerte für Google Drive und die lokale Festplatte, automatisches Löschen bereits gesehener Folgen und ein Archiv für lange nicht genutzte Serien – ungesehene Folgen bleiben immer geschützt.
+Grenzwerte für Google Drive und die lokale Festplatte, automatisches Löschen bereits gesehener Folgen und ein Archiv für lange nicht genutzte Serien. Ungesehene Folgen bleiben geschützt, und auf der Festplatte wird nur gelöscht, was Sondra Studio AD selbst geladen hat. Ist ein Ziel voll, warten die Downloads, bis wieder Platz ist.
 
 DAUERBETRIEB AUF PC UND SERVER
 Zeitfenster für Downloads (etwa nachts volle Leitung, tagsüber gedrosselt), geplantes Herunterfahren nach der Warteschlange und Meldungen über Telegram, ntfy, Pushover oder Discord.
@@ -55,7 +55,9 @@ Kein eigenes Konto, keine Werbung, kein Abo. Ihre Google-Anmeldung wird verschl�
 ```
 Laufende Produktpflege, neue Funktionen und Stabilitätsoptimierungen:
 - Auswahl aus einem Serienlink: Kreuzen Sie Staffeln, Filme oder einzelne Folgen an, statt jede Adresse einzufügen.
-- Klare Gründe: Geht ein Download oder eine Prüfung gerade nicht, steht dabei, woran es liegt und wann Sondra Studio AD wieder nachsieht.
+- Merkliste mit Balken: Zu jeder Serie sehen Sie Staffel für Staffel, wie viel vom Ungesehenen schon geladen ist.
+- Klare Gründe: Geht ein Download oder eine Prüfung gerade nicht oder ist ein Ziel voll, steht dabei, woran es liegt.
+- Sicherer Speicher: Auf der Festplatte löscht das Aufräumen nur noch, was Sondra Studio AD selbst geladen hat, und keine Datei gleichen Namens wird überschrieben.
 - Release-Kalender: Binden Sie den Sendeplan einer Seite oder eine .ics-Adresse ein. Sondra Studio AD sieht dann genau zur Erscheinungszeit nach.
 - Im Kalender und auf der Übersicht steht zu jeder Folge, ob sie lädt, wartet oder schon da ist.
 - Neue Stände „Laufend“, „Hiatus“ und „Angekündigt“ mit Zeitraum, Pause und Rückkehr, wie in Sondra Studio.

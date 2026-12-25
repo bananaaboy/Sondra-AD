@@ -12,11 +12,25 @@ const WAITS = {
   'no-hosters': [30, 60, 120, 180, 180, 180, 360, 720],
   'no-episodes': [30, 60, 120, 180, 180, 180, 360, 720],
   'hoster-gone': [60, 240, 720],
+  // Ob wieder Platz ist, lässt sich vor dem Laden nachsehen; nur ein WebDAV-Server sagt es erst beim Ablegen.
+  'disk-full': [5, 10, 15],
+  'drive-full': [5, 15, 30],
+  'webdav-full': [30, 60, 120],
 }
 const USUAL = [30, 60, 120, 240, 360]
 
 /** Gründe, die an der Seite selbst liegen und nicht an der einen Folge: Die nächste Anfrage dort ginge genauso aus. */
 export const isSiteTrouble = (reason) => reason === 'unreachable' || reason === 'site-blocked' || reason === 'site-error'
+
+/** Gründe, die am Ziel liegen: Dort ist kein Platz mehr, auch nicht für die nächste Folge. */
+export const isNoRoom = (reason) => reason === 'disk-full' || reason === 'drive-full' || reason === 'webdav-full'
+
+/** Scheiterte ein Download am Platz, sagt das Kürzel, welches Ziel voll ist. */
+export function noRoomReason(error) {
+  if (error?.code === 'quota') return 'drive-full'
+  if (error?.code === 'webdav-full') return 'webdav-full'
+  return error?.code === 'ENOSPC' || /ENOSPC|no space left on device|Errno 28|WinError 112/i.test(String(error?.message ?? error)) ? 'disk-full' : null
+}
 
 /** Der Grund aus dem Zettel eines Lesers. */
 export const reasonOf = (report) => report?.reason ?? report?.last ?? 'no-stream'
@@ -68,6 +82,12 @@ export function missText(reason, address) {
       return `${site} war nicht zu erreichen: keine Antwort, oder der Anschluss sperrt die Adresse.`
     case 'site-error':
       return `${site} antwortet gerade mit einem Fehler.`
+    case 'drive-full':
+      return 'In Ihrem Google-Speicher ist nicht genug Platz. Sobald dort wieder genug frei ist, lädt Sondra AD von selbst weiter.'
+    case 'disk-full':
+      return 'Auf der Festplatte ist nicht genug Platz. Sobald dort wieder genug frei ist, lädt Sondra AD von selbst weiter.'
+    case 'webdav-full':
+      return 'Auf dem WebDAV-Server ist nicht genug Platz. Sondra AD versucht es von selbst wieder.'
     default:
       return `${site} gibt zu dieser Adresse keinen Stream heraus, den Sondra AD lesen kann.`
   }
@@ -84,6 +104,9 @@ export const MISS_TITLES = {
   'hoster-gone': 'Bei den Hostern gelöscht',
   'hoster-blocked': 'Hoster gesperrt',
   'hoster-silent': 'Kein Hoster liefert',
+  'drive-full': 'Kein Platz in Google Drive',
+  'disk-full': 'Kein Platz auf der Festplatte',
+  'webdav-full': 'Kein Platz auf dem WebDAV-Server',
 }
 
 const HOSTER_SAYS = [

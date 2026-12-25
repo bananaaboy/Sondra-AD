@@ -10,6 +10,7 @@ process.env.SONDRA_TEST_ALLOW_LOCAL = '1'
 
 import { createEngineServer } from '../../engine/httpServer.mjs'
 import { todayYmd } from '../../shared/calendarRules.mjs'
+import { normalizeMerkItem } from '../../shared/merklisteMerge.mjs'
 
 function startE2EMockServer() {
   const driveFiles = new Map()
@@ -293,11 +294,7 @@ async function runE2E() {
     await page.fill('dialog input[placeholder*="Frieren"]', 'Dandadan')
     await page.click('dialog button:has-text("Speichern & prüfen")')
 
-    await page.waitForFunction(
-      () => document.body.innerText.includes('Dandadan') && document.body.innerText.includes('1 geladen'),
-      null,
-      { timeout: 15_000 },
-    )
+    await page.waitForSelector('main li:has-text("Dandadan") [data-open]:has-text("Alle ungesehenen Folgen geladen")', { timeout: 15_000 })
 
     await page.click('button:has-text("Regeln")')
     await page.waitForSelector('dialog:has-text("Staffel-spezifische Downloads")')
@@ -345,7 +342,7 @@ async function runE2E() {
     await page.click('[data-tab][data-panel="speicher"]')
     await page.waitForSelector('h2:has-text("Speicher & Archiv")')
     await page.click('button:has-text("Vorschau berechnen")')
-    await page.waitForFunction(() => document.body.innerText.includes('Bereinigungs-Plan'), null, { timeout: 10_000 })
+    await page.waitForFunction(() => document.body.innerText.includes('Es wird nichts gelöscht'), null, { timeout: 10_000 })
 
     await page.click('[data-tab][data-panel="protokoll"]')
     await page.waitForSelector('h2:has-text("Protokoll")')
@@ -389,6 +386,28 @@ async function runE2E() {
     await page.waitForSelector('main li:has-text("S02E09")', { state: 'detached' })
     await page.click('button:has-text("Verlauf leeren")')
     await page.waitForFunction(() => document.body.innerText.includes('Verlauf (0)'), null, { timeout: 5_000 })
+
+    // Zu jeder Serie der Merkliste führt derselbe Weg: Unter ihrem Balken steht, was vom Ungesehenen da ist, daneben „Folgen wählen“.
+    const listed = engine.store.getMerkItems()
+    const seasons = [{ number: 1, episodes: 2, watched: [1, 2] }, { number: 2, episodes: 3, watched: [] }, { number: 0, episodes: 1, watched: [] }]
+    engine.store.saveMerkliste([...listed, normalizeMerkItem({ id: 'orion', title: 'Orion', url: `${mock.baseUrl}/anime/stream/orion`, season: 2, episode: 1, seasons })])
+    engine.store.markEpisodeDownloaded('orion', 2, 1, { fileName: 'Orion - S02E01.mp4', sizeBytes: 1000 })
+    await page.reload({ waitUntil: 'networkidle' })
+    await page.click('[data-tab][data-panel="merkliste"]')
+    await page.waitForSelector('button:has-text("Am Schauen (2)")')
+    await page.waitForSelector('[data-series="orion"] [data-open]:has-text("1 von 3 ungesehenen geladen")')
+    assert.deepEqual(
+      await page.locator('[data-series="orion"] [data-open] span[title]').evaluateAll((parts) => parts.map((part) => part.title)),
+      ['Staffel 2: 1 von 3 ungesehenen geladen', 'Filme: 0 von 1 ungesehenen geladen'],
+    )
+    await page.click('[data-series="orion"] button:has-text("Folgen wählen")')
+    await page.waitForSelector('[data-season-chooser]:has-text("Orion")')
+    await page.click('[data-season="2"] summary')
+    await page.waitForSelector('[data-season="2"] label:has-text("Titel 2-1"):has-text("Geladen")')
+    await page.click('[data-season-chooser] button[aria-label="Schließen"]')
+    await page.waitForSelector('[data-season-chooser]', { state: 'detached' })
+    engine.store.unmarkEpisode('orion', 2, 1)
+    engine.store.saveMerkliste(listed)
 
     // Jeder Bereich beginnt mit demselben Kopf: Formen, Name, ein Satz.
     for (const panel of ['uebersicht', 'merkliste', 'kalender', 'warteschlange', 'speicher', 'protokoll', 'einstellungen']) {

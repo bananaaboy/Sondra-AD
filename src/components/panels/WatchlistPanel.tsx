@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useAppStore } from '../../state/appStore'
-import { episodeCode, episodeLabel, formatRelativeTime } from '../../lib/format'
+import { episodeLabel, formatRelativeTime } from '../../lib/format'
 import { WEEKDAYS_LONG, type Airing } from '../../lib/calendar'
 import { isConcealed } from '../../lib/locked'
-import { checkWord, isArchived, isLocked, isMonitored, statusLabel, statusOf, STATUSES, unreadSeries } from '../../lib/series'
+import { checkWord, isArchived, isLocked, isMonitored, openSeasons, statusOf, STATUSES, unreadSeries } from '../../lib/series'
 import type {
   AniworldLanguagePref,
   BacklogMode,
+  EpisodeRecord,
   SavedLinkItem,
   SavedLinkStatus,
   SeasonDownloadRule,
@@ -14,8 +15,8 @@ import type {
   VideoFilePref,
 } from '../../types'
 import { PanelHead } from '../PageHead'
-import { ShapeMark, stateShape } from '../ShapeArt'
-import { Button, Card, Dialog, Field, SectionHead, Select, SourceTitle, TextInput, Toggle } from '../ui/primitives'
+import { Button, Card, Dialog, Field, SectionHead, Select, TextInput, Toggle } from '../ui/primitives'
+import { SeriesRow } from '../watchlist/SeriesRow'
 
 const EMPTY_FORM = {
   title: '',
@@ -36,13 +37,20 @@ export function WatchlistPanel() {
   const merkFocus = useAppStore((s) => s.merkFocus)
   const showLocked = useAppStore((s) => s.showLocked)
   const setShowLocked = useAppStore((s) => s.setShowLocked)
+  /** Was gerade lädt, als Text: So zeichnet nicht jeder Fortschritt die ganze Liste neu. */
+  const runningKey = useAppStore((s) =>
+    JSON.stringify(
+      s.queue
+        .filter((job) => job.seriesId && (job.status === 'downloading' || job.status === 'uploading'))
+        .map(({ seriesId, season, episode }) => ({ seriesId, season, episode })),
+    ),
+  )
 
   const syncMerkliste = useAppStore((s) => s.syncMerkliste)
   const checkNow = useAppStore((s) => s.checkNow)
   const upsertSeries = useAppStore((s) => s.upsertSeries)
   const removeSeries = useAppStore((s) => s.removeSeries)
   const setSeriesOverride = useAppStore((s) => s.setSeriesOverride)
-  const setSeriesArchived = useAppStore((s) => s.setSeriesArchived)
   const removeWatchHistory = useAppStore((s) => s.removeWatchHistory)
 
   const [search, setSearch] = useState('')
@@ -73,20 +81,30 @@ export function WatchlistPanel() {
     useAppStore.setState({ merkFocus: null })
   }, [merkFocus])
 
-  const countsBySeries = useMemo(() => {
-    const map = new Map<string, { downloaded: number; archived: number }>()
-    for (const rec of Object.values(episodeIndex.downloaded || {})) {
-      const cur = map.get(rec.seriesId) || { downloaded: 0, archived: 0 }
-      cur.downloaded += 1
-      map.set(rec.seriesId, cur)
+  /** Was von jeder Serie geladen ist, das Archiv eingeschlossen. */
+  const filesBySeries = useMemo(() => {
+    const map = new Map<string, { loaded: EpisodeRecord[]; archived: number }>()
+    const add = (rec: EpisodeRecord, archived: number) => {
+      const files = map.get(rec.seriesId) ?? { loaded: [], archived: 0 }
+      files.loaded.push(rec)
+      files.archived += archived
+      map.set(rec.seriesId, files)
     }
-    for (const rec of Object.values(episodeIndex.archived || {})) {
-      const cur = map.get(rec.seriesId) || { downloaded: 0, archived: 0 }
-      cur.archived += 1
-      map.set(rec.seriesId, cur)
-    }
+    for (const rec of Object.values(episodeIndex.downloaded || {})) add(rec, 0)
+    for (const rec of Object.values(episodeIndex.archived || {})) add(rec, 1)
     return map
   }, [episodeIndex])
+
+  /** Was von jeder Serie ungesehen ist und wie viel davon schon da. */
+  const openBySeries = useMemo(() => {
+    const running: { seriesId: string; season: number; episode: number }[] = JSON.parse(runningKey)
+    return new Map(
+      merkItems.map((item) => [
+        item.id,
+        openSeasons(item, filesBySeries.get(item.id)?.loaded ?? [], running.filter((job) => job.seriesId === item.id)),
+      ]),
+    )
+  }, [merkItems, filesBySeries, runningKey])
 
   const watchHistoryEntries = useMemo(() => {
     const entries: Array<{
@@ -132,7 +150,9 @@ export function WatchlistPanel() {
   // Nur Status, die vorkommen – acht leere Knöpfe helfen niemandem.
   const filters: { key: typeof statusFilter; label: string }[] = [
     { key: 'all', label: `Alle (${visible.length})` },
-    ...STATUSES.filter(({ id }) => statusFilter === id || visible.some((item) => statusOf(item) === id)).map(({ id, label }) => ({ key: id, label })),
+    ...STATUSES.map(({ id, label }) => ({ key: id, label, count: visible.filter((item) => statusOf(item) === id).length }))
+      .filter(({ key, count }) => statusFilter === key || count > 0)
+      .map(({ key, label, count }) => ({ key, label: `${label} (${count})` })),
     ...(archivedCount > 0 || statusFilter === 'archived' ? [{ key: 'archived' as const, label: `Archiviert (${archivedCount})` }] : []),
     ...(unread.size > 0 || statusFilter === 'unread' ? [{ key: 'unread' as const, label: `Nicht lesbar (${unread.size})` }] : []),
   ]
@@ -273,106 +293,22 @@ export function WatchlistPanel() {
       ) : (
         <ul className="rise-list grid grid-cols-1 gap-x-[48px] min-[1900px]:grid-cols-2">
           {filtered.map((item) => {
-            const autoOn = isMonitored(item, config)
-            const counts = countsBySeries.get(item.id) || { downloaded: 0, archived: 0 }
-            const ov = config.seriesOverrides?.[item.id]
-            const online = item.onlineAvailable
-
+            const files = filesBySeries.get(item.id) ?? { loaded: [], archived: 0 }
             return (
-              <li
+              <SeriesRow
                 key={item.id}
-                className="flex flex-col justify-between gap-[14px] border-t border-line py-[16px] lg:flex-row lg:items-center"
-              >
-                <div className="flex min-w-0 items-center gap-[14px]">
-                  {item.cover && !item.cover.startsWith('sondra:') ? (
-                    <img
-                      src={item.cover}
-                      alt=""
-                      className="h-[68px] w-[48px] shrink-0 rounded-nav object-cover ring-1 ring-line"
-                    />
-                  ) : (
-                    <div className="flex h-[68px] w-[48px] shrink-0 items-center justify-center rounded-nav bg-panel-soft text-small font-semibold text-ink ring-1 ring-inset ring-line">
-                      {item.title.slice(0, 2).toUpperCase()}
-                    </div>
-                  )}
-
-                  <div className="flex min-w-0 flex-col gap-[4px]">
-                    <div className="flex flex-wrap items-center gap-[8px]">
-                      <SourceTitle url={item.url} className="text-body font-semibold text-ink">
-                        {item.title}
-                      </SourceTitle>
-                      <span className="inline-flex items-center gap-[6px] rounded-pill bg-panel-soft px-[8px] py-[2px] text-micro font-medium text-ink">
-                        <ShapeMark shape={stateShape(statusOf(item))} tint="bg-ink" className="size-[9px]" />
-                        {statusLabel(statusOf(item))}
-                      </span>
-                      {isArchived(item) ? (
-                        <span
-                          data-archived
-                          title="Sie haben diese Serie in Sondra archiviert. Sondra AD lädt deshalb nichts von ihr."
-                          className="rounded-pill px-[8px] py-[1px] text-micro font-medium text-ink ring-1 ring-inset ring-rule"
-                        >
-                          In Sondra archiviert
-                        </span>
-                      ) : null}
-                      {isLocked(item) ? (
-                        <span className="rounded-pill px-[8px] py-[1px] text-micro font-medium text-ink ring-1 ring-inset ring-rule">Gesperrt</span>
-                      ) : null}
-                      {ov ? (
-                        <span className="rounded-pill bg-panel-mid px-[8px] py-[2px] text-micro font-medium text-ink">
-                          Eigene Regel
-                        </span>
-                      ) : null}
-                    </div>
-
-                    <p className="value m-0 max-w-none text-small text-prose">
-                      Stand {episodeCode(item.season ?? 1, item.episode ?? 1)}
-                      {online ? ` · online bis ${episodeCode(online.maxSeason, online.maxEpisode)}` : ''}
-                      {counts.downloaded > 0 ? ` · ${counts.downloaded} geladen` : ''}
-                      {counts.archived > 0 ? ` · ${counts.archived} im Archiv` : ''}
-                    </p>
-
-                    {unread.has(item.id) ? <p className="m-0 max-w-[56em] text-small text-ink">{unread.get(item.id)}</p> : null}
-                    {item.url ? null : <p className="m-0 max-w-none text-micro text-muted">Ohne Adresse lädt Sondra AD hier nichts.</p>}
-                  </div>
-                </div>
-
-                <div className="flex shrink-0 flex-wrap items-center gap-[10px]">
-                  {isArchived(item) ? (
-                    <Button variant="quiet" size="sm" onClick={() => void setSeriesArchived(item.id, false)}>
-                      Aus dem Archiv holen
-                    </Button>
-                  ) : (
-                    <div className="w-full sm:w-[172px]">
-                      <Toggle
-                        label={autoOn ? 'Auto-Download an' : 'Auto-Download aus'}
-                        checked={autoOn}
-                        disabled={!item.url}
-                        onChange={(val) => void setSeriesOverride(item.id, { ...(ov || {}), enabled: val })}
-                      />
-                    </div>
-                  )}
-
-                  {item.url && !isArchived(item) ? (
-                    <Button
-                      variant="quiet"
-                      size="sm"
-                      disabled={checking}
-                      title={online?.checkedAt ? `Zuletzt geprüft ${formatRelativeTime(online.checkedAt)}` : undefined}
-                      onClick={() => void handleCheck(item.id)}
-                    >
-                      {checkingId === item.id ? 'Prüft …' : checked?.id === item.id ? checked.word : 'Prüfen'}
-                    </Button>
-                  ) : null}
-
-                  <Button variant="quiet" size="sm" onClick={() => setOverrideTarget(item)}>
-                    Regeln
-                  </Button>
-
-                  <Button variant="ghost" size="sm" onClick={() => openAddDialog(item)}>
-                    Bearbeiten
-                  </Button>
-                </div>
-              </li>
+                item={item}
+                config={config}
+                open={openBySeries.get(item.id) ?? null}
+                loaded={files.loaded.length - files.archived}
+                archived={files.archived}
+                unread={unread.get(item.id)}
+                checkLabel={checkingId === item.id ? 'Prüft …' : checked?.id === item.id ? checked.word : 'Prüfen'}
+                checking={checking}
+                onCheck={() => void handleCheck(item.id)}
+                onRules={() => setOverrideTarget(item)}
+                onEdit={() => openAddDialog(item)}
+              />
             )
           })}
         </ul>

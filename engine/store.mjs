@@ -451,6 +451,21 @@ export function createStore(dataDir) {
     saveEpisodeIndex()
   }
 
+  /** Eine Kopie der Folge ist gelöscht, in Drive (`drive`) oder im Zielordner (`local`). Gibt es noch eine, bleibt die Folge geladen. */
+  const forgetCopy = (seriesId, season, episode, where) => {
+    const key = episodeKey(seriesId, season, episode)
+    const archived = episodeIndex.archived[key]
+    const before = archived ?? episodeIndex.downloaded[key]
+    if (!before) return
+    const left = { ...before, ...(where === 'local' ? { localPath: null } : { driveFileId: null, drivePath: null }) }
+    const onDisk = (file) => Boolean(file) && fs.existsSync(file)
+    delete episodeIndex.archived[key]
+    delete episodeIndex.downloaded[key]
+    if (archived && (left.driveFileId || onDisk(left.localArchivePath))) episodeIndex.archived[key] = left
+    else if (left.driveFileId || left.webdavPath || onDisk(left.localPath)) episodeIndex.downloaded[key] = left
+    saveEpisodeIndex()
+  }
+
   const removeDownloadHistoryEntry = (key) => {
     const k = String(key || '')
     if (!k || !episodeIndex.downloaded[k]) return false
@@ -527,6 +542,7 @@ export function createStore(dataDir) {
     getDownloadActs: () => [...downloadActs],
     dropDownloadActsBefore,
     unmarkEpisode,
+    forgetCopy,
     removeDownloadHistoryEntry,
     clearDownloadHistory,
     skipEpisodes,

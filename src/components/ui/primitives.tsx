@@ -322,7 +322,7 @@ export function Progress({ value, label }: { value: number | null; label?: strin
         </div>
       ) : null}
       <div
-        className="h-[4px] w-full overflow-hidden bg-ink/12"
+        className="h-[4px] w-full overflow-hidden bg-rule/80"
         role="progressbar"
         aria-valuenow={percent ?? undefined}
         aria-valuemin={0}
@@ -335,6 +335,68 @@ export function Progress({ value, label }: { value: number | null; label?: strin
           style={percent === null ? undefined : { width: `${percent}%` }}
         />
       </div>
+    </div>
+  )
+}
+
+export interface BarPart {
+  key: string | number
+  /** Unter dem Stück: „2“, „Filme“. */
+  label: string
+  /** Für den Zeiger: „Staffel 2: 6 von 9 ungesehenen geladen“. */
+  name: string
+  /** Wie lang es ist, gemessen an den anderen. */
+  weight: number
+  /** So weit ist es gefüllt … */
+  fraction: number
+  /** … und so viel kommt gerade dazu. */
+  running?: number
+  /** Wie viel es wird, weiß noch niemand. */
+  unknown?: boolean
+  /** Hier ist man gerade. */
+  current?: boolean
+}
+
+/**
+ * Eine Serie als eine Linie, ein Stück je Staffel, wie in Sondra. Was es sagt, steht als Satz daneben – deshalb ist es für
+ * Vorlesehilfen stumm.
+ */
+export function PartBar({ parts }: { parts: BarPart[] }) {
+  const total = parts.reduce((sum, part) => sum + part.weight, 0) || 1
+  const named = parts.length > 1 && parts.length <= 14
+  // Auch ein kurzes Stück bleibt zu sehen, und eines mit einem Wort darunter ist so breit wie das Wort.
+  const grows = parts.map((part) => Math.max(part.weight, total / (named && part.label.length > 2 ? 9 : 40)))
+  const whole = grows.reduce((sum, grow) => sum + grow, 0)
+  // Auf dem schmalsten Fenster ist die Linie 330 Pixel lang. Ist ein Stück dort schmaler als seine Zahl, steht sie nicht da.
+  const fits = (part: BarPart, at: number) => (grows[at] / whole) * 330 >= part.label.length * 6 + 2
+  return (
+    <div aria-hidden className="flex w-full flex-col gap-[4px]">
+      <div className="flex h-[7px] w-full gap-[3px]">
+        {parts.map((part, at) => (
+          <span
+            key={part.key}
+            title={part.name}
+            className={`flex h-full min-w-[8px] overflow-hidden rounded-[3px] ${part.unknown ? 'outline-1 -outline-offset-1 outline-rule outline-dashed' : 'bg-rule/80'}`}
+            style={{ flexGrow: grows[at], flexBasis: 0 }}
+          >
+            <span className="h-full bg-ink" style={{ width: `${part.fraction * 100}%` }} />
+            <span className="h-full bg-accent" style={{ width: `${(part.running ?? 0) * 100}%` }} />
+          </span>
+        ))}
+      </div>
+      {named ? (
+        <div className="flex w-full gap-[3px] text-micro leading-none">
+          {parts.map((part, at) => (
+            <span
+              key={part.key}
+              className={`min-w-[8px] ${part.current ? 'font-semibold text-ink' : 'text-prose'}`}
+              style={{ flexGrow: grows[at], flexBasis: 0 }}
+            >
+              {fits(part, at) ? part.label : null}
+            </span>
+          ))}
+        </div>
+      ) : null}
     </div>
   )
 }

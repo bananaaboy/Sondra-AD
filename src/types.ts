@@ -223,6 +223,7 @@ export interface QueueJob {
   driveFileId?: string | null
   drivePath?: string | null
   localPath?: string | null
+  webdavPath?: string | null
   error: string | null
   /** Warum es gerade kein Video gibt, als Kürzel aus `engine/reasons.mjs`. Der Satz dazu steht in `error`. */
   reason?: string | null

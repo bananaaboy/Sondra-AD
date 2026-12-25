@@ -11,7 +11,7 @@ Sondra AD verbindet sich mit demselben `Sondra`-Ordner in Google Drive (`drive.f
 | Reiter | Aufgabe |
 |---|---|
 | **Übersicht** | Laufzeitstatus, letzte und nächste Prüfung, die nächsten Folgen, aktive Downloads, Speicherbelegung und letzte Ereignisse |
-| **Merkliste** | Serien aus `Sondra-Merkliste.sqlite`, Einzelprüfung mit Ergebnis (oder dem Grund, warum sie nicht ging), Hinzufügen neuer Serien sowie serienbezogene Regeln für Sprache, Modus und Vorausladen |
+| **Merkliste** | Serien aus `Sondra-Merkliste.sqlite`, zu jeder ein Balken je Staffel mit dem, was vom Ungesehenen schon geladen ist, samt Auswahl für den Rest. Einzelprüfung mit Ergebnis (oder dem Grund, warum sie nicht ging), Hinzufügen neuer Serien sowie serienbezogene Regeln für Sprache, Modus und Vorausladen |
 | **Kalender** | Derselbe Wochenkalender wie in Sondra: Sendetage Ihrer Serien samt Zeitraum und Pause, eingebundene Release-Kalender und eigene Termine mit Erinnerung. Zu jeder Folge steht, ob sie lädt, wartet oder schon da ist |
 | **Warteschlange** | Laufende Downloads und Resumable-Uploads, Hoster-Wechsel, Sprach-Warteliste, Pause, Sofort-Wiederholung und zu jedem wartenden Eintrag der Grund. Ein eingefügter Serienlink öffnet die Auswahl: ganze Staffeln, Filme oder einzelne Folgen |
 | **Speicher & Archiv** | Grenzwerte für Google Drive und lokale Datenträger, automatisches Löschen gesehener Folgen, Inaktivitäts-Regeln, Archiv-Verwaltung und Wiederherstellung |
@@ -60,7 +60,8 @@ Zusätzlich trägt sich Sondra AD mit einem ECDSA-P-256-signierten Geräteeintra
 Unter **Speicher & Archiv** lässt sich genau festlegen, ab wann Sondra AD Platz schafft:
 
 - **Speicher-Grenzwerte:** Maximalbelegung des `Sondra`-Ordners in Google Drive (GB), minimal freizuhaltender Google-Drive-Speicher (GB) sowie minimaler lokaler Freispeicher (GB).
-- **Lösch-Reihenfolge:** Zuerst werden Serienfolgen im Drive-Papierkorb endgültig gelöscht (nie Bilder der Galerie oder Kapitel), danach werden bereits als `gesehen` markierte Episoden ab der ältesten gelöscht (wobei pro Serie eine einstellbare Anzahl zuletzt gesehener Folgen erhalten bleibt). Ungesehene Episoden bleiben geschützt. Eine Vorschau zeigt vorab alle betroffenen Dateien.
+- **Lösch-Reihenfolge:** Zuerst werden Serienfolgen im Drive-Papierkorb endgültig gelöscht (nie Bilder der Galerie oder Kapitel), danach werden bereits als `gesehen` markierte Episoden ab der ältesten gelöscht (wobei pro Serie eine einstellbare Anzahl zuletzt gesehener Folgen erhalten bleibt). Ungesehene Episoden bleiben geschützt. Auf der Festplatte gilt dasselbe, und dort geht nur weg, was Sondra AD selbst geladen hat; andere Dateien im Zielordner bleiben immer liegen. Eine Vorschau zeigt vorab alle betroffenen Dateien.
+- **Volles Ziel:** Ist in Google Drive, auf der Festplatte oder auf dem WebDAV-Server nicht genug Platz, warten die Downloads mit diesem Grund, ohne etwas umsonst zu laden, und gehen von selbst weiter.
 - **Lange nicht genutzt:** Serien ohne Aktivität seit `X` Tagen (gemessen an `lastOpenedAt`, Schau-Historie und Dateiänderungsdatum) können automatisch nach `Sondra/Archiv/<Titel>/Staffel <n>/` verschoben, mit FFmpeg platzsparend auf `720p` oder `480p` verkleinert, aus Google Drive auf eine lokale Festplatte ausgelagert, für weitere Auto-Downloads pausiert oder nach einer zweiten Frist endgültig entfernt werden. Archivierte Folgen lassen sich jederzeit mit einem Klick nach `Sondra/Serien/` zurücklegen.
 
 ## Installation, Microsoft Store & Website
@@ -109,7 +110,7 @@ Optionale Umgebungsvariablen für den Server-Betrieb:
 | `npm run dev` | Vite-Entwicklungsserver |
 | `npm run typecheck` | TypeScript-Typprüfung ohne Dateiausgabe |
 | `npm run build` | Produktionsbündel nach `dist/` bauen |
-| `npm run verify` | Vollständige Funktionsprüfung (Symbole und Verknüpfungen, SQLite-Merkliste, Kalender und Release-Kalender, Kopplungspaket, Geräte-Signatur, Hoster-Fallback, Gründe und Auswahl aus einem Serienlink, Laden in Teilen, Resumable-Upload, Staffel-Erkennung, Speicherbereinigung, Archiv, Updates und Beenden der Windows-App) |
+| `npm run verify` | Vollständige Funktionsprüfung (Symbole und Verknüpfungen, SQLite-Merkliste, Kalender und Release-Kalender, Kopplungspaket, Geräte-Signatur, Hoster-Fallback, Gründe und Auswahl aus einem Serienlink, Laden in Teilen, Resumable-Upload, WebDAV, Staffel-Erkennung, Speicherbereinigung, volle Ziele und gleiche Namen, Archiv, Updates und Beenden der Windows-App) |
 | `npm run verify:e2e` | Browser-End-to-End-Prüfung (App-Modus und statische Download-/Datenschutz-/Lizenz-Website) |
 | `npm run build:desktop` | Windows-Installer (`NSIS`) und portable Fassung bauen |
 | `node scripts/build-desktop.mjs --store` | MSIX-Paket für den Microsoft Store bauen |

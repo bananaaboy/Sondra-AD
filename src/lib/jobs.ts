@@ -13,6 +13,10 @@ export function jobMark(job: QueueJob): 'done' | 'running' | 'error' | 'pending'
 /** Die Seite führt es nicht: Weder ein neuer Versuch noch ein anderer Hoster hilft. */
 const isMissing = (job: QueueJob) => job.reason === 'not-there'
 
+/** Wo eine geladene Datei liegt: in Google Drive, auf der Festplatte oder auf dem WebDAV-Server. */
+export const placeOf = ({ drivePath, localPath, webdavPath }: Pick<QueueJob, 'drivePath' | 'localPath' | 'webdavPath'>): string | null =>
+  drivePath ? `Sondra/${drivePath}` : localPath || (webdavPath ? `WebDAV/${webdavPath}` : null)
+
 /** Hilft hier ein anderer Hoster? Nur, wenn es zur Folge mehrere gibt und es an ihnen lag, nicht an der Seite. */
 export const canSwitchHoster = (job: QueueJob) =>
   (job.status === 'retrying' || job.status === 'failed') && job.triedHosters?.length > 0 && aniworldSeriesPath(job.url) !== null

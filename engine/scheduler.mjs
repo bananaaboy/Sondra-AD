@@ -36,7 +36,7 @@ import { sniffMediaFile } from './mediaCheck.mjs'
 import { reachedCheck } from './releaseCalendar.mjs'
 import { dispatchPushNotifications } from './pushNotify.mjs'
 import { resolveBindIpv4 } from './mediaTools.mjs'
-import { formatEpisodeTag } from './downloaderWorker.mjs'
+import { formatEpisodeTag, freeName, sizeOnDisk } from './downloaderWorker.mjs'
 import { isSiteTrouble, MISS_TITLES, missText, reasonOf, waitFor } from './reasons.mjs'
 
 export function normalizeInputUrl(raw) {
@@ -92,6 +92,10 @@ function defaultExecuteSystemPowerAction(action) {
 }
 
 const HOUR = 60 * 60_000
+const GB = 1024 ** 3
+
+/** „812,4 MB“, ab einem Gigabyte „3,25 GB“. */
+const sizeText = (bytes) => (bytes >= GB ? `${(bytes / GB).toFixed(2)} GB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`).replace('.', ',')
 
 const amount = (count, one, many) => `${count} ${count === 1 ? one : many}`
 
@@ -469,7 +473,7 @@ export function createScheduler({
             fs.mkdirSync(workDir, { recursive: true })
             const src = path.join(workDir, 'quelle.ts')
             const out = path.join(workDir, 'fertig.mp4')
-            await driveService.downloadFileToLocal(f.id, src)
+            await driveService.downloadFileToLocal(f, src)
             const ok = await mediaTools.remuxToMp4({ inputFile: src, outputFile: out })
             if (ok && sniffMediaFile(out) === 'mp4') {
               const updated = await driveService.uploadFileToDrive([], f.name, out, {
@@ -957,197 +961,120 @@ export function createScheduler({
     return { ...done, unread }
   }
 
+  /**
+   * Folgen, die Sondra AD selbst in den Zielordner gelegt hat und die dort unverändert liegen. Nur davon darf etwas weg:
+   * Der Zielordner kann auch der eigene Videos-Ordner sein, mit Filmen und Aufnahmen daneben.
+   */
+  function ownLocalFiles(dir) {
+    const { downloaded, archived } = store.getEpisodeIndex()
+    return [...Object.values(downloaded), ...Object.values(archived)].flatMap((rec) => {
+      if (!rec.localPath) return []
+      const within = path.relative(dir, rec.localPath)
+      if (!within || path.isAbsolute(within) || within.split(path.sep)[0] === '..') return []
+      try {
+        const st = fs.lstatSync(rec.localPath)
+        // Eine andere Größe heißt: Unter dem Namen liegt inzwischen etwas anderes.
+        if (!st.isFile() || st.size !== rec.sizeBytes) return []
+        const hint = { series: rec.seriesId, season: rec.season, episode: rec.episode }
+        return [{ id: rec.localPath, name: path.basename(rec.localPath), path: rec.localPath, size: st.size, modifiedTime: st.mtimeMs, hint }]
+      } catch {
+        return []
+      }
+    })
+  }
+
+  /** Gesehene Folgen, die weg dürfen: Von jeder Serie bleiben die letzten `keep` liegen. */
+  function seenToDelete(files, keep) {
+    const items = new Map(store.getMerkItems().map((item) => [item.id, item]))
+    const bySeries = new Map()
+    for (const file of files) {
+      const series = file.hint && items.get(file.hint.series)
+      if (!series || !isEpisodeWatched(series, file.hint.season, file.hint.episode)) continue
+      bySeries.set(series.id, [...(bySeries.get(series.id) ?? []), file])
+    }
+    return [...bySeries.values()].flatMap((list) =>
+      list.sort((a, b) => a.hint.season - b.hint.season || a.hint.episode - b.hint.episode).slice(0, Math.max(0, list.length - keep)),
+    )
+  }
+
+  /** Ob schon im Protokoll steht, dass auf der Festplatte nichts mehr zu holen ist. */
+  let toldLocalShort = false
+
+  /** Schafft Platz nach den eingestellten Regeln, in Google Drive wie auf der Festplatte nach denselben. */
   async function runStorageCleanup({ dryRun = false } = {}) {
-    if (cleanupRunning && !dryRun) return { ok: false, busy: true }
+    if (cleanupRunning && !dryRun) return { ok: false, busy: true, error: 'Sondra AD räumt gerade schon auf.' }
     if (!dryRun) cleanupRunning = true
     try {
       const cfg = store.getConfig()
       const storage = await driveService.inspectStorage()
-      const merkItems = store.getMerkItems()
-      const merkMap = new Map(merkItems.map((m) => [m.id, m]))
 
-      let neededDriveBytes = 0
+      const needed = { drive: 0, local: 0 }
       if (storage.connected && storage.drive) {
         const d = storage.drive
         if (cfg.maxSondraDriveGb > 0) {
-          const maxBytes = cfg.maxSondraDriveGb * 1024 ** 3
-          const currentWithTrash = d.sondraTotalBytes + d.sondraTrashBytes
-          if (currentWithTrash > maxBytes) {
-            neededDriveBytes = Math.max(neededDriveBytes, currentWithTrash - maxBytes)
-          }
+          needed.drive = Math.max(needed.drive, d.sondraTotalBytes + d.sondraTrashBytes - cfg.maxSondraDriveGb * GB)
         }
         if (cfg.minFreeDriveGb > 0 && d.freeBytes !== null) {
-          const minFreeBytes = cfg.minFreeDriveGb * 1024 ** 3
-          if (d.freeBytes < minFreeBytes) {
-            neededDriveBytes = Math.max(neededDriveBytes, minFreeBytes - d.freeBytes)
-          }
+          needed.drive = Math.max(needed.drive, cfg.minFreeDriveGb * GB - d.freeBytes)
         }
       }
-
-      let neededLocalBytes = 0
       if (cfg.minFreeLocalGb > 0 && storage.local?.totalBytes > 0) {
-        const minFreeLocal = cfg.minFreeLocalGb * 1024 ** 3
-        if (storage.local.freeBytes < minFreeLocal) {
-          neededLocalBytes = minFreeLocal - storage.local.freeBytes
-        }
+        needed.local = Math.max(0, cfg.minFreeLocalGb * GB - storage.local.freeBytes)
       }
 
-      const drivePlan = []
-      if (neededDriveBytes > 0 && storage.drive) {
-        let acc = 0
-        if (cfg.emptyDriveTrashFirst && storage.drive.trashed.length > 0) {
-          for (const tf of storage.drive.trashed) {
-            if (acc >= neededDriveBytes) break
-            drivePlan.push({
-              target: 'drive',
-              reason: 'Papierkorb leeren',
-              id: tf.id,
-              name: tf.name,
-              path: `Papierkorb/${tf.name}`,
-              sizeBytes: tf.size,
-              hint: null,
-            })
-            acc += tf.size
-          }
-        }
-
-        const seriesFiles = storage.drive.files.filter((f) => f.path.startsWith('Serien/'))
-        if (acc < neededDriveBytes && cfg.deleteWatchedFirst) {
-          const watchedBySeries = new Map()
-          for (const f of seriesFiles) {
-            if (!f.hint) continue
-            const series = merkMap.get(f.hint.series)
-            if (!series || !isEpisodeWatched(series, f.hint.season, f.hint.episode)) continue
-            const list = watchedBySeries.get(series.id) || []
-            list.push(f)
-            watchedBySeries.set(series.id, list)
-          }
-
-          const deletableWatched = []
-          const keepCount = Math.max(0, Number(cfg.keepRecentWatchedCount) || 0)
-          for (const [, list] of watchedBySeries) {
-            list.sort((a, b) => (a.hint.season - b.hint.season) || (a.hint.episode - b.hint.episode))
-            const sliceEnd = keepCount > 0 ? Math.max(0, list.length - keepCount) : list.length
-            deletableWatched.push(...list.slice(0, sliceEnd))
-          }
-          deletableWatched.sort(
-            (a, b) => new Date(a.modifiedTime || 0).getTime() - new Date(b.modifiedTime || 0).getTime(),
-          )
-
-          for (const wf of deletableWatched) {
-            if (acc >= neededDriveBytes) break
-            drivePlan.push({
-              target: 'drive',
-              reason: 'Bereits gesehen',
-              id: wf.id,
-              name: wf.name,
-              path: wf.path,
-              sizeBytes: wf.size,
-              hint: wf.hint,
-            })
-            acc += wf.size
-          }
-        }
-
-        if (acc < neededDriveBytes && cfg.deleteArchivedWhenFull) {
-          const archivedFiles = storage.drive.files
-            .filter((f) => f.path.startsWith('Archiv/'))
-            .sort((a, b) => new Date(a.modifiedTime || 0).getTime() - new Date(b.modifiedTime || 0).getTime())
-          for (const af of archivedFiles) {
-            if (acc >= neededDriveBytes) break
-            drivePlan.push({
-              target: 'drive',
-              reason: 'Ältester Archiv-Eintrag',
-              id: af.id,
-              name: af.name,
-              path: af.path,
-              sizeBytes: af.size,
-              hint: af.hint,
-            })
-            acc += af.size
-          }
-        }
-
-        if (acc < neededDriveBytes && !cfg.protectUnwatched) {
-          const pickedIds = new Set(drivePlan.map((p) => p.id))
-          const remaining = seriesFiles
-            .filter((f) => !pickedIds.has(f.id))
-            .sort((a, b) => new Date(a.modifiedTime || 0).getTime() - new Date(b.modifiedTime || 0).getTime())
-          for (const uf of remaining) {
-            if (acc >= neededDriveBytes) break
-            drivePlan.push({
-              target: 'drive',
-              reason: 'Speicherlimit überschritten',
-              id: uf.id,
-              name: uf.name,
-              path: uf.path,
-              sizeBytes: uf.size,
-              hint: uf.hint,
-            })
-            acc += uf.size
-          }
+      const candidates = []
+      const planned = { drive: 0, local: 0 }
+      /** Nimmt der Reihe nach auf den Plan, das Älteste zuerst, bis der Platz reicht. */
+      const plan = (target, reason, files) => {
+        const taken = new Set(candidates.map((item) => item.id))
+        const age = (file) => new Date(file.modifiedTime || 0).getTime()
+        for (const file of files.filter((file) => !taken.has(file.id)).sort((a, b) => age(a) - age(b))) {
+          if (planned[target] >= needed[target]) return
+          candidates.push({ target, reason, id: file.id, name: file.name, path: file.path, sizeBytes: file.size, hint: file.hint ?? null })
+          planned[target] += file.size
         }
       }
+      const keep = Math.max(0, Number(cfg.keepRecentWatchedCount) || 0)
 
-      const localPlan = []
-      if (neededLocalBytes > 0 && fs.existsSync(cfg.localDir)) {
-        const allLocal = []
-        const walk = (dir) => {
-          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-            const full = path.join(dir, entry.name)
-            if (entry.isDirectory()) walk(full)
-            else if (entry.isFile()) {
-              const st = fs.statSync(full)
-              allLocal.push({ full, name: entry.name, sizeBytes: st.size, mtimeMs: st.mtimeMs })
-            }
-          }
-        }
-        walk(cfg.localDir)
-        allLocal.sort((a, b) => a.mtimeMs - b.mtimeMs)
-        let localAcc = 0
-        for (const lf of allLocal) {
-          if (localAcc >= neededLocalBytes) break
-          localPlan.push({
-            target: 'local',
-            reason: 'Lokaler Mindest-Freispeicher',
-            id: lf.full,
-            name: lf.name,
-            path: lf.full,
-            sizeBytes: lf.sizeBytes,
-          })
-          localAcc += lf.sizeBytes
-        }
+      if (needed.drive > 0) {
+        const { files, trashed } = storage.drive
+        const episodes = files.filter((f) => f.path.startsWith('Serien/'))
+        if (cfg.emptyDriveTrashFirst) plan('drive', 'Papierkorb leeren', trashed.map((f) => ({ ...f, path: `Papierkorb/${f.name}`, hint: null })))
+        if (cfg.deleteWatchedFirst) plan('drive', 'Bereits gesehen', seenToDelete(episodes, keep))
+        if (cfg.deleteArchivedWhenFull) plan('drive', 'Ältester Archiv-Eintrag', files.filter((f) => f.path.startsWith('Archiv/')))
+        if (!cfg.protectUnwatched) plan('drive', 'Speicherlimit überschritten', episodes)
+      }
+      if (needed.local > 0) {
+        const episodes = ownLocalFiles(cfg.localDir)
+        if (cfg.deleteWatchedFirst) plan('local', 'Bereits gesehen', seenToDelete(episodes, keep))
+        if (!cfg.protectUnwatched) plan('local', 'Lokaler Mindest-Freispeicher', episodes)
       }
 
-      const candidates = [...drivePlan, ...localPlan]
-      const reclaimableBytes = candidates.reduce((s, c) => s + c.sizeBytes, 0)
+      const result = { ok: true, dryRun, neededDriveBytes: needed.drive, neededLocalBytes: needed.local, candidates }
+      if (dryRun) return { ...result, reclaimableBytes: planned.drive + planned.local }
 
-      if (dryRun) {
-        return {
-          ok: true,
-          dryRun: true,
-          neededDriveBytes,
-          neededLocalBytes,
-          reclaimableBytes,
-          candidates,
-        }
-      }
-
-      let deletedBytes = 0
-      let deletedCount = 0
+      const items = new Map(store.getMerkItems().map((item) => [item.id, item]))
+      const deleted = { drive: 0, local: 0 }
+      const gone = []
+      const unseen = []
+      let failedCount = 0
       for (const item of candidates) {
         try {
-          if (item.target === 'drive') {
-            await driveService.deleteFilePermanently(item.id)
-            if (item.hint) {
-              store.unmarkEpisode(item.hint.series, item.hint.season, item.hint.episode)
+          if (item.target === 'drive') await driveService.deleteFilePermanently(item.id)
+          // Seit dem Planen kann ein Download sie ersetzt haben.
+          else if (sizeOnDisk(item.path) !== item.sizeBytes) continue
+          else fs.rmSync(item.path)
+          if (item.hint) {
+            const { series, season, episode } = item.hint
+            store.forgetCopy(series, season, episode, item.target)
+            if (!store.hasEpisode(series, season, episode) && !isEpisodeWatched(items.get(series), season, episode)) {
+              unseen.push({ seriesId: series, season, episode })
             }
-          } else if (item.target === 'local') {
-            fs.rmSync(item.path, { force: true })
           }
-          deletedBytes += item.sizeBytes
-          deletedCount += 1
+          deleted[item.target] += item.sizeBytes
+          gone.push(item)
         } catch (err) {
+          failedCount += 1
           store.addLog({
             category: 'storage',
             level: 'warn',
@@ -1156,31 +1083,45 @@ export function createScheduler({
           })
         }
       }
+      // Sonst lüde die nächste Prüfung gleich wieder herunter, was eben Platz machen musste.
+      store.skipEpisodes(unseen)
 
-      if (deletedCount > 0) {
+      const deletedBytes = deleted.drive + deleted.local
+      if (gone.length > 0) {
+        worker.roomMade()
+        const more = gone.length - 5
+        const names = gone.slice(0, 5).map((item) => item.name)
         store.addLog({
           category: 'storage',
-          title: `Speicher bereinigt: ${(deletedBytes / (1024 * 1024)).toFixed(1)} MB freigegeben`,
-          message: `${deletedCount} Datei(en) gemäß Speicherregel entfernt.`,
+          title: `Speicher bereinigt: ${sizeText(deletedBytes)} freigegeben`,
+          message: `Gelöscht: ${names.join(', ')}${more > 0 ? ` und ${amount(more, 'weitere Datei', 'weitere Dateien')}` : ''}.${
+            unseen.length > 0 ? ' Was davon noch nicht gesehen war, kommt nicht von selbst wieder; „Jetzt prüfen“ bei der Serie holt es zurück.' : ''
+          }`,
         })
       }
 
-      return {
-        ok: true,
-        dryRun: false,
-        neededDriveBytes,
-        neededLocalBytes,
-        deletedCount,
-        deletedBytes,
-        candidates,
+      // Einmal je Engpass: Bis wieder genug frei ist, bliebe der Eintrag bei jeder Runde derselbe.
+      const localShort = needed.local > deleted.local && (cfg.storageTarget === 'local_only' || cfg.storageTarget === 'drive_and_local')
+      if (localShort && !toldLocalShort) {
+        store.addLog({
+          category: 'storage',
+          level: 'warn',
+          title: 'Speicher knapp auf der Festplatte',
+          message: `Frei sind noch ${sizeText(storage.local.freeBytes + deleted.local)}, eingestellt sind mindestens ${cfg.minFreeLocalGb} GB. Nach Ihren Regeln gibt es im Zielordner nichts mehr zu löschen: Eigene Dateien${
+            cfg.protectUnwatched ? ' und ungesehene Folgen' : ''
+          } bleiben liegen.`,
+        })
       }
+      toldLocalShort = localShort
+
+      return { ...result, candidates: gone, deletedCount: gone.length, deletedBytes, failedCount }
     } finally {
       if (!dryRun) cleanupRunning = false
     }
   }
 
   async function runInactivityCheck({ dryRun = false } = {}) {
-    if (archiveRunning && !dryRun) return { ok: false, busy: true }
+    if (archiveRunning && !dryRun) return { ok: false, busy: true, error: 'Sondra AD archiviert gerade schon.' }
     if (!dryRun) archiveRunning = true
     try {
       const cfg = store.getConfig()
@@ -1258,22 +1199,22 @@ export function createScheduler({
         try {
           if (item.kind === 'expired_archive_file' || actionsSet.has('delete')) {
             await driveService.deleteFilePermanently(f.id)
-            if (f.hint) store.unmarkEpisode(f.hint.series, season, episode)
+            if (f.hint) store.forgetCopy(f.hint.series, season, episode, 'drive')
             processed += 1
             continue
           }
 
           if (actionsSet.has('offload_local')) {
             const destDir = path.join(cfg.localArchiveDir, localSeriesFolderName(title), seasonFolderName(season))
-            const destFile = path.join(destDir, f.name)
-            await driveService.downloadFileToLocal(f.id, destFile)
+            const destFile = path.join(destDir, await freeName(f.name, f.size, (name) => sizeOnDisk(path.join(destDir, name))))
+            await driveService.downloadFileToLocal(f, destFile)
             await driveService.deleteFilePermanently(f.id)
             if (f.hint) {
               store.markEpisodeArchived(f.hint.series, season, episode, {
                 driveFileId: null,
                 localArchivePath: destFile,
                 fileName: f.name,
-                sizeBytes: fs.statSync(destFile).size,
+                sizeBytes: f.size,
               })
             }
             processed += 1
@@ -1284,7 +1225,7 @@ export function createScheduler({
             const compName = f.name.replace(/\.[^.]+$/, '') + ' (Archiv).mp4'
             const compPath = path.join(workDir, compName)
             try {
-              await driveService.downloadFileToLocal(f.id, rawPath)
+              await driveService.downloadFileToLocal(f, rawPath)
               const compressed = await mediaTools.compressVideoForArchive({
                 inputFile: rawPath,
                 outputFile: compPath,
@@ -1373,8 +1314,8 @@ export function createScheduler({
   async function restoreFromArchive({ driveFileId = null, seriesId = null, season = 1, episode = 1, ...sent }) {
     // Name und Ablageort weiß der Dienst selbst: Bei einer gesperrten Serie schickt die Oberfläche beides nicht mit.
     const seriesTitle = store.getMerkItems().find((item) => item.id === seriesId)?.title || sent.seriesTitle || 'Serie'
-    const localArchivePath =
-      sent.localArchivePath || store.getEpisodeIndex().archived?.[store.episodeKey(seriesId, season, episode)]?.localArchivePath || null
+    const archived = store.getEpisodeIndex().archived[store.episodeKey(seriesId, season, episode)]
+    const localArchivePath = sent.localArchivePath || archived?.localArchivePath || null
     let targetSegs = seasonPath(seriesTitle, season)
     let targetFolderId = null
     if (driveAuth.isConnected() && (driveFileId || localArchivePath)) {
@@ -1411,7 +1352,7 @@ export function createScheduler({
     }
 
     if (localArchivePath && fs.existsSync(localArchivePath) && driveAuth.isConnected()) {
-      const fileName = path.basename(localArchivePath)
+      const fileName = archived?.fileName || path.basename(localArchivePath)
       const uploaded = await driveService.uploadFileToDrive(targetSegs, fileName, localArchivePath, {
         mime: 'video/mp4',
         appProperties: props,

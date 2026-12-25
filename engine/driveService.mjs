@@ -798,14 +798,20 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     return new Uint8Array(await res.arrayBuffer())
   }
 
-  async function downloadFileToLocal(fileId, destPath) {
+  /** Holt eine Datei ganz oder gar nicht: Wer sie auslagert, löscht sie danach in Drive endgültig. */
+  async function downloadFileToLocal({ id, size }, destPath) {
     fs.mkdirSync(path.dirname(destPath), { recursive: true })
-    const res = await callDrive(`${apiBase()}/files/${encodeURIComponent(fileId)}?alt=media`)
+    const res = await callDrive(`${apiBase()}/files/${encodeURIComponent(id)}?alt=media`)
     if (!res.body) throw new Error('Leere Antwort von Google Drive.')
     const tmp = `${destPath}.part`
-    await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tmp))
-    fs.renameSync(tmp, destPath)
-    return fs.statSync(destPath).size
+    try {
+      await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tmp))
+      if (fs.statSync(tmp).size !== size) throw new Error('Die Datei kam aus Google Drive nicht vollständig an.')
+      fs.renameSync(tmp, destPath)
+    } catch (err) {
+      fs.rmSync(tmp, { force: true })
+      throw err
+    }
   }
 
   async function moveDriveFile(fileId, targetSegments, currentParents = [], appProperties = undefined, folderId = null) {
@@ -1178,6 +1184,12 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     return { self: signed, peers, fileId: deviceRecordFileId }
   }
 
+  /** Freier Platz im Google-Konto in Bytes; ohne Obergrenze `null`. */
+  async function freeBytes() {
+    const { storageQuota: quota } = await callJson(`${apiBase()}/about?fields=${encodeURIComponent('storageQuota(limit,usage)')}`)
+    return quota?.limit ? Math.max(0, Number(quota.limit) - Number(quota.usage ?? 0)) : null
+  }
+
   async function inspectStorage() {
     const cfg = store.getConfig()
     const localMain = getLocalDiskStats(cfg.localDir)
@@ -1277,6 +1289,7 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     downloadFileToLocal,
     moveDriveFile,
     deleteFilePermanently,
+    freeBytes,
     listTrashedEpisodes,
     readSharedFile,
     writeSharedFile,

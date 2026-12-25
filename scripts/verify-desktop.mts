@@ -342,11 +342,12 @@ async function verifyStop(dir: string) {
 
   const dataDir = path.join(dir, 'beenden')
   const tempDir = path.join(dataDir, 'staging')
-  const leftovers = ['job-1766640000000-ab12', 'reparatur-7', 'arch-1766640000000']
-  for (const name of [...leftovers, 'Urlaub']) fs.mkdirSync(path.join(tempDir, name), { recursive: true })
+  const leftovers = ['job-1766640000000-ab12', 'reparatur-1AbCdEfGhIjKlMnOpQrStUvWxYz', 'arch-1766640000000']
+  const own = ['Urlaub', 'reparatur-Auto']
+  for (const name of [...leftovers, ...own]) fs.mkdirSync(path.join(tempDir, name), { recursive: true })
   const start = () => createEngineServer({ dataDir, port: 0 } as never)
   let engine = await start()
-  assert.deepEqual(fs.readdirSync(tempDir), ['Urlaub'], 'nur die eigenen Reste sind weg')
+  assert.deepEqual(fs.readdirSync(tempDir).sort(), own, 'nur die eigenen Reste sind weg')
   try {
     engine.scheduler.stop()
     engine.store.saveConfig({ storageTarget: 'local_only', localDir: path.join(dir, 'fertig'), concurrency: 1, activeHoursEnabled: false } as never)

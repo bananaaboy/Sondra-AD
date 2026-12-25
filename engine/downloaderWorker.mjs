@@ -28,9 +28,9 @@ import {
 import { extensionForKind, isFragmentedMp4, isNonMediaKind, sniffMediaFile } from './mediaCheck.mjs'
 import { resolveBindIpv4 } from './mediaTools.mjs'
 import { dispatchPushNotifications } from './pushNotify.mjs'
-import { hosterMiss, isSiteTrouble, MISS_TITLES, missText, reasonOf, siteOf, waitFor } from './reasons.mjs'
+import { hosterMiss, isNoRoom, isSiteTrouble, MISS_TITLES, missText, noRoomReason, reasonOf, siteOf, waitFor } from './reasons.mjs'
 import { createSpeedLimit, downloadToFile } from './transfer.mjs'
-import { deleteWebdavFile, uploadFileToWebdav } from './webdavClient.mjs'
+import { deleteWebdavFile, uploadFileToWebdav, webdavFileSize, webdavFolders } from './webdavClient.mjs'
 
 function parseMinutesOfDay(timeStr) {
   const m = String(timeStr || '').trim().match(/^(\d{1,2}):(\d{2})$/)
@@ -69,17 +69,60 @@ export function resolveEffectiveBandwidthKbps(cfg, nowMs = Date.now()) {
   return { allowed: true, maxBandwidthKbps: dayLimit, inWindow: false }
 }
 
-export function getLocalFreeBytes(dirPath) {
-  try {
-    fs.mkdirSync(dirPath, { recursive: true })
-    const st = fs.statfsSync(dirPath)
-    if (Number(st.blocks) <= 0 || Number(st.bsize) <= 0) return null
-    const avail = st.bavail ?? st.bfree
-    return Number(avail) * Number(st.bsize)
-  } catch {
-    return null
+/** Freier Platz dort, wo dieser Ordner liegt oder entstehen soll; `null`, wenn er sich nicht messen lässt. */
+async function freeAt(dir) {
+  for (let at = path.resolve(dir); ; at = path.dirname(at)) {
+    try {
+      const st = await fs.promises.statfs(at)
+      return st.blocks > 0 && st.bsize > 0 ? Number(st.bavail) * Number(st.bsize) : null
+    } catch (err) {
+      if (err?.code !== 'ENOENT' || at === path.dirname(at)) return null
+    }
   }
 }
+
+/** Der knappste freie Platz unter diesen Ordnern. */
+async function lowestFree(dirs) {
+  const free = (await Promise.all(dirs.map(freeAt))).filter((bytes) => bytes !== null)
+  return free.length > 0 ? Math.min(...free) : null
+}
+
+/**
+ * Unter welchem Namen eine Datei abgelegt wird: „Film.mp4“, und liegt dort schon etwas anderes, „Film (2).mp4“ –
+ * überschrieben wird nichts Fremdes. `sizeAt` sagt, wie groß die Datei dieses Namens ist, oder `null`.
+ */
+export async function freeName(name, size, sizeAt) {
+  const { name: stem, ext } = path.parse(name)
+  for (let nr = 1; nr < 100; nr += 1) {
+    const candidate = nr === 1 ? name : `${stem} (${nr})${ext}`
+    const there = await sizeAt(candidate)
+    if (there === null || there === size) return candidate
+  }
+  // Manche Server sagen zu jedem Namen, dass es ihn schon gibt. Dieser ist sicher neu.
+  return `${stem} (${Date.now()})${ext}`
+}
+
+/** Wie groß diese Datei auf der Festplatte ist, oder `null`, wenn es sie nicht gibt. */
+export const sizeOnDisk = (file) => fs.statSync(file, { throwIfNoEntry: false })?.size ?? null
+
+/** Legt eine fertige Datei ab. Auf ein anderes Laufwerk wird kopiert, und unter ihrem Namen steht sie dort erst, wenn sie ganz ist. */
+async function moveFile(from, to) {
+  const part = `${to}.part`
+  try {
+    await fs.promises.rename(from, to)
+  } catch (err) {
+    if (err?.code !== 'EXDEV') throw err
+    try {
+      await fs.promises.copyFile(from, part)
+      await fs.promises.rename(part, to)
+    } finally {
+      await fs.promises.rm(part, { force: true })
+    }
+  }
+}
+
+/** Mit weniger als dem gilt ein Ziel als voll: Eine übliche Folge passt dann nicht mehr hinein. */
+const ROOM_FOR_ONE = 400 * 1024 * 1024
 
 export function getSeriesUsedBytes(store, seriesId) {
   if (!seriesId) return 0
@@ -188,7 +231,7 @@ const DENIALS = 3
 function clearLeftovers(tempDir) {
   try {
     for (const name of fs.readdirSync(tempDir)) {
-      if (/^(?:job-\d+-[a-z0-9]+|reparatur-.+|arch-\d+)$/.test(name)) fs.rmSync(path.join(tempDir, name), { recursive: true, force: true })
+      if (/^(?:job-\d{13}-[a-z0-9]+|reparatur-[\w-]{20,}|arch-\d{13})$/.test(name)) fs.rmSync(path.join(tempDir, name), { recursive: true, force: true })
     }
   } catch {}
 }
@@ -204,6 +247,19 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
   let onQueueIdle = null
   let lastLowSpaceLogAt = 0
   const budgetLogAt = new Map()
+  /** Das volle Ziel, das schon im Protokoll steht. */
+  let fullTold = null
+  /**
+   * Wo gerade ein Download etwas ablegt: Ort → Auftrag. Zwei gleich benannte kämen sich sonst in die Quere, und unter
+   * Windows sind „Film.mp4“ und „film.mp4“ dieselbe Datei.
+   */
+  const claimed = new Map()
+  const claim = (place, jobId) => {
+    const key = place.toLowerCase()
+    if ((claimed.get(key) ?? jobId) !== jobId) return false
+    claimed.set(key, jobId)
+    return true
+  }
   /** Seiten, die zuletzt nicht antworteten oder ablehnten: `{ reason, count, at, logged }`. */
   const troubledSites = new Map()
   const siteLoggedAt = new Map()
@@ -454,8 +510,8 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       true,
     )
     // Ins Protokoll und aufs Handy nur, was neu ist, sonst stünde es dort bei jedem Nachsehen. Liegt es an AniWorld oder
-    // SerienStream selbst, steht es dort einmal für alle (`noteSite`).
-    if ((isSiteTrouble(reason) && isAniworldUrl(job.url)) || (again && !(gone && times === DENIALS))) return
+    // SerienStream selbst oder am vollen Ziel, steht es dort einmal für alle (`noteSite`, `settleFull`).
+    if ((isSiteTrouble(reason) && isAniworldUrl(job.url)) || isNoRoom(reason) || (again && !(gone && times === DENIALS))) return
     store.addLog({
       category: 'retry',
       level: gone ? 'error' : 'warn',
@@ -471,6 +527,54 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     if (gone && settings.notifyOnFailure) await sendNotification(`Nicht gefunden: ${nameOf(job)}`, text, 'error')
   }
 
+  /** Wohin ein fertiger Download kommt. Ohne Verbindung zu Google bleibt er vorerst auf der Festplatte. */
+  function targetsOf({ storageTarget }) {
+    const wantsDrive = storageTarget === 'drive_only' || storageTarget === 'drive_and_local' || storageTarget === 'drive_and_webdav'
+    const webdav = storageTarget === 'webdav_only' || storageTarget === 'drive_and_webdav'
+    const drive = wantsDrive && driveAuth.isConnected()
+    const fellBack = wantsDrive && !drive && !webdav
+    return { drive, webdav, local: fellBack || storageTarget === 'local_only' || storageTarget === 'drive_and_local', fellBack }
+  }
+
+  /** Alle Ordner, die für einen Download Platz brauchen. */
+  const diskOf = (settings) => [settings.tempDir, ...(targetsOf(settings).local ? [settings.localDir] : [])]
+
+  /** Wie viel in Google Drive frei ist. Die Antwort gilt kurz weiter, damit nicht jede wartende Folge einzeln fragt. */
+  let driveRoom = { at: 0, bytes: null }
+  async function driveFree(fresh) {
+    if (fresh || Date.now() - driveRoom.at > 30_000) driveRoom = { at: Date.now(), bytes: await driveService.freeBytes().catch(() => null) }
+    return driveRoom.bytes
+  }
+
+  /**
+   * Welches Ziel voll ist, gefragt vor dem Laden: Sonst lüde jede wartende Folge ganz herunter und scheiterte erst beim
+   * Ablegen. Wie viel eine braucht, ist erst bekannt, wenn es einmal nicht reichte; bis dahin zählt eine übliche Folge.
+   */
+  async function fullTarget(job, settings) {
+    const disk = await lowestFree(diskOf(settings))
+    if (disk !== null && disk < Math.max(ROOM_FOR_ONE, job.reason === 'disk-full' ? 2 * (job.loadedBytes || 0) : 0)) return 'disk-full'
+    if (!targetsOf(settings).drive) return null
+    const drive = await driveFree(job.manualForce)
+    return drive !== null && drive < Math.max(ROOM_FOR_ONE, job.reason === 'drive-full' ? job.totalBytes || 0 : 0) ? 'drive-full' : null
+  }
+
+  /** Ein volles Ziel hält alle Downloads auf: Jeder wartet mit dem Grund, ins Protokoll und aufs Handy kommt er einmal. */
+  async function settleFull(job, reason, settings) {
+    const text = missText(reason)
+    await settleMiss(job, { reason, text, settings })
+    if (fullTold === reason) return
+    fullTold = reason
+    store.addLog({ category: 'storage', level: 'warn', title: MISS_TITLES[reason], message: text })
+    if (settings.notifyOnFailure) await sendNotification(MISS_TITLES[reason], text, 'warn')
+  }
+
+  /** Es wurde Platz gemacht: Was darauf gewartet hat, kommt gleich dran. */
+  function roomMade() {
+    const waiting = store.getQueue().filter((job) => job.status === 'retrying' && isNoRoom(job.reason))
+    for (const job of waiting) store.patchQueueItem(job.id, { status: 'queued', nextRetryAt: null })
+    if (waiting.length > 0) void pumpQueue()
+  }
+
   async function executeSingleJob(rawJob) {
     let job = rawJob
     try {
@@ -484,6 +588,8 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     }
     const controller = new AbortController()
     activeControllers.set(job.id, controller)
+    /** Abgebrochen oder kein Platz: Da hilft auch der nächste Hoster nicht. */
+    const hopeless = (err) => controller.signal.aborted || Boolean(noRoomReason(err))
     const settings = effectiveSettingsForJob(job)
     const localAddress = resolveBindIpv4(settings.bindAddress)
     const stageDir = path.join(settings.tempDir, job.id)
@@ -503,6 +609,12 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       // Von Hand gestartet, wird noch einmal gefragt – außer die Seite hat auch danach schon nicht geantwortet.
       if (resting && !(job.manualForce && job.updatedAt > resting.at)) {
         await settleMiss(job, { reason: resting.reason, text: missText(resting.reason, job.url), settings })
+        return
+      }
+      const full = await fullTarget(job, settings)
+      if (controller.signal.aborted) throw new Error('Abgebrochen')
+      if (full) {
+        await settleFull(job, full, settings)
         return
       }
       fs.mkdirSync(stageDir, { recursive: true })
@@ -711,7 +823,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                     } catch {}
                   }
                   downloadedPath = null
-                  if (controller.signal.aborted) throw embedErr
+                  if (hopeless(embedErr)) throw embedErr
                   noteYtdlp(providerName, embedErr)
                 }
               }
@@ -799,7 +911,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                 downloadedPath = await loadFile(stream.url, candidateFile, stream.referer)
               } catch (err) {
                 const isHls = Boolean(stream.isHls) || /\.m3u8(?:$|\?)/i.test(stream.url)
-                if (!isHls || controller.signal.aborted || !mediaTools.findFfmpeg()) throw err
+                if (!isHls || hopeless(err) || !mediaTools.findFfmpeg()) throw err
                 // Getrennte Tonspur oder eine andere Verschlüsselung: Das kann nur FFmpeg.
                 const ok = await mediaTools.remuxHlsWithFfmpeg({
                   m3u8Url: stream.url,
@@ -831,7 +943,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                 } catch {}
               }
               downloadedPath = null
-              if (controller.signal.aborted) throw streamErr
+              if (hopeless(streamErr)) throw streamErr
               lastStreamError = streamErr
               triedHosters.push(`${providerName} (${streamErr?.message || 'Fehler'})`)
               store.addLog({
@@ -885,7 +997,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                 } catch {}
               }
               downloadedPath = null
-              if (controller.signal.aborted) throw ytdlpStreamErr
+              if (hopeless(ytdlpStreamErr)) throw ytdlpStreamErr
               noteYtdlp(stream.provider || 'Stream', ytdlpStreamErr)
               if (!lastStreamError) lastStreamError = ytdlpStreamErr
             }
@@ -909,7 +1021,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
             usedHoster = 'yt-dlp'
             finalFileName = path.basename(downloadedPath)
           } catch (ytdlpErr) {
-            if (controller.signal.aborted) throw ytdlpErr
+            if (hopeless(ytdlpErr)) throw ytdlpErr
             noteYtdlp(siteOf(job.url), ytdlpErr)
             const reason = extracted ? 'no-stream' : reasonOf(report)
             // Sperrt der Hoster, ist die Datei weg oder antwortet niemand, sagt unser Satz mehr als der englische von yt-dlp.
@@ -939,7 +1051,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
             downloadedPath = await loadFile(job.url, candidateFile)
             usedHoster = 'HLS · Direkt'
           } catch (hlsErr) {
-            if (controller.signal.aborted) throw hlsErr
+            if (hopeless(hlsErr)) throw hlsErr
             if (mediaTools.findFfmpeg()) {
               const ok = await mediaTools.remuxHlsWithFfmpeg({
                 m3u8Url: job.url,
@@ -997,7 +1109,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
             usedHoster = 'yt-dlp'
             finalFileName = path.basename(downloadedPath)
           } catch (ytdlpErr) {
-            if (controller.signal.aborted) throw ytdlpErr
+            if (hopeless(ytdlpErr)) throw ytdlpErr
             const ytId = youtubeId(job.url)
             if (!ytId) throw ytdlpErr
             const ytInfo = await resolveYoutube(ytId).catch(() => null)
@@ -1040,40 +1152,46 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       const fileSize = fs.statSync(downloadedPath).size
       const ext = path.extname(finalFileName)
       const mime = mimeForExt(ext, settings.mode)
-      const wantsDrive =
-        settings.storageTarget === 'drive_only' ||
-        settings.storageTarget === 'drive_and_local' ||
-        settings.storageTarget === 'drive_and_webdav'
-      const wantsLocal = settings.storageTarget === 'local_only' || settings.storageTarget === 'drive_and_local'
-      const wantsWebdav = settings.storageTarget === 'webdav_only' || settings.storageTarget === 'drive_and_webdav'
-
-      let effectiveWantsDrive = wantsDrive
-      let effectiveWantsLocal = wantsLocal
-      let fellBackToLocal = false
-      if (effectiveWantsDrive && !driveAuth.isConnected()) {
-        effectiveWantsDrive = false
-        if (!wantsWebdav) {
-          effectiveWantsLocal = true
-          fellBackToLocal = true
+      const to = targetsOf(settings)
+      const before = job.seriesId ? store.getEpisodeIndex().downloaded[store.episodeKey(job.seriesId, job.season, job.episode)] : null
+      /** Liegt dort diese Folge von früher, wird sie ersetzt. Mit einer anderen Größe ist es inzwischen etwas Eigenes. */
+      const isOurs = (place, size) => (place === before?.localPath || place === before?.webdavPath) && (size === before.sizeBytes || size === 0)
+      /** Der Name, unter dem die Datei dorthin kommt. `placeOf` nennt den Ort zu einem Namen, `sizeAt`, wie groß dort eine ist. */
+      const nameFor = (placeOf, sizeAt) =>
+        freeName(finalFileName, fileSize, async (name) => {
+          const place = placeOf(name)
+          if (!claim(place, job.id)) return -1
+          const size = await sizeAt(place)
+          return isOurs(place, size) ? null : size
+        })
+      /** Ab jetzt zählt der Balken, was abgelegt ist. */
+      const startUpload = () => {
+        const startedAt = Date.now()
+        store.patchQueueItem(
+          job.id,
+          { status: 'uploading', progress: 0, loadedBytes: 0, totalBytes: fileSize, speedBps: 0, etaSeconds: null },
+          true,
+        )
+        return (loaded, total) => {
+          const speedBps = Math.round(loaded / Math.max(0.2, (Date.now() - startedAt) / 1000))
+          store.patchQueueItem(job.id, {
+            progress: total > 0 ? Math.round((loaded / total) * 100) : 100,
+            loadedBytes: loaded,
+            totalBytes: total,
+            speedBps,
+            etaSeconds: total > loaded && speedBps > 0 ? Math.round((total - loaded) / speedBps) : 0,
+          })
         }
       }
 
       let driveFile = null
       let driveRelPath = null
 
-      if (effectiveWantsDrive) {
-        store.patchQueueItem(
-          job.id,
-          {
-            status: 'uploading',
-            progress: 0,
-            speedBps: 0,
-            etaSeconds: null,
-          },
-          true,
-        )
+      if (to.drive) {
+        const onUpload = startUpload()
         let targetSegments = ['Heruntergeladen']
         let targetFolderId = null
+        let driveName = finalFileName
         if (job.seriesTitle) {
           // Bestehenden Serien-/Staffelordner wiederverwenden (über Serien-ID der vorhandenen
           // Folgen oder tolerant verglichenen Namen) statt blind einen neuen anzulegen.
@@ -1084,76 +1202,61 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           })
           targetSegments = resolved.segments
           targetFolderId = resolved.folderId
+        } else {
+          const folderId = await driveService.ensureFolderPath(targetSegments)
+          targetFolderId = folderId
+          driveName = await nameFor(
+            (name) => `Google Drive/${name}`,
+            async (place) => (await driveService.findFileInFolder(folderId, path.posix.basename(place)))?.size ?? null,
+          )
         }
         const appProperties =
           job.seriesId && typeof job.season === 'number' && typeof job.episode === 'number'
             ? hintProperties({ series: job.seriesId, season: job.season, episode: job.episode })
             : undefined
 
-        const upStart = Date.now()
-        driveFile = await driveService.uploadFileToDrive(targetSegments, finalFileName, downloadedPath, {
+        driveFile = await driveService.uploadFileToDrive(targetSegments, driveName, downloadedPath, {
           mime,
           appProperties,
           folderId: targetFolderId,
           signal: controller.signal,
-          onProgress: (loaded, total) => {
-            const elapsed = Math.max(0.2, (Date.now() - upStart) / 1000)
-            const speedBps = Math.round(loaded / elapsed)
-            store.patchQueueItem(job.id, {
-              progress: total > 0 ? Math.round((loaded / total) * 100) : 100,
-              loadedBytes: loaded,
-              totalBytes: total,
-              speedBps,
-              etaSeconds: total > loaded && speedBps > 0 ? Math.round((total - loaded) / speedBps) : 0,
-            })
-          },
+          onProgress: onUpload,
         })
-        driveRelPath = `${targetSegments.join('/')}/${finalFileName}`
+        driveRelPath = `${targetSegments.join('/')}/${driveName}`
       }
 
       let savedLocalPath = null
-      if (effectiveWantsLocal) {
+      if (to.local) {
         const subDir = job.seriesTitle
           ? resolveLocalSeasonDir(settings.localDir, job.seriesTitle, job.season ?? 1, settings.localNamingScheme).dir
           : settings.localDir
         fs.mkdirSync(subDir, { recursive: true })
-        savedLocalPath = path.join(subDir, finalFileName)
-        if (!wantsWebdav) {
-          try {
-            await fs.promises.rename(downloadedPath, savedLocalPath)
-          } catch (moveErr) {
-            if (moveErr?.code !== 'EXDEV') throw moveErr
-            await fs.promises.copyFile(downloadedPath, savedLocalPath)
-          }
-        } else {
-          await fs.promises.copyFile(downloadedPath, savedLocalPath)
-        }
+        savedLocalPath = path.join(subDir, await nameFor((name) => path.join(subDir, name), sizeOnDisk))
+        await moveFile(downloadedPath, savedLocalPath)
       }
 
       let webdavRelPath = null
-      if (wantsWebdav) {
-        store.patchQueueItem(
-          job.id,
-          {
-            status: 'uploading',
-            progress: 50,
-            speedBps: 0,
-            etaSeconds: null,
-          },
-          true,
-        )
-        const targetSegments = job.seriesTitle
+      const webdav = { url: settings.webdavUrl, username: settings.webdavUsername, password: settings.webdavPassword }
+      if (to.webdav) {
+        const onUpload = startUpload()
+        const segments = job.seriesTitle
           ? [localSeriesFolderName(job.seriesTitle), localSeasonDirName(job.season ?? 1, settings.localNamingScheme)]
           : ['Heruntergeladen']
+        const folder = webdavFolders(settings.webdavBasePath, segments).join('/')
+        const fileName = await nameFor(
+          (name) => path.posix.join(folder, name),
+          // Brach der letzte Versuch mitten im Hochladen ab, liegt dort noch die halbe Datei. Die wird ersetzt.
+          async (relPath) => (relPath === job.webdavPart ? null : webdavFileSize({ ...webdav, relPath, signal: controller.signal })),
+        )
+        store.patchQueueItem(job.id, { webdavPart: path.posix.join(folder, fileName) }, true)
         const uploaded = await uploadFileToWebdav({
-          url: settings.webdavUrl,
-          username: settings.webdavUsername,
-          password: settings.webdavPassword,
+          ...webdav,
           basePath: settings.webdavBasePath,
-          segments: targetSegments,
-          fileName: finalFileName,
+          segments,
+          fileName,
           localFilePath: downloadedPath,
           mime,
+          onProgress: onUpload,
           signal: controller.signal,
         })
         webdavRelPath = uploaded.relPath
@@ -1163,18 +1266,16 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         if (job.upgradeFromDriveFileId && driveFile?.id && job.upgradeFromDriveFileId !== driveFile.id && driveAuth.isConnected()) {
           await driveService.setTrashed(job.upgradeFromDriveFileId, true).catch(() => {})
         }
-        if (job.upgradeFromLocalPath && job.upgradeFromLocalPath !== savedLocalPath) {
+        const oldLocal = job.upgradeFromLocalPath
+        if (oldLocal && oldLocal !== savedLocalPath && isOurs(oldLocal, sizeOnDisk(oldLocal))) {
           try {
-            fs.rmSync(job.upgradeFromLocalPath, { force: true })
+            fs.rmSync(oldLocal, { force: true })
           } catch {}
         }
-        if (job.upgradeFromWebdavPath && job.upgradeFromWebdavPath !== webdavRelPath && settings.webdavUrl) {
-          await deleteWebdavFile({
-            url: settings.webdavUrl,
-            username: settings.webdavUsername,
-            password: settings.webdavPassword,
-            relPath: job.upgradeFromWebdavPath,
-          }).catch(() => {})
+        const oldDav = job.upgradeFromWebdavPath
+        if (oldDav && oldDav !== webdavRelPath && settings.webdavUrl) {
+          const size = await webdavFileSize({ ...webdav, relPath: oldDav }).catch(() => null)
+          if (isOurs(oldDav, size)) await deleteWebdavFile({ ...webdav, relPath: oldDav }).catch(() => {})
         }
       }
 
@@ -1209,12 +1310,15 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           driveFileId: driveFile?.id || null,
           drivePath: driveRelPath,
           localPath: savedLocalPath,
+          webdavPath: webdavRelPath,
+          webdavPart: null,
           completedAt: Date.now(),
           error: null,
         },
         true,
       )
 
+      fullTold = null
       const locationLabel = driveRelPath
         ? `Sondra/${driveRelPath}`
         : webdavRelPath
@@ -1224,7 +1328,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         category: 'download',
         level: 'info',
         title: job.isUpgrade ? `Sprach-Upgrade: ${finalFileName}` : `Geladen: ${finalFileName}`,
-        message: `Gespeichert unter ${locationLabel} (${(fileSize / (1024 * 1024)).toFixed(1)} MB via ${usedHoster})${fellBackToLocal ? ' · Google Drive nicht verbunden, lokal gesichert' : ''}.`,
+        message: `Gespeichert unter ${locationLabel} (${(fileSize / (1024 * 1024)).toFixed(1)} MB via ${usedHoster})${to.fellBack ? ' · Google Drive nicht verbunden, lokal gesichert' : ''}.`,
         seriesId: job.seriesId,
         seriesTitle: job.seriesTitle,
         season: job.season,
@@ -1240,6 +1344,9 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           : sendNotification(`Fertig: ${path.parse(finalFileName).name}`, `Der Download wurde in ${place} geladen.`, 'info'))
       }
     } catch (error) {
+      // Gemessen, solange der halbe Download noch daliegt; FFmpeg sagt nicht, dass ihm der Platz ausging.
+      const outOfDisk = ((await lowestFree(diskOf(settings))) ?? Infinity) < 50 * 1024 * 1024
+      const full = noRoomReason(error) ?? (outOfDisk ? 'disk-full' : null)
       try {
         fs.rmSync(stageDir, { recursive: true, force: true })
       } catch {}
@@ -1247,6 +1354,10 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       // Abgebrochen wird nur von Hand – oder weil Sondra AD beendet wird: Dann beginnt der Auftrag beim nächsten Start neu.
       if (controller.signal.aborted) {
         store.patchQueueItem(job.id, stopping ? { status: 'queued', progress: 0, speedBps: 0, etaSeconds: null } : CANCELLED, true)
+        return
+      }
+      if (full) {
+        await settleFull(job, full, settings)
         return
       }
 
@@ -1318,6 +1429,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       try {
         fs.rmSync(stageDir, { recursive: true, force: true })
       } catch {}
+      for (const [place, jobId] of claimed) if (jobId === job.id) claimed.delete(place)
       activeControllers.delete(job.id)
     }
   }
@@ -1357,7 +1469,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         if ((!cfg.enabled || !bwState.allowed) && !hasForced) break
 
         if (cfg.pauseOnLowSpace && Number(cfg.minFreeLocalGb) > 0) {
-          const freeBytes = getLocalFreeBytes(cfg.tempDir)
+          const freeBytes = await lowestFree(diskOf(cfg))
           const minBytes = Number(cfg.minFreeLocalGb) * 1024 * 1024 * 1024
           if (freeBytes !== null && freeBytes < minBytes) {
             if (now - lastLowSpaceLogAt > 15 * 60_000) {
@@ -1379,11 +1491,13 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           }
         }
 
+        // Während der Messung eben kann jemand etwas abgebrochen oder Sondra AD beendet haben: Es zählt der Stand von jetzt.
+        if (stopping || holding) break
         const concurrency = Math.max(1, Math.min(4, Number(cfg.concurrency) || 1))
         const activeCount = activeControllers.size
         if (activeCount >= concurrency) break
 
-        const eligible = refreshed.filter((item) => {
+        const eligible = store.getQueue().filter((item) => {
           if (item.status !== 'queued' || activeControllers.has(item.id)) return false
           if ((!cfg.enabled || !bwState.allowed) && !item.manualForce) return false
           if (item.seriesId) {
@@ -1677,6 +1791,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     restingSite,
     askSitesAgain,
     retryWaiting,
+    roomMade,
     retryJob,
     retryAllFailed,
     cancelJob,

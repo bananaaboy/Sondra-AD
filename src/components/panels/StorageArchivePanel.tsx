@@ -1,26 +1,11 @@
 import { useEffect, useState } from 'react'
 import { apiCall, useAppStore } from '../../state/appStore'
-import { episodeLabel, formatBytes } from '../../lib/format'
+import { cleanupHead, cleanupNote, type CleanupPlan } from '../../lib/cleanup'
+import { episodeLabel, formatAmount, formatBytes } from '../../lib/format'
 import { concealText } from '../../lib/locked'
 import type { InactivityAction } from '../../types'
 import { PanelHead } from '../PageHead'
 import { Button, Card, Field, Notice, SectionHead, Select, Stat, TextInput, Toggle } from '../ui/primitives'
-
-interface CleanupPreview {
-  neededDriveBytes: number
-  neededLocalBytes: number
-  reclaimableBytes: number
-  deletedCount?: number
-  deletedBytes?: number
-  candidates: {
-    target: 'drive' | 'local'
-    reason: string
-    id: string
-    name: string
-    path: string
-    sizeBytes: number
-  }[]
-}
 
 interface ArchivePreview {
   processed?: number
@@ -75,7 +60,7 @@ export function StorageArchivePanel() {
   const refreshStorage = useAppStore((s) => s.refreshStorage)
   const bootstrap = useAppStore((s) => s.bootstrap)
 
-  const [cleanupPreview, setCleanupPreview] = useState<CleanupPreview | null>(null)
+  const [cleanupPreview, setCleanupPreview] = useState<CleanupPlan | null>(null)
   const [archivePreview, setArchivePreview] = useState<ArchivePreview | null>(null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [statusNote, setStatusNote] = useState<string | null>(null)
@@ -100,16 +85,8 @@ export function StorageArchivePanel() {
     setBusyAction(dryRun ? 'cleanup-preview' : 'cleanup-run')
     setStatusNote(null)
     try {
-      const res = await apiCall<CleanupPreview>('storage/cleanup', { body: { dryRun } })
-      setCleanupPreview(res)
-      if (!dryRun) {
-        await refreshStorage()
-        setStatusNote(
-          res.deletedCount
-            ? `${res.deletedCount} Datei(en) gelöscht (${formatBytes(res.deletedBytes || 0)} freigegeben).`
-            : 'Speicher liegt innerhalb der eingestellten Grenzen — nichts zu löschen.',
-        )
-      }
+      setCleanupPreview(await apiCall<CleanupPlan>('storage/cleanup', { body: { dryRun } }))
+      if (!dryRun) await refreshStorage()
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : String(err))
     } finally {
@@ -128,7 +105,7 @@ export function StorageArchivePanel() {
         await bootstrap()
         setStatusNote(
           res.processed
-            ? `${res.processed} inaktive Datei(en) verarbeitet.`
+            ? `${formatAmount(res.processed, 'inaktive Datei', 'inaktive Dateien')} verarbeitet.`
             : 'Aktuell überschreitet keine Serie die eingestellte Inaktivitäts-Frist.',
         )
       }
@@ -300,7 +277,7 @@ export function StorageArchivePanel() {
 
           <Field
             label="Mindestens frei halten auf lokaler Platte (GB)"
-            hint="Schützt Server und Laptop vor volllaufender Festplatte."
+            hint="Löscht dafür nur Folgen, die Sondra AD selbst geladen hat. Ihre anderen Dateien im Zielordner bleiben liegen."
           >
             <TextInput
               type="number"
@@ -372,16 +349,9 @@ export function StorageArchivePanel() {
 
         {cleanupPreview ? (
           <Card tone="mint" className="flex flex-col gap-[8px]">
-            <p className="text-small font-semibold text-ink">
-              Bereinigungs-Plan: {cleanupPreview.candidates.length} Datei(en) ({formatBytes(cleanupPreview.reclaimableBytes)})
-            </p>
-            <p className="value text-micro text-muted">
-              Freizugebender Bedarf — Drive: {formatBytes(cleanupPreview.neededDriveBytes)} · Lokal:{' '}
-              {formatBytes(cleanupPreview.neededLocalBytes)}
-            </p>
-            {cleanupPreview.candidates.length === 0 ? (
-              <p className="text-small text-prose">Aktuell müssen keine Dateien gelöscht werden.</p>
-            ) : (
+            <p className="text-small font-semibold text-ink">{cleanupHead(cleanupPreview)}</p>
+            <p className="text-small text-prose">{cleanupNote(cleanupPreview)}</p>
+            {cleanupPreview.candidates.length > 0 ? (
               <ul className="flex max-h-[220px] flex-col overflow-y-auto">
                 {cleanupPreview.candidates.map((c) => (
                   <li key={c.id} className="flex items-baseline justify-between gap-[12px] border-t border-line py-[6px] text-small">
@@ -392,7 +362,7 @@ export function StorageArchivePanel() {
                   </li>
                 ))}
               </ul>
-            )}
+            ) : null}
           </Card>
         ) : null}
       </section>
@@ -482,7 +452,7 @@ export function StorageArchivePanel() {
         {archivePreview?.planned ? (
           <Card tone="mint" className="flex flex-col gap-[8px]">
             <p className="text-small font-semibold text-ink">
-              Inaktivitäts-Vorschau: {archivePreview.planned.length} betroffene Datei(en)
+              Betroffen: {formatAmount(archivePreview.planned.length, 'inaktive Datei', 'inaktive Dateien')}
             </p>
             {archivePreview.planned.length === 0 ? (
               <p className="text-small text-prose">Keine Datei überschreitet derzeit die Frist von {config.inactivityDays} Tagen.</p>

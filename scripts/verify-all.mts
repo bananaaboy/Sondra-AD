@@ -14,8 +14,11 @@ import { resolveBindIpv4 } from '../engine/mediaTools.mjs'
 import { createStore } from '../engine/store.mjs'
 import { downloadHlsSegmentsNative } from '../engine/transfer.mjs'
 import { verifyDesktop } from './verify-desktop.mts'
+import { verifyMerkliste } from './verify-merkliste.mts'
 import { verifyReasons } from './verify-reasons.mts'
 import { verifyReleases } from './verify-releases.mts'
+import { verifyNames } from './verify-names.mts'
+import { verifySpace } from './verify-space.mts'
 import { verifyTransfer } from './verify-transfer.mts'
 import { dispatchPushNotifications } from '../engine/pushNotify.mjs'
 import { testWebdavConnection, uploadFileToWebdav } from '../engine/webdavClient.mjs'
@@ -66,7 +69,7 @@ function startMockEcosystem() {
   const driveFiles = new Map()
   const uploadSessions = new Map()
   let nextId = 1
-  let quotaLimitBytes = 20 * 1024 * 1024
+  let quotaLimitBytes = 20 * 1024 ** 3
   let otherUsageBytes = 2 * 1024 * 1024
 
   let voeShouldFail = true
@@ -897,6 +900,21 @@ async function main() {
     const dlIdx = engine.store.getEpisodeIndex().downloaded['frieren-id::S2E1']
     assert.ok(dlIdx)
     assert.ok(dlIdx.drivePath.startsWith('Serien/Frieren/Staffel 2/'))
+
+    // Auf die Festplatte ausgelagert: Eine eigene Datei gleichen Namens bleibt dort, wie sie ist.
+    const shelf = path.join(workDir, 'Archiv', 'Frieren', 'Staffel 2')
+    fs.mkdirSync(shelf, { recursive: true })
+    fs.writeFileSync(path.join(shelf, dlIdx.fileName), 'eigene Fassung')
+    mock.driveFiles.get(dlIdx.driveFileId).modifiedTime = new Date(sixtyDaysAgo).toISOString()
+    engine.store.saveConfig({ localArchiveDir: path.join(workDir, 'Archiv'), inactivityActions: ['offload_local'] })
+    assert.equal((await engine.scheduler.runInactivityCheck({ dryRun: false })).processed, 1)
+    const shelved = engine.store.getEpisodeIndex().archived['frieren-id::S2E1']
+    assert.deepEqual(fs.readdirSync(shelf).sort(), [dlIdx.fileName.replace('.mp4', ' (2).mp4'), dlIdx.fileName])
+    assert.equal(fs.readFileSync(path.join(shelf, dlIdx.fileName), 'utf8'), 'eigene Fassung')
+    assert.equal(fs.statSync(shelved.localArchivePath).size, dlIdx.sizeBytes)
+    await engine.scheduler.restoreFromArchive({ seriesId: 'frieren-id', season: 2, episode: 1 })
+    assert.equal(engine.store.getEpisodeIndex().downloaded['frieren-id::S2E1'].drivePath, dlIdx.drivePath)
+    assert.deepEqual(fs.readdirSync(shelf), [dlIdx.fileName])
 
     console.log('9. Prüfe Staffel-spezifische Regeln & Alle-abbrechen …')
     engine.worker.clearCompletedJobs()
@@ -1945,6 +1963,13 @@ async function main() {
 
     console.log('19. Prüfe Gründe statt „kein Stream“, stumme Seiten, ehrliche Prüfungen & Auswahl aus einem Serienlink …')
     await verifyReasons(workDir)
+
+    console.log('20. Prüfe Aufräumen auf der Festplatte (nie fremde oder ungesehene Dateien), volle Ziele & gleiche Namen …')
+    await verifySpace(workDir)
+    await verifyNames(workDir)
+
+    console.log('21. Prüfe Merkliste: was ungesehen ist, wie viel davon da ist & Filme in „Als Nächstes“ …')
+    verifyMerkliste()
 
     console.log('Alle Prüfungen erfolgreich bestanden.')
   } finally {
