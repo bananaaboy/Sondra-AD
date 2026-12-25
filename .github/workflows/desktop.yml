@@ -377,17 +377,17 @@ jobs:
           $changes = ($entry.items | ForEach-Object { "- $_" }) -join "`n"
 
           $notes = @"
-          Sondra AD $version — Automatischer Hintergrund-Downloader fuer die Sondra-Merkliste (Windows & Server).
+          Sondra AD $version — Automatischer Hintergrund-Downloader für die Sondra-Merkliste (Windows & Server).
 
           **Neu in $version**
 
           $changes
 
-          **Installieren:** ``Sondra-AD-Setup.exe`` herunterladen und ausfuehren — auf Windows-Rechnern mit Arm-Prozessor ``Sondra-AD-Setup-arm64.exe``. Stille Installation: ``Sondra-AD-Setup-$version.exe /S``
+          **Installieren:** ``Sondra-AD-Setup.exe`` herunterladen und ausführen — auf Windows-Rechnern mit Arm-Prozessor ``Sondra-AD-Setup-arm64.exe``. Stille Installation: ``Sondra-AD-Setup-$version.exe /S``
 
           **Ohne Installation:** ``Sondra-AD-Portable.exe`` (Arm: ``Sondra-AD-Portable-arm64.exe``) startet ohne Setup; alle Daten liegen daneben im Ordner ``Sondra-AD-Daten``.
 
-          **Aktualisieren:** Sondra AD sucht automatisch nach neuen Fassungen, laedt sie im Hintergrund und installiert sie per Klick oben in der Kopfleiste.
+          **Aktualisieren:** Sondra AD sucht automatisch nach neuen Fassungen, lädt sie im Hintergrund und installiert sie per Klick oben in der Kopfleiste.
           "@
 
           $extra = @("$($setup.FullName).blockmap", "$($armSetup.FullName).blockmap") | Where-Object { Test-Path $_ }
