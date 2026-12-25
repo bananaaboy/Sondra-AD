@@ -181,6 +181,8 @@ export function WatchlistPanel() {
       await checkNow(id)
       setCheckedId(id)
       window.setTimeout(() => setCheckedId((now) => (now === id ? null : now)), 4000)
+    } catch {
+      /* Fehler ist bereits im Store gesetzt */
     } finally {
       setCheckingId(null)
     }
@@ -201,7 +203,7 @@ export function WatchlistPanel() {
             <Button size="sm" onClick={() => openAddDialog()}>
               Serie hinzufügen
             </Button>
-            <Button variant="quiet" size="sm" disabled={checking} onClick={() => void checkNow()}>
+            <Button variant="quiet" size="sm" disabled={checking} onClick={() => void checkNow().catch(() => {})}>
               {checking ? 'Prüft …' : 'Alle prüfen'}
             </Button>
             {drive?.connected ? (
@@ -597,22 +599,25 @@ function SeriesOverrideDialog({
   const discoveredNumbers = (() => {
     const nums = new Set<number>()
     for (const s of item.seasons || []) {
-      if (s.number > 0) nums.add(s.number)
+      if (s.number >= 0) nums.add(s.number)
     }
     const maxS = Math.max(item.onlineAvailable?.maxSeason || 0, item.season || 1, 1)
     for (let i = 1; i <= maxS; i += 1) nums.add(i)
+    if (item.season === 0) nums.add(0)
     for (const key of Object.keys(current?.seasonRules || {})) {
       const n = Number(key)
-      if (Number.isFinite(n) && n > 0) nums.add(n)
+      if (Number.isFinite(n) && n >= 0) nums.add(n)
     }
     return [...nums].sort((a, b) => a - b)
   })()
 
+  const hasRegularSeason = discoveredNumbers.some((n) => n > 0)
   const [seasonNumbers, setSeasonNumbers] = useState<number[]>(discoveredNumbers)
   const [seasonRules, setSeasonRules] = useState<Record<string, SeasonDownloadRule>>(() => {
     const init: Record<string, SeasonDownloadRule> = {}
     for (const n of discoveredNumbers) {
       const existing = current?.seasonRules?.[String(n)]
+      const defaultEnabled = n === 0 ? item.season === 0 || !hasRegularSeason : true
       init[String(n)] = existing
         ? {
             enabled: existing.enabled !== false,
@@ -620,7 +625,7 @@ function SeriesOverrideDialog({
             toEpisode: existing.toEpisode ?? null,
             maxEpisodes: existing.maxEpisodes ?? null,
           }
-        : { enabled: true, fromEpisode: null, toEpisode: null, maxEpisodes: null }
+        : { enabled: defaultEnabled, fromEpisode: null, toEpisode: null, maxEpisodes: null }
     }
     return init
   })
@@ -670,7 +675,8 @@ function SeriesOverrideDialog({
       const fromEpisode = typeof r.fromEpisode === 'number' && r.fromEpisode > 0 ? r.fromEpisode : null
       const toEpisode = typeof r.toEpisode === 'number' && r.toEpisode > 0 ? r.toEpisode : null
       const maxEpisodes = typeof r.maxEpisodes === 'number' && r.maxEpisodes > 0 ? r.maxEpisodes : null
-      if (!r.enabled || fromEpisode || toEpisode || maxEpisodes) {
+      const defaultEnabled = n === 0 ? item.season === 0 || !hasRegularSeason : true
+      if (r.enabled !== defaultEnabled || fromEpisode || toEpisode || maxEpisodes) {
         hasCustomSeasonRule = true
       }
       cleanedRules[String(n)] = {
@@ -734,7 +740,7 @@ function SeriesOverrideDialog({
 
           <div className="divide-y divide-line rounded-card bg-panel-soft/60 px-[12px] ring-1 ring-inset ring-line">
             {seasonNumbers.map((num) => {
-              const r = seasonRules[String(num)] || { enabled: true }
+              const r = seasonRules[String(num)] || { enabled: num > 0 }
               const epCount = seasonEpisodeCounts.get(num)
               return (
                 <div
@@ -743,8 +749,12 @@ function SeriesOverrideDialog({
                 >
                   <div className="flex items-center gap-[8px]">
                     <Toggle
-                      label={`Staffel ${num}`}
-                      hint={typeof epCount === 'number' ? `${epCount} Folgen` : undefined}
+                      label={num === 0 ? 'Filme' : `Staffel ${num}`}
+                      hint={
+                        typeof epCount === 'number'
+                          ? `${epCount} ${num === 0 ? (epCount === 1 ? 'Film' : 'Filme') : 'Folgen'}`
+                          : undefined
+                      }
                       checked={r.enabled !== false}
                       onChange={(val) => updateSeasonRule(num, { enabled: val })}
                     />

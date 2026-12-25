@@ -8,8 +8,10 @@ import path from 'node:path'
 process.env.SONDRA_TEST_ALLOW_LOCAL = '1'
 
 import { createEngineServer } from '../engine/httpServer.mjs'
-import { computeNextShutdownAt, nameOfLink } from '../engine/scheduler.mjs'
-import { getSeriesUsedBytes, isInsideTimeWindow, resolveEffectiveBandwidthKbps } from '../engine/downloaderWorker.mjs'
+import { computeNextShutdownAt, nameOfLink, normalizeInputUrl } from '../engine/scheduler.mjs'
+import { createDownloaderWorker, getSeriesUsedBytes, isInsideTimeWindow, resolveEffectiveBandwidthKbps } from '../engine/downloaderWorker.mjs'
+import { resolveBindIpv4 } from '../engine/mediaTools.mjs'
+import { createStore } from '../engine/store.mjs'
 import { downloadHlsSegmentsNative } from '../engine/transfer.mjs'
 import { verifyDesktop } from './verify-desktop.mts'
 import { verifyReleases } from './verify-releases.mts'
@@ -1707,6 +1709,238 @@ async function main() {
 
     console.log('17. Prüfe Windows-App: Logo, Verknüpfungen, Fenster, Fragen beim Beenden und vor Updates …')
     await verifyDesktop(workDir)
+
+    console.log('18. Prüfe 1.1.2-Fixes: Netzwerkbindung, yt-dlp-Fallback, Staffel 0, Done-Schutz, maxEpisodes & Sofort-Prüfung …')
+    {
+      // Standard-Bindung erzwingt keine feste lokale IP (Multi-NIC/VPN/IPv6-kompatibel).
+      assert.equal(resolveBindIpv4('default'), null)
+      assert.equal(resolveBindIpv4(''), null)
+      assert.equal(resolveBindIpv4('203.0.113.42'), null)
+      assert.equal(
+        normalizeInputUrl('aniworld.to/anime/frieren/staffel-1/episode-1'),
+        'https://aniworld.to/anime/frieren/staffel-1/episode-1',
+      )
+
+      // 18a. downloaderWorker: Fällt der direkte Stream aus, greift der yt-dlp-Fallback über ensureYtdlp
+      //      (kein Absturz mehr durch nicht existierendes mediaTools.findYtdlp).
+      const subDir = path.join(workDir, 'fix-112')
+      const ytdlpWorkStore = createStore(path.join(subDir, 'ytdlp-store'))
+      ytdlpWorkStore.saveConfig({
+        enabled: true,
+        storageTarget: 'local_only',
+        localDir: path.join(subDir, 'local-out'),
+        tempDir: path.join(subDir, 'temp-out'),
+      })
+      const ytdlpMockSrv = http.createServer((req, res) => {
+        const u = req.url || '/'
+        if (u === '/anime/yt-fallback/staffel-1/episode-1') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+          return res.end(`
+            <h1 class="episode-title"><span class="episode-title__context">YT Fallback · Staffel 1 · Episode 1</span><span class="episode-title__main">Start</span></h1>
+            <button class="hb-host-item" data-link-id="1" data-play-url="/r?t=v1" data-provider-name="Vidmoly" data-language-label="Deutsch · Untertitel" data-language-id="3"></button>
+          `)
+        }
+        if (u === '/r?t=v1') {
+          res.writeHead(302, { Location: `${ytBase}/vidmoly/embed-f1.html` })
+          return res.end()
+        }
+        if (u === '/vidmoly/embed-f1.html') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+          return res.end(`<script>sources: [{ file: "${ytBase}/broken-stream.m3u8" }]</script>`)
+        }
+        if (u === '/broken-stream.m3u8') {
+          res.writeHead(503).end('stream down')
+          return
+        }
+        res.writeHead(404).end('not found')
+      })
+      await new Promise<void>((r) => ytdlpMockSrv.listen(0, '127.0.0.1', r))
+      const ytBase = `http://127.0.0.1:${(ytdlpMockSrv.address() as { port: number }).port}`
+      let ytdlpCalledWith: string | null = null
+      try {
+        const mockTools = {
+          ensureYtdlp: async () => ({ bin: 'mock-yt-dlp', version: '2026.12.01' }),
+          locateYtdlp: async () => ({ bin: 'mock-yt-dlp', version: '2026.12.01' }),
+          findFfmpeg: () => null,
+          downloadViaYtdlp: async ({ url, outputPathNoExt }: { url: string; outputPathNoExt: string }) => {
+            ytdlpCalledWith = url
+            const outFile = `${outputPathNoExt}.mp4`
+            fs.mkdirSync(path.dirname(outFile), { recursive: true })
+            const mp4 = Buffer.alloc(1024, 0)
+            mp4.write('\0\0\0\x18ftypisom', 0, 'latin1')
+            fs.writeFileSync(outFile, mp4)
+            return outFile
+          },
+        }
+        const testWorker = createDownloaderWorker({
+          store: ytdlpWorkStore,
+          driveAuth: { isConnected: () => false },
+          driveService: {},
+          mediaTools: mockTools,
+        })
+        const { job } = testWorker.enqueueJob({
+          url: `${ytBase}/anime/yt-fallback/staffel-1/episode-1`,
+          title: 'YT Fallback - S01E01',
+          seriesId: 'yt-fb',
+          seriesTitle: 'YT Fallback',
+          season: 1,
+          episode: 1,
+          manualForce: true,
+        })
+        const deadline = Date.now() + 8000
+        while (Date.now() < deadline) {
+          const cur = ytdlpWorkStore.getQueue().find((q: { id: string }) => q.id === job.id)
+          if (cur && cur.status === 'completed') break
+          if (cur && (cur.status === 'failed' || cur.status === 'retrying')) {
+            throw new Error(`yt-dlp-Fallback schlug unerwartet fehl: ${cur.error}`)
+          }
+          await new Promise((r) => setTimeout(r, 40))
+        }
+        const doneJob = ytdlpWorkStore.getQueue().find((q: { id: string }) => q.id === job.id)
+        assert.equal(doneJob?.status, 'completed')
+        assert.equal(ytdlpCalledWith, `${ytBase}/vidmoly/embed-f1.html`)
+        assert.ok(String(doneJob?.activeHoster || '').includes('yt-dlp'))
+      } finally {
+        ytdlpMockSrv.closeAllConnections?.()
+        await new Promise((r) => ytdlpMockSrv.close(r))
+      }
+
+      // 18b. Auto-Download: Staffel 0 (Filme), Done ohne seasons, maxEpisodes ab aktuellem Stand & Sofort-Prüfung bei Regel-Änderung.
+      let seriesPageHits = 0
+      const autoSrv = http.createServer((req, res) => {
+        const u = req.url || '/'
+        if (u === '/anime/rule-show') {
+          seriesPageHits += 1
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+          return res.end(`
+            <h1 class="series-hero__title">Rule Show</h1>
+            <a href="/anime/rule-show/staffel-0" data-season-pill="0">Filme</a>
+            <a href="/anime/rule-show/staffel-1" data-season-pill="1">1</a>
+            <a href="/anime/rule-show/staffel-2" data-season-pill="2">2</a>
+            <table><tbody>
+              <tr class="episode-row" onclick="window.location='/anime/rule-show/staffel-1/episode-1'"><th class="episode-number-cell">1</th></tr>
+              <tr class="episode-row" onclick="window.location='/anime/rule-show/staffel-1/episode-2'"><th class="episode-number-cell">2</th></tr>
+              <tr class="episode-row" onclick="window.location='/anime/rule-show/staffel-1/episode-3'"><th class="episode-number-cell">3</th></tr>
+            </tbody></table>
+          `)
+        }
+        if (u === '/anime/rule-show/staffel-0') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+          return res.end(`
+            <h1 class="series-hero__title">Rule Show</h1>
+            <tr class="episode-row" onclick="window.location='/anime/rule-show/staffel-0/episode-1'"><th class="episode-number-cell">1</th></tr>
+            <tr class="episode-row" onclick="window.location='/anime/rule-show/staffel-0/episode-2'"><th class="episode-number-cell">2</th></tr>
+          `)
+        }
+        if (u === '/anime/rule-show/staffel-2') {
+          // Neu angekündigte leere Staffel ohne Folgen darf kein E01 erfinden.
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+          return res.end(`<html><body><h1 class="series-hero__title">Rule Show</h1><p>Bald verfügbar</p></body></html>`)
+        }
+        res.writeHead(404).end('not found')
+      })
+      await new Promise<void>((r) => autoSrv.listen(0, '127.0.0.1', r))
+      const autoBase = `http://127.0.0.1:${(autoSrv.address() as { port: number }).port}`
+      const autoEngine = await createEngineServer({
+        rootDir: path.join(subDir, 'no-site'),
+        dataDir: path.join(subDir, 'auto-engine'),
+        port: 0,
+      })
+      try {
+        autoEngine.scheduler.stop()
+        autoEngine.store.saveConfig({
+          enabled: false,
+          backlogMode: 'from_current',
+          watchStatuses: ['watching', 'done'],
+        })
+
+        // Done-Serie ohne gespeichertes seasons-Array darf keine alten Folgen (S01E01-E03) nachladen.
+        autoEngine.store.saveMerkliste([
+          normalizeMerkItem({
+            id: 'done-no-seasons',
+            title: 'Rule Show',
+            url: `${autoBase}/anime/rule-show`,
+            status: 'done',
+            season: 1,
+            episode: 3,
+          }),
+        ])
+        const doneRes = await autoEngine.scheduler.runCheckCycle({ reason: 'manual', seriesId: 'done-no-seasons' })
+        assert.equal(doneRes.totalQueued, 0, 'Abgeschlossene Serie ohne seasons lädt keine alten Folgen nach')
+
+        // Reines maxEpisodes=1 ohne fromEpisode/toEpisode zählt ab curEpisode=2 (nicht ab E01).
+        autoEngine.store.saveMerkliste([
+          normalizeMerkItem({
+            id: 'max-only',
+            title: 'Rule Show',
+            url: `${autoBase}/anime/rule-show`,
+            status: 'watching',
+            season: 1,
+            episode: 2,
+          }),
+        ])
+        autoEngine.store.saveConfig({
+          enabled: false,
+          backlogMode: 'from_current',
+          seriesOverrides: {
+            'max-only': {
+              enabled: true,
+              seasonRules: { '1': { enabled: true, maxEpisodes: 1 } },
+            },
+          },
+        })
+        await autoEngine.scheduler.runCheckCycle({ reason: 'manual', seriesId: 'max-only' })
+        const maxJobs = autoEngine.store.getQueue().filter((j: { seriesId: string }) => j.seriesId === 'max-only')
+        assert.deepEqual(
+          maxJobs.map((j: { season: number; episode: number }) => `${j.season}:${j.episode}`),
+          ['1:2'],
+          'maxEpisodes respektiert from_current (S01E02 statt S01E01)',
+        )
+
+        // Staffel 0 (Filme) wird automatisch eingereiht, wenn aktiviert.
+        autoEngine.store.setQueue([], true)
+        autoEngine.store.saveConfig({
+          enabled: false,
+          seriesOverrides: {
+            'max-only': {
+              enabled: true,
+              seasonRules: { '0': { enabled: true }, '1': { enabled: false } },
+            },
+          },
+        })
+        await autoEngine.scheduler.runCheckCycle({ reason: 'manual', seriesId: 'max-only' })
+        const filmJobs = autoEngine.store.getQueue().filter((j: { seriesId: string }) => j.seriesId === 'max-only')
+        assert.deepEqual(
+          filmJobs.map((j: { season: number; episode: number; title: string }) => `${j.season}:${j.episode}:${j.title}`),
+          ['0:1:Rule Show - Film 1', '0:2:Rule Show - Film 2'],
+          'Filme (Staffel 0) werden mit Film-Titel eingereiht',
+        )
+
+        // Sofortige Prüfung beim Speichern von series-override, ohne 30 Minuten auf den nächsten Takt zu warten.
+        autoEngine.store.setQueue([], true)
+        autoEngine.store.saveConfig({ enabled: true, seriesOverrides: {} })
+        autoEngine.scheduler.start()
+        const hitsBefore = seriesPageHits
+        const ovResp = await fetch(`${autoEngine.url}/api/ad/merkliste/series-override`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            seriesId: 'max-only',
+            override: { enabled: true, seasonRules: { '0': { enabled: true }, '1': { enabled: false } } },
+          }),
+        })
+        assert.equal(ovResp.status, 200)
+        const deadlineAuto = Date.now() + 5000
+        while (Date.now() < deadlineAuto && seriesPageHits === hitsBefore) {
+          await new Promise((r) => setTimeout(r, 40))
+        }
+        assert.ok(seriesPageHits > hitsBefore, 'series-override startet sofort eine Prüfung')
+      } finally {
+        await autoEngine.close()
+        autoSrv.closeAllConnections?.()
+        await new Promise((r) => autoSrv.close(r))
+      }
+    }
 
     console.log('Alle Prüfungen erfolgreich bestanden.')
   } finally {

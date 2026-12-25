@@ -502,6 +502,66 @@ async function runE2E() {
     await appPage.evaluate(() => window.fakeUpdate({ status: 'ready', next: '1.0.1' }, true))
     await appPage.click('header button:has-text("Auf 1.0.1 aktualisieren")')
     await appPage.waitForFunction(() => window.installAsked === true)
+
+    // 1.1.2: Reaktionsschnelle Reiterleiste & Bernstein-Anzeige (data-tabrule) über alle Fensterbreiten.
+    const checkTabRuleAlignment = async (targetPage, attr, label) => {
+      const info = await targetPage.evaluate((tabAttr) => {
+        const nav = document.querySelector('header nav')
+        const active = nav?.querySelector(`[${tabAttr}][aria-current="page"]`)
+        const rule = nav?.querySelector('[data-tabrule]')
+        const more = nav?.querySelector('[data-tab-more]')
+        if (!nav || !active || !rule) return { ok: false, reason: 'missing element' }
+        const navBox = nav.getBoundingClientRect()
+        const actBox = active.getBoundingClientRect()
+        const ruleBox = rule.getBoundingClientRect()
+        const cs = window.getComputedStyle(active)
+        const padL = parseFloat(cs.paddingLeft) || 0
+        const padR = parseFloat(cs.paddingRight) || 0
+        const expectedLeft = actBox.left + padL
+        const expectedWidth = actBox.width - padL - padR
+        const leftDiff = Math.abs(ruleBox.left - expectedLeft)
+        const widthDiff = Math.abs(ruleBox.width - expectedWidth)
+        const navOverflow = nav.scrollWidth - nav.clientWidth
+        const visibleInViewport = actBox.left >= navBox.left - 1 && actBox.right <= navBox.right + 1 && ruleBox.width > 8 && ruleBox.height >= 2
+        return {
+          ok: navOverflow <= 1 && visibleInViewport && leftDiff <= 2 && widthDiff <= 2,
+          panel: active.getAttribute('data-panel'),
+          navOverflow,
+          visibleInViewport,
+          leftDiff,
+          widthDiff,
+          hasMore: Boolean(more),
+          visibleTabs: nav.querySelectorAll(`[${tabAttr}]`).length,
+        }
+      }, attr)
+      assert.ok(info.ok, `Reiter-Anzeige (${label}): ${JSON.stringify(info)}`)
+      return info
+    }
+
+    await appPage.evaluate(() => window.fakeUpdate({ status: 'current' }))
+    for (const width of [1366, 900, 640, 430, 360]) {
+      await appPage.setViewportSize({ width, height: 700 })
+      await appPage.waitForTimeout(80)
+      const info = await checkTabRuleAlignment(appPage, 'data-tab', `App ${width}px`)
+      if (width >= 900) assert.equal(info.visibleTabs, 7, `Bei ${width}px stehen alle 7 Reiter nebeneinander`)
+      if (width <= 430) assert.equal(info.hasMore, true, `Bei ${width}px fasst „Mehr“ die übrigen Reiter zusammen`)
+    }
+    // Über „Mehr“ bei 360 px zu „Einstellungen“ wechseln: aktiver Reiter + Anzeige rücken sichtbar in die Zeile.
+    await appPage.click('header nav [data-tab-more]')
+    await appPage.waitForSelector('header nav [role="menu"] [role="menuitem"][data-panel="einstellungen"]')
+    await appPage.click('header nav [role="menu"] [role="menuitem"][data-panel="einstellungen"]')
+    await appPage.waitForSelector('h2:has-text("Einstellungen")')
+    await appPage.waitForTimeout(480)
+    const narrowActive = await checkTabRuleAlignment(appPage, 'data-tab', 'App 360px Einstellungen')
+    assert.equal(narrowActive.panel, 'einstellungen')
+    // Zurück auf 1366 px vergrößern: alle 7 Reiter erscheinen wieder, Anzeige sitzt sofort (ohne Glide-Verzug) unter „Einstellungen“.
+    await appPage.setViewportSize({ width: 1366, height: 700 })
+    await appPage.waitForTimeout(80)
+    const wideActive = await checkTabRuleAlignment(appPage, 'data-tab', 'App 1366px Einstellungen')
+    assert.equal(wideActive.panel, 'einstellungen')
+    assert.equal(wideActive.visibleTabs, 7)
+    assert.equal(wideActive.hasMore, false)
+
     await appPage.close()
 
     // Nach einem Update steht einmal, was neu ist – lesbar neben dem Schmuck der Festtage.
@@ -554,10 +614,18 @@ async function runE2E() {
 
     await webPage.click('[data-site-tab][data-panel="einrichtung"]')
     await webPage.waitForSelector('h2:has-text("Einrichtung & Hilfe")')
+    await webPage.waitForTimeout(480)
+
+    for (const width of [1366, 640, 360, 1366]) {
+      await webPage.setViewportSize({ width, height: 860 })
+      await webPage.waitForTimeout(80)
+      const info = await checkTabRuleAlignment(webPage, 'data-site-tab', `Website ${width}px`)
+      assert.equal(info.panel, 'einrichtung')
+    }
     await webPage.close()
 
     assert.deepEqual(pageErrors, [])
-    console.log('Browser-E2E erfolgreich abgeschlossen (App-Modus ohne Drive-Indikator + Website mit Downloads, Store, Datenschutz & Lizenzen).')
+    console.log('Browser-E2E erfolgreich abgeschlossen (App-Modus, responsive Reiter-Anzeige + Website mit Downloads, Store, Datenschutz & Lizenzen).')
   } finally {
     await browser?.close()
     await engine.close()

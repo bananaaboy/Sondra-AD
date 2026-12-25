@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { resolveYoutube, verify, youtubeId } from '../api/_shared.js'
 import {
   aniworldLanguageList,
   extractDirectMedia,
@@ -198,9 +199,16 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
   function effectiveSettingsForJob(job) {
     const cfg = store.getConfig()
     const override = (job.seriesId && cfg.seriesOverrides?.[job.seriesId]) || {}
+    // Eine Serien-Regel in Sondra AD sticht die in der Merkliste gespeicherte Sprache;
+    // nur ein gezieltes Sprach-Upgrade oder ein von Hand gestarteter Auftrag mit eigener
+    // Sprachwahl hat Vorrang.
+    const language =
+      job.isUpgrade || (job.manualForce && job.language)
+        ? job.language || override.language || cfg.language || 'auto'
+        : override.language || job.language || cfg.language || 'auto'
     return {
       ...cfg,
-      language: job.language || override.language || cfg.language || 'auto',
+      language,
       mode: override.mode || job.mode || cfg.mode || 'video',
       videoPref: override.videoPref || job.videoPref || cfg.videoPref || 'best',
       audioPref: override.audioPref || job.audioPref || cfg.audioPref || 'high',
@@ -416,12 +424,31 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       const loadFile = (url, destFile, referer) =>
         downloadToFile(url, destFile, { referer, localAddress, limit: speedLimit, maxHeight, onProgress, signal: controller.signal })
 
+      const resolveYtdlp = async () => {
+        if (typeof mediaTools.ensureYtdlp === 'function') {
+          return mediaTools.ensureYtdlp({ autoInstall: true }).catch(() => null)
+        }
+        if (typeof mediaTools.locateYtdlp === 'function') {
+          return mediaTools.locateYtdlp().catch(() => null)
+        }
+        return null
+      }
+
       if (isDirectSupportedUrl(job.url)) {
+        const effectiveHosterPriority = job.preferredHoster
+          ? [
+              String(job.preferredHoster).toLowerCase(),
+              ...(Array.isArray(settings.hosterPriority) ? settings.hosterPriority : []).filter(
+                (h) => String(h).toLowerCase() !== String(job.preferredHoster).toLowerCase(),
+              ),
+            ]
+          : settings.hosterPriority
+
         const extracted = await extractDirectMedia(job.url, {
           localAddress,
           language: settings.language,
           languagePriority: settings.language === 'auto' ? settings.languagePriority : undefined,
-          hosterPriority: settings.hosterPriority,
+          hosterPriority: effectiveHosterPriority,
           maxMirrors: 6,
           strictLanguage: shouldStrictWaitLanguage,
           reportBlocked: true,
@@ -495,30 +522,83 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           return
         }
 
+        const epTag = formatEpisodeTag(job.season ?? 1, job.episode ?? 1)
+        const baseTitle = sanitizeFileName(
+          job.seriesTitle ? `${job.seriesTitle} - ${epTag}` : extracted?.title || job.title || 'Episode',
+        )
+
         if (extracted?.blocked) {
-          const blockedCount = (job.blockedCount || 0) + 1
-          const waitMinutes = Math.min(6 * 60, 30 * 2 ** (blockedCount - 1))
-          const names = (extracted.blockedHosters || []).join(', ')
-          const reason = `${names ? `Von ${names}` : 'Von den Hostern dieser Folge'} kommt gerade kein Video: keine Antwort oder eine Sicherheitsprüfung, die nur ein Mensch im Browser bestehen kann.`
-          store.patchQueueItem(
-            job.id,
-            { status: 'retrying', blockedCount, nextRetryAt: Date.now() + waitMinutes * 60_000, progress: 0, activeHoster: null, error: reason },
-            true,
-          )
-          if (blockedCount === 1) {
-            store.addLog({
-              category: 'retry',
-              level: 'warn',
-              title: `Hoster gesperrt: ${job.seriesTitle || job.title}`,
-              message: `${reason} Sondra AD versucht es von selbst weiter, erst nach ${waitMinutes} Minuten, dann seltener.`,
-              seriesId: job.seriesId,
-              seriesTitle: job.seriesTitle,
-              season: job.season,
-              episode: job.episode,
-              triedHosters: extracted.blockedHosters,
-            })
+          // Wenn unsere JS-Leser an geänderten Hoster-Seiten scheiterten, aber die Embed-Adresse
+          // aufgelöst werden konnte, versuchen wir bis zu zwei Embeds über yt-dlp (ohne Schutzprüfungen zu umgehen).
+          if (Array.isArray(extracted.fallbackEmbeds) && extracted.fallbackEmbeds.length > 0) {
+            const ytdlpTool = await resolveYtdlp()
+            if (ytdlpTool) {
+              for (const embed of extracted.fallbackEmbeds.slice(0, 2)) {
+                if (controller.signal.aborted) throw new Error('Abgebrochen')
+                if (!embed?.embedUrl) continue
+                const providerName = embed.provider || 'Stream'
+                store.patchQueueItem(job.id, { activeHoster: `${providerName} · yt-dlp` })
+                try {
+                  downloadedPath = await mediaTools.downloadViaYtdlp({
+                    url: embed.embedUrl,
+                    outputPathNoExt: path.join(stageDir, baseTitle),
+                    mode: settings.mode,
+                    videoPref: settings.videoPref,
+                    audioFormat: settings.audioFormat,
+                    referer: embed.referer || undefined,
+                    maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
+                    signal: controller.signal,
+                    onProgress,
+                  })
+                  if (settings.mode === 'audio') {
+                    downloadedPath = await keepOnlyAudio(downloadedPath, settings.audioFormat, controller.signal)
+                  }
+                  downloadedPath = await ensurePlayableMedia(downloadedPath, {
+                    mode: settings.mode,
+                    signal: controller.signal,
+                  })
+                  usedHoster = `${providerName} · yt-dlp`
+                  if (embed.langKey) resolvedLanguage = aniworldLanguageList([embed.langKey])[0].code
+                  finalFileName = path.basename(downloadedPath)
+                  break
+                } catch (embedErr) {
+                  if (downloadedPath) {
+                    try {
+                      fs.rmSync(downloadedPath, { force: true })
+                    } catch {}
+                  }
+                  downloadedPath = null
+                  if (controller.signal.aborted) throw embedErr
+                }
+              }
+            }
           }
-          return
+
+          if (!downloadedPath) {
+            const blockedCount = (job.blockedCount || 0) + 1
+            const waitMinutes = Math.min(6 * 60, 30 * 2 ** (blockedCount - 1))
+            const names = (extracted.blockedHosters || []).join(', ')
+            const reason = `${names ? `Von ${names}` : 'Von den Hostern dieser Folge'} kommt gerade kein Video: keine Antwort oder eine Sicherheitsprüfung, die nur ein Mensch im Browser bestehen kann.`
+            store.patchQueueItem(
+              job.id,
+              { status: 'retrying', blockedCount, nextRetryAt: Date.now() + waitMinutes * 60_000, progress: 0, activeHoster: null, error: reason },
+              true,
+            )
+            if (blockedCount === 1) {
+              store.addLog({
+                category: 'retry',
+                level: 'warn',
+                title: `Hoster gesperrt: ${job.seriesTitle || job.title}`,
+                message: `${reason} Sondra AD versucht es von selbst weiter, erst nach ${waitMinutes} Minuten, dann seltener.`,
+                seriesId: job.seriesId,
+                seriesTitle: job.seriesTitle,
+                season: job.season,
+                episode: job.episode,
+                triedHosters: extracted.blockedHosters,
+              })
+            }
+            return
+          }
         }
 
         const candidateStreams = []
@@ -534,13 +614,19 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           })
         }
 
-        const epTag = formatEpisodeTag(job.season ?? 1, job.episode ?? 1)
-        const baseTitle = sanitizeFileName(
-          job.seriesTitle ? `${job.seriesTitle} - ${epTag}` : extracted?.title || job.title || 'Episode',
-        )
+        const orderedStreams = job.preferredHoster
+          ? [
+              ...candidateStreams.filter((s) =>
+                String(s?.provider || '').toLowerCase().includes(String(job.preferredHoster).toLowerCase()),
+              ),
+              ...candidateStreams.filter(
+                (s) => !String(s?.provider || '').toLowerCase().includes(String(job.preferredHoster).toLowerCase()),
+              ),
+            ]
+          : candidateStreams
 
         let lastStreamError = null
-        if (extracted?.isSpotifyTrack && extracted.searchQuery) {
+        if (!downloadedPath && extracted?.isSpotifyTrack && extracted.searchQuery) {
           try {
             downloadedPath = await mediaTools.downloadViaYtdlp({
               url: extracted.searchQuery,
@@ -568,13 +654,10 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         }
 
         if (!downloadedPath) {
-          for (const stream of candidateStreams) {
+          for (const stream of orderedStreams) {
             if (controller.signal.aborted) throw new Error('Abgebrochen')
             if (!stream?.url) continue
             const providerName = stream.provider || 'Stream'
-            if (job.preferredHoster && !providerName.toLowerCase().includes(String(job.preferredHoster).toLowerCase())) {
-              continue
-            }
             store.patchQueueItem(job.id, { activeHoster: providerName })
             try {
               const outExt =
@@ -638,8 +721,8 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           }
         }
 
-        if (!downloadedPath && mediaTools.findYtdlp() && candidateStreams.length > 0) {
-          for (const stream of candidateStreams.slice(0, 2)) {
+        if (!downloadedPath && orderedStreams.length > 0 && (await resolveYtdlp())) {
+          for (const stream of orderedStreams.slice(0, 2)) {
             if (controller.signal.aborted) throw new Error('Abgebrochen')
             const targetStreamUrl = stream.embedUrl || stream.url
             if (!targetStreamUrl) continue
@@ -656,11 +739,15 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                 signal: controller.signal,
                 onProgress,
               })
+              if (settings.mode === 'audio') {
+                downloadedPath = await keepOnlyAudio(downloadedPath, settings.audioFormat, controller.signal)
+              }
               downloadedPath = await ensurePlayableMedia(downloadedPath, {
                 mode: settings.mode,
                 signal: controller.signal,
               })
               usedHoster = `${stream.provider || 'Stream'} · yt-dlp`
+              if (stream.langKey) resolvedLanguage = aniworldLanguageList([stream.langKey])[0].code
               finalFileName = path.basename(downloadedPath)
               break
             } catch (ytdlpStreamErr) {
@@ -703,26 +790,107 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       } else {
         const epTag = formatEpisodeTag(job.season ?? 1, job.episode ?? 1)
         const baseTitle = sanitizeFileName(job.seriesTitle ? `${job.seriesTitle} - ${epTag}` : job.title || 'Download')
-        if (/\.(?:mp4|m4v|webm|mkv|mp3|m4a|flac|ogg|opus|wav)(?:$|\?)/i.test(job.url)) {
+        if (/\.m3u8(?:$|\?)/i.test(job.url)) {
+          const outExt =
+            settings.mode === 'audio'
+              ? settings.audioFormat === 'original'
+                ? 'm4a'
+                : settings.audioFormat
+              : 'mp4'
+          const candidateFile = path.join(stageDir, `${baseTitle}.${outExt}`)
+          try {
+            downloadedPath = await loadFile(job.url, candidateFile)
+            usedHoster = 'HLS · Direkt'
+          } catch (hlsErr) {
+            if (controller.signal.aborted) throw hlsErr
+            if (mediaTools.findFfmpeg()) {
+              const ok = await mediaTools.remuxHlsWithFfmpeg({
+                m3u8Url: job.url,
+                referer: null,
+                outputFile: candidateFile,
+                mode: settings.mode,
+                audioFormat: settings.audioFormat,
+                signal: controller.signal,
+              })
+              if (ok) {
+                downloadedPath = candidateFile
+                usedHoster = 'HLS · FFmpeg'
+              }
+            }
+            if (!downloadedPath) {
+              downloadedPath = await mediaTools.downloadViaYtdlp({
+                url: job.url,
+                outputPathNoExt: path.join(stageDir, baseTitle),
+                mode: settings.mode,
+                videoPref: settings.videoPref,
+                audioFormat: settings.audioFormat,
+                maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
+                signal: controller.signal,
+                onProgress,
+              })
+              usedHoster = 'HLS · yt-dlp'
+            }
+          }
+          if (settings.mode === 'audio') {
+            downloadedPath = await keepOnlyAudio(downloadedPath, settings.audioFormat, controller.signal)
+          }
+          finalFileName = path.basename(downloadedPath)
+        } else if (/\.(?:mp4|m4v|webm|mkv|ts|mp3|m4a|flac|ogg|opus|wav)(?:$|\?)/i.test(job.url)) {
           const urlExt = new URL(job.url).pathname.split('.').pop() || 'mp4'
           const directDest = path.join(stageDir, `${baseTitle}.${urlExt}`)
           downloadedPath = await loadFile(job.url, directDest)
+          if (settings.mode === 'audio') {
+            downloadedPath = await keepOnlyAudio(downloadedPath, settings.audioFormat, controller.signal)
+          }
           usedHoster = 'Direkt'
           finalFileName = path.basename(downloadedPath)
         } else {
-          downloadedPath = await mediaTools.downloadViaYtdlp({
-            url: job.url,
-            outputPathNoExt: path.join(stageDir, baseTitle),
-            nameFromPage: job.unnamed,
-            mode: settings.mode,
-            videoPref: settings.videoPref,
-            audioFormat: settings.audioFormat,
-            maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
-            signal: controller.signal,
-            onProgress,
-          })
-          usedHoster = 'yt-dlp'
-          finalFileName = path.basename(downloadedPath)
+          try {
+            downloadedPath = await mediaTools.downloadViaYtdlp({
+              url: job.url,
+              outputPathNoExt: path.join(stageDir, baseTitle),
+              nameFromPage: job.unnamed,
+              mode: settings.mode,
+              videoPref: settings.videoPref,
+              audioFormat: settings.audioFormat,
+              maxBandwidthKbps: effectiveBw.maxBandwidthKbps,
+              signal: controller.signal,
+              onProgress,
+            })
+            usedHoster = 'yt-dlp'
+            finalFileName = path.basename(downloadedPath)
+          } catch (ytdlpErr) {
+            if (controller.signal.aborted) throw ytdlpErr
+            const ytId = youtubeId(job.url)
+            if (!ytId) throw ytdlpErr
+            const ytInfo = await resolveYoutube(ytId).catch(() => null)
+            const ytStreams = Array.isArray(ytInfo?.streams) ? ytInfo.streams : []
+            let picked = null
+            if (settings.mode === 'audio') {
+              picked = ytStreams.find((s) => !s.hasVideo && s.hasAudio) || ytStreams.find((s) => s.hasAudio)
+            } else {
+              const muxed = ytStreams.filter((s) => s.hasVideo && s.hasAudio)
+              picked =
+                (maxHeight > 0 ? muxed.find((s) => (s.height || 0) <= maxHeight) : null) ||
+                muxed[0] ||
+                ytStreams.find((s) => s.hasVideo)
+            }
+            const directYtUrl = picked?.token ? verify(picked.token)?.u : null
+            if (!directYtUrl) throw ytdlpErr
+            let ytTitle = baseTitle
+            if (job.unnamed && ytInfo?.title) {
+              job = { ...job, title: String(ytInfo.title), unnamed: false }
+              store.patchQueueItem(job.id, { title: job.title, unnamed: false })
+              ytTitle = sanitizeFileName(job.seriesTitle ? `${job.seriesTitle} - ${epTag}` : job.title)
+            }
+            const ytDest = path.join(stageDir, `${ytTitle}.${picked.ext || (settings.mode === 'audio' ? 'm4a' : 'mp4')}`)
+            downloadedPath = await loadFile(directYtUrl, ytDest)
+            if (settings.mode === 'audio') {
+              downloadedPath = await keepOnlyAudio(downloadedPath, settings.audioFormat, controller.signal)
+            }
+            usedHoster = 'YouTube · Direkt'
+            finalFileName = path.basename(downloadedPath)
+          }
         }
       }
 
@@ -813,7 +981,16 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           : settings.localDir
         fs.mkdirSync(subDir, { recursive: true })
         savedLocalPath = path.join(subDir, finalFileName)
-        fs.copyFileSync(downloadedPath, savedLocalPath)
+        if (!wantsWebdav) {
+          try {
+            await fs.promises.rename(downloadedPath, savedLocalPath)
+          } catch (moveErr) {
+            if (moveErr?.code !== 'EXDEV') throw moveErr
+            await fs.promises.copyFile(downloadedPath, savedLocalPath)
+          }
+        } else {
+          await fs.promises.copyFile(downloadedPath, savedLocalPath)
+        }
       }
 
       let webdavRelPath = null
@@ -1131,10 +1308,32 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         : q.url === input.url,
     )
     const dup = same.find((q) => OPEN_STATUSES.includes(q.status))
-    if (dup) return { added: false, job: dup }
+    if (dup) {
+      if ((input.manualForce || input.retryFailed) && (dup.status === 'retrying' || dup.status === 'waiting_language')) {
+        const woken = store.patchQueueItem(
+          dup.id,
+          {
+            status: 'queued',
+            ...(input.manualForce ? { manualForce: true } : {}),
+            nextRetryAt: null,
+            blockedCount: 0,
+            error: null,
+            ...(input.language ? { language: input.language } : {}),
+            ...(input.mode ? { mode: input.mode } : {}),
+            ...(input.videoPref ? { videoPref: input.videoPref } : {}),
+          },
+          true,
+        )
+        void pumpQueue()
+        return { added: false, woken: true, job: woken || dup }
+      }
+      return { added: false, job: dup }
+    }
     // Endgültig gescheitert: von selbst frühestens nach einem Tag wieder, nicht bei jeder Prüfung.
     const failed = same.find((q) => q.status === 'failed')
-    if (failed && !input.manualForce && Date.now() - failed.updatedAt < 24 * 60 * 60_000) return { added: false, job: failed }
+    if (failed && !input.manualForce && !input.retryFailed && Date.now() - failed.updatedAt < 24 * 60 * 60_000) {
+      return { added: false, job: failed }
+    }
     if (input.seriesId) store.skipEpisode(input.seriesId, input.season, input.episode, false)
 
     const job = {
@@ -1162,6 +1361,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       speedBps: 0,
       etaSeconds: null,
       attempts: 0,
+      blockedCount: 0,
       nextRetryAt: null,
       activeHoster: null,
       triedHosters: [],
@@ -1186,6 +1386,8 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       {
         status: 'queued',
         manualForce: true,
+        attempts: 0,
+        blockedCount: 0,
         nextRetryAt: null,
         error: null,
         progress: 0,
@@ -1209,6 +1411,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           status: 'queued',
           manualForce: true,
           attempts: 0,
+          blockedCount: 0,
           nextRetryAt: null,
           error: null,
           progress: 0,

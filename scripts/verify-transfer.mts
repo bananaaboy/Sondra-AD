@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 import { createSpeedLimit, downloadHlsSegmentsNative, downloadToFile, planParts } from '../engine/transfer.mjs'
+import { sniffMediaBuffer } from '../engine/mediaCheck.mjs'
 
 const sha = (bytes: Uint8Array) => crypto.createHash('sha256').update(bytes).digest('hex')
 const KB = 1024
@@ -24,6 +25,7 @@ export async function verifyTransfer(workDir: string) {
   let open = 0
   let peak = 0
   let asked: string[] = []
+  let m3u8HadRange = false
   const once = new Set<string>()
   const first = (key: string) => !once.has(key) && Boolean(once.add(key))
 
@@ -34,6 +36,35 @@ export async function verifyTransfer(workDir: string) {
     open += 1
     peak = Math.max(peak, open)
     res.on('close', () => (open -= 1))
+
+    if (name === 'tiny-chunks.mp4') {
+      res.writeHead(200, { 'content-type': 'video/mp4' })
+      res.write(payload.subarray(0, 3))
+      setTimeout(() => {
+        res.write(payload.subarray(3, 16))
+        setTimeout(() => res.end(payload.subarray(16)), 10)
+      }, 10)
+      return
+    }
+    if (name === 'tiny-hls.m3u8') {
+      if (req.headers.range) m3u8HadRange = true
+      res.writeHead(200, { 'content-type': 'application/octet-stream' })
+      res.write('#EX')
+      setTimeout(() => res.end('TM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n'), 10)
+      return
+    }
+    if (name === 'bad-1080.m3u8' || name === 'bad-720.m3u8') {
+      res.writeHead(503).end('unavailable')
+      return
+    }
+    if (name === 'good-480.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }).end('#EXTM3U\n#EXTINF:4,\nseg2.ts\n#EXT-X-ENDLIST\n')
+      return
+    }
+    if (name === 'unknown-variant.m3u8') {
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }).end('#EXTM3U\n#EXTINF:4,\nseg1.ts\n#EXT-X-ENDLIST\n')
+      return
+    }
 
     const seg = /^seg(\d+)\.ts$/.exec(name)
     if (seg) {
@@ -121,6 +152,37 @@ export async function verifyTransfer(workDir: string) {
     const cut = await downloadHlsSegmentsNative(ranged, `${base}/liste.m3u8`, path.join(workDir, 'laden', 'bereich.ts'))
     assert.ok(cut.endsWith('.mp4'))
     assert.equal(sha(fs.readFileSync(cut)), sha(payload.subarray(0, 3100)))
+
+    // 1.1.2: Sehr kleine erste TCP-Pakete sauber erkennen, kein Range-Header auf .m3u8,
+    // und Varianten-Auswahl ignoriert height=0 und weicht bei 503 auf die nächste Variante aus.
+    await load('tiny-chunks.mp4')
+    const tinyHlsPath = await downloadToFile(`${base}/tiny-hls.m3u8`, path.join(workDir, 'laden', 'tiny-hls.mp4'))
+    assert.equal(m3u8HadRange, false, '.m3u8 bekommt keinen Range-Header')
+    assert.equal(sha(fs.readFileSync(tinyHlsPath)), sha(segments[0]))
+
+    const masterWithFallback = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080',
+      'bad-1080.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720',
+      'bad-720.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=854x480',
+      'good-480.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=900000',
+      'unknown-variant.m3u8',
+    ].join('\n')
+    const fallbackOut = await downloadHlsSegmentsNative(
+      masterWithFallback,
+      `${base}/master.m3u8`,
+      path.join(workDir, 'laden', 'variant-fallback.ts'),
+      { maxHeight: 720 },
+    )
+    assert.equal(sha(fs.readFileSync(fallbackOut)), sha(segments[2]), 'HLS-Variante fällt bei 503 auf 480p zurück (nicht height=0)')
+
+    // MPEG-TS mit kleinem Vorspann (z. B. CDN-Füllbytes vor dem ersten 0x47-Sync-Byte) erkennen.
+    const paddedTs = Buffer.alloc(12 + 188 * 4, 0x11)
+    for (let i = 0; i < 4; i += 1) paddedTs[12 + i * 188] = 0x47
+    assert.equal(sniffMediaBuffer(paddedTs), 'ts')
   } finally {
     server.closeAllConnections()
     await new Promise((r) => server.close(r))

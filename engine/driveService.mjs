@@ -638,7 +638,7 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     return found.files?.[0] ? asFile(found.files[0]) : null
   }
 
-  async function putBytes(segments, fileName, bytes, { mime = 'application/octet-stream', appProperties, folderId = null } = {}) {
+  async function putBytes(segments, fileName, bytes, { mime = 'application/octet-stream', appProperties, folderId = null, signal = undefined } = {}) {
     const parentId = folderId || (await ensureFolderPath(segments))
     const existing = await findFileInFolder(parentId, fileName)
     const bodyBuf = Buffer.from(bytes)
@@ -649,6 +649,7 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
           method: 'PATCH',
           headers: { 'Content-Type': mime },
           body: bodyBuf,
+          signal,
         },
       )
       return asFile(updated)
@@ -669,6 +670,7 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
       method: 'POST',
       headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
       body: multipart,
+      signal,
     })
     return asFile(created)
   }
@@ -693,7 +695,7 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     if (totalSize <= SIMPLE_LIMIT) {
       const bytes = fs.readFileSync(localFilePath)
       onProgress?.(0, totalSize)
-      const res = await putBytes(segments, fileName, bytes, { mime, appProperties, folderId: parentId })
+      const res = await putBytes(segments, fileName, bytes, { mime, appProperties, folderId: parentId, signal })
       onProgress?.(totalSize, totalSize)
       return res
     }

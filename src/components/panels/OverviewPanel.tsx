@@ -162,7 +162,7 @@ export function OverviewPanel() {
             {!drive?.connected ? (
               <Button onClick={() => openSettings('verbindung')}>Mit Sondra / Drive verbinden</Button>
             ) : (
-              <Button disabled={checking} onClick={() => void checkNow()}>
+              <Button disabled={checking} onClick={() => void checkNow().catch(() => {})}>
                 {checking ? 'Prüfung läuft …' : 'Jetzt prüfen'}
               </Button>
             )}

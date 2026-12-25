@@ -12,6 +12,7 @@ import https from 'node:https'
 import os from 'node:os'
 import { Readable } from 'node:stream'
 import tls from 'node:tls'
+import zlib from 'node:zlib'
 import { resolveYoutube } from './_shared.js'
 
 /* -------------------------------------------------------------------------- */
@@ -340,6 +341,21 @@ export function detectPrimaryIpv4() {
   return cachedPrimaryIpv4
 }
 
+function decodedStreamOf(res) {
+  const encoding = String(res.headers['content-encoding'] || '')
+    .toLowerCase()
+    .split(',')[0]
+    .trim()
+  if (!encoding || encoding === 'identity') return res
+  let decoder = null
+  if (encoding === 'gzip' || encoding === 'x-gzip') decoder = zlib.createGunzip()
+  else if (encoding === 'deflate') decoder = zlib.createInflate()
+  else if (encoding === 'br') decoder = zlib.createBrotliDecompress()
+  if (!decoder) return res
+  res.on('error', (err) => decoder.destroy(err))
+  return res.pipe(decoder)
+}
+
 export async function boundedFetch(url, options = {}, redirectCount = 0) {
   // Honour unit-test mocks that replace globalThis.fetch temporarily.
   if (typeof globalThis.fetch === 'function' && globalThis.fetch !== nativeFetch) {
@@ -353,13 +369,13 @@ export async function boundedFetch(url, options = {}, redirectCount = 0) {
   const isIpv6Literal = parsed.hostname.startsWith('[') || parsed.hostname.includes(':')
 
   const explicitAddr =
-    options.localAddress && options.localAddress !== 'default'
+    !options._noBind && options.localAddress && options.localAddress !== 'default'
       ? String(options.localAddress)
-      : process.env.SONDRA_BIND_ADDRESS && process.env.SONDRA_BIND_ADDRESS !== 'default'
+      : !options._noBind && process.env.SONDRA_BIND_ADDRESS && process.env.SONDRA_BIND_ADDRESS !== 'default'
         ? String(process.env.SONDRA_BIND_ADDRESS)
         : null
-  const autoAddr = !explicitAddr && !options._noAutoBind && !isLoopbackHost ? detectPrimaryIpv4() : null
-  const effectiveLocalAddr = isLoopbackHost ? null : explicitAddr || autoAddr
+  const effectiveLocalAddr = isLoopbackHost ? null : explicitAddr
+  const bindIsIpv4 = Boolean(effectiveLocalAddr && !effectiveLocalAddr.includes(':'))
 
   const headers = {}
   if (options.headers) {
@@ -390,7 +406,7 @@ export async function boundedFetch(url, options = {}, redirectCount = 0) {
       method,
       headers,
       agent: isHttps ? httpsAgent : httpAgent,
-      ...(!isIpv6Literal && !isLoopbackHost ? { family: 4 } : {}),
+      ...(bindIsIpv4 && !isIpv6Literal && !isLoopbackHost ? { family: 4 } : {}),
       localAddress: effectiveLocalAddr || undefined,
       // Certificates are always checked: a network that inspects HTTPS is handled by trusting
       // what the system trusts (`authorities`), never by switching the check off.
@@ -422,6 +438,7 @@ export async function boundedFetch(url, options = {}, redirectCount = 0) {
         }
       }
 
+      const bodyStream = decodedStreamOf(res)
       let bodyUsed = false
       // One stream for the one body. Created anew on every read, each copy
       // started pulling from the same socket and the bytes went to whichever
@@ -436,7 +453,7 @@ export async function boundedFetch(url, options = {}, redirectCount = 0) {
         get body() {
           if (!webBody) {
             bodyUsed = true
-            webBody = Readable.toWeb(res)
+            webBody = Readable.toWeb(bodyStream)
           }
           return webBody
         },
@@ -444,7 +461,7 @@ export async function boundedFetch(url, options = {}, redirectCount = 0) {
           if (bodyUsed) throw new Error('Body already used')
           bodyUsed = true
           const chunks = []
-          for await (const chunk of res) chunks.push(chunk)
+          for await (const chunk of bodyStream) chunks.push(chunk)
           return Buffer.concat(chunks).toString('utf-8')
         },
         async json() {
@@ -454,7 +471,7 @@ export async function boundedFetch(url, options = {}, redirectCount = 0) {
           if (bodyUsed) throw new Error('Body already used')
           bodyUsed = true
           const chunks = []
-          for await (const chunk of res) chunks.push(chunk)
+          for await (const chunk of bodyStream) chunks.push(chunk)
           // A small Buffer lives inside a shared pool; its `.buffer` is the
           // whole pool, other data and all. Only its own bytes are the body.
           const joined = Buffer.concat(chunks)
@@ -473,8 +490,9 @@ export async function boundedFetch(url, options = {}, redirectCount = 0) {
     })
     req.on('error', (err) => {
       if (settled) return
-      if (autoAddr && !explicitAddr && !options._noAutoBind && !options.signal?.aborted) {
-        doneResolve(boundedFetch(url, { ...options, _noAutoBind: true }, redirectCount))
+      const bindErr = /^(?:EADDRNOTAVAIL|ENETUNREACH|EHOSTUNREACH|EINVAL|EACCES)$/i.test(String(err?.code || ''))
+      if (effectiveLocalAddr && bindErr && !options._noBind && !options.signal?.aborted) {
+        doneResolve(boundedFetch(url, { ...options, _noBind: true }, redirectCount))
         return
       }
       doneReject(err)
@@ -498,6 +516,7 @@ async function fetchHtml(url, options = {}) {
     signal: options.signal,
     body: options.body,
     localAddress: options.localAddress,
+    timeout: options.timeout,
   })
   return res
 }
@@ -518,17 +537,24 @@ export async function extractVoe(url, options = {}) {
     let currentUrl = url
     let res = await fetchHtml(currentUrl, options)
     if (!res.ok) return null
+    if (res.url) currentUrl = res.url
     let html = await res.text()
+    if (isVerificationGateHtml(html)) return null
 
-    // 1. Follow any client-side redirect stub
-    const redirectMatch = html.match(/(?:window\.)?location(?:\.href|\.replace)?\s*(?:=\s*|\()\s*['"]([^'"]+)['"]/i)
-    if (redirectMatch && redirectMatch[1]) {
+    // 1. Follow client-side redirect stubs (up to two hops)
+    for (let hop = 0; hop < 2; hop += 1) {
+      const redirectMatch = html.match(/(?:window\.)?location(?:\.href|\.replace)?\s*(?:=\s*|\()\s*['"]([^'"]+)['"]/i)
+      if (!redirectMatch || !redirectMatch[1]) break
       try {
-        currentUrl = new URL(redirectMatch[1], currentUrl).href
-        res = await fetchHtml(currentUrl, options)
-        if (res.ok) html = await res.text()
+        const nextUrl = new URL(redirectMatch[1], currentUrl).href
+        if (nextUrl === currentUrl) break
+        const nextRes = await fetchHtml(nextUrl, options)
+        if (!nextRes.ok) break
+        currentUrl = nextRes.url || nextUrl
+        html = await nextRes.text()
+        if (isVerificationGateHtml(html)) return null
       } catch {
-        /* continue with current HTML */
+        break
       }
     }
 
@@ -562,7 +588,7 @@ export async function extractVoe(url, options = {}) {
           return {
             title: data.title || fallbackTitle,
             url: streamUrl,
-            isHls: streamUrl.includes('.m3u8') || Boolean(data.source),
+            isHls: /\.m3u8(?:$|\?)/i.test(streamUrl) || (!/\.mp4(?:$|\?)/i.test(streamUrl) && Boolean(data.source)),
             referer: currentUrl,
             hoster: 'VOE',
           }
@@ -593,7 +619,7 @@ export async function extractVoe(url, options = {}) {
           return {
             title: data.title || fallbackTitle,
             url: streamUrl,
-            isHls: streamUrl.includes('.m3u8') || Boolean(data.source),
+            isHls: /\.m3u8(?:$|\?)/i.test(streamUrl) || (!/\.mp4(?:$|\?)/i.test(streamUrl) && Boolean(data.source)),
             referer: currentUrl,
             hoster: 'VOE',
           }
@@ -744,6 +770,7 @@ export async function extractFilemoon(url, options = {}) {
     if (!res.ok) return null
     if (res.url) currentUrl = res.url
     let html = await res.text()
+    if (isVerificationGateHtml(html)) return null
 
     // 1. Follow nested player iframes (up to three deep)
     for (let hop = 0; hop < 3; hop += 1) {
@@ -759,6 +786,7 @@ export async function extractFilemoon(url, options = {}) {
         if (!iframeRes.ok) break
         html = await iframeRes.text()
         currentUrl = iframeRes.url || iframeUrl
+        if (isVerificationGateHtml(html)) return null
       } catch {
         break
       }
@@ -767,7 +795,7 @@ export async function extractFilemoon(url, options = {}) {
     const parsed = new URL(currentUrl)
     const code = parsed.pathname.replace(/\/$/, '').split('/').pop()
 
-    // 2. Approach A: Modern /api/videos/{code} AES-256-GCM
+    // 2. Approach A: Modern /api/videos/{code} AES-256-GCM (or direct sources)
     if (code && code !== 'e' && code !== 'd') {
       try {
         // Handle basePath if path has prefixes (e.g. mock server or subdirectory)
@@ -784,7 +812,7 @@ export async function extractFilemoon(url, options = {}) {
         })
         if (apiRes.ok) {
           const data = await apiRes.json()
-          const parsedPb = decryptFilemoonPlayback(data?.playback)
+          const parsedPb = decryptFilemoonPlayback(data?.playback) || (Array.isArray(data?.sources) ? { sources: data.sources } : null)
           if (parsedPb) {
             const hls = parsedPb.sources?.find((s) => s.mime_type?.includes('mpegurl') || s.url?.includes('.m3u8') || s.file?.includes('.m3u8')) ||
               parsedPb.sources?.[0]
@@ -812,7 +840,7 @@ export async function extractFilemoon(url, options = {}) {
 
     const fileMatch =
       searchTarget.match(/file\s*:\s*['"]([^'"]+\.(?:m3u8|mp4)[^'"]*)['"]/i) ||
-      searchTarget.match(/sources\s*:\s*\[\s*\{\s*file\s*:\s*['"]([^'"]+)['"]/) ||
+      searchTarget.match(/sources\s*:\s*\[\s*\{[^}]*?(?:file|src)\s*:\s*['"]([^'"]+)['"]/) ||
       searchTarget.match(/(https?:\/\/[^'"\s]+\.m3u8[^'"\s]*)/)
 
     if (fileMatch && fileMatch[1]) {
@@ -841,14 +869,15 @@ export async function extractFilemoon(url, options = {}) {
 export async function extractVidmoly(url, options = {}) {
   try {
     const parsed = new URL(url)
-    const embedMatch = parsed.pathname.match(/\/embed-([a-zA-Z0-9]+)\.html/) || parsed.pathname.match(/\/([a-zA-Z0-9]+)$/)
+    const cleanPath = parsed.pathname.replace(/\/+$/, '')
+    const embedMatch = cleanPath.match(/\/embed-([a-zA-Z0-9]+)\.html/) || cleanPath.match(/\/([a-zA-Z0-9]+)$/)
     const embedId = embedMatch ? embedMatch[1] : ''
-    const targetUrl = embedId && !parsed.pathname.includes('/embed-') ? `${parsed.origin}/embed-${embedId}.html` : url
-    const referer = `${parsed.origin}/`
+    const targetUrl = embedId && !cleanPath.includes('/embed-') ? `${parsed.origin}/embed-${embedId}.html` : url
+    const initialReferer = `${parsed.origin}/`
 
     const headers = {
       'User-Agent': DEFAULT_USER_AGENT,
-      Referer: referer,
+      Referer: initialReferer,
       Cookie: embedId ? `cf_turnstile_demo_pass_${embedId}=1` : '',
       ...options.headers,
     }
@@ -858,23 +887,29 @@ export async function extractVidmoly(url, options = {}) {
     const html = await res.text()
     if (isVerificationGateHtml(html)) return null
 
+    const effectiveUrl = res.url || targetUrl
+    let referer = initialReferer
+    try {
+      referer = `${new URL(effectiveUrl).origin}/`
+    } catch {}
+
     const unpacked = unpackPackedJs(html)
     const searchTarget = unpacked ? `${html}\n${unpacked}` : html
 
     const match =
-      searchTarget.match(/sources\s*:\s*\[\s*\{\s*file\s*:\s*['"]([^'"]+)['"]/) ||
+      searchTarget.match(/sources\s*:\s*\[\s*\{[^}]*?(?:file|src)\s*:\s*['"]([^'"]+)['"]/) ||
       searchTarget.match(/file\s*:\s*['"](https?:\/\/[^'"]+\.(?:m3u8|mp4)[^'"]*)['"]/) ||
       searchTarget.match(/['"](https?:\/\/[^'"]+\.m3u8[^'"]*)['"]/)
     if (!match) return null
 
-    const streamUrl = new URL(match[1], targetUrl).href
+    const streamUrl = new URL(match[1], effectiveUrl).href
     const titleMatch = html.match(/<title>([^<]+)<\/title>/i)
     const title = titleMatch ? titleMatch[1].replace(/ - Vidmoly.*$/i, '').trim() : 'Vidmoly Video'
 
     return {
       title,
       url: streamUrl,
-      isHls: streamUrl.includes('.m3u8'),
+      isHls: /\.m3u8(?:$|\?)/i.test(streamUrl),
       referer,
       hoster: 'Vidmoly',
     }
@@ -889,10 +924,13 @@ export async function extractVidmoly(url, options = {}) {
 
 export async function extractDoodstream(url, options = {}) {
   try {
-    let normalizedUrl = url.replace(/\/(?:d|f)\//, '/e/')
-    if (!normalizedUrl.includes('/e/')) {
-      normalizedUrl = normalizedUrl.replace(/\/([a-zA-Z0-9]+)$/, '/e/$1')
+    const parsed = new URL(url)
+    let cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\/(?:d|f)\//, '/e/')
+    if (!cleanPath.includes('/e/')) {
+      cleanPath = cleanPath.replace(/\/([a-zA-Z0-9]+)$/, '/e/$1')
     }
+    parsed.pathname = cleanPath
+    const normalizedUrl = parsed.href
     const res = await fetchHtml(normalizedUrl, options)
     if (!res.ok) return null
     const html = await res.text()
@@ -949,7 +987,7 @@ export async function extractStreamtape(url, options = {}) {
     const match =
       html.match(/ById\(['"]([a-zA-Z0-9_]*link[a-zA-Z0-9_]*)['"]\)\.innerHTML\s*=\s*([^;]+);/i) ||
       html.match(/innerHTML\s*=\s*([^\n;]+norobotlink[^\n;]+)/i) ||
-      html.match(/(['"]\/\/streamtape\.com\/get_video\?[^;]+)/i)
+      html.match(/(['"]\/\/streamtape\.[a-z]+\/get_video\?[^;]+)/i)
 
     let finalLink = null
     if (match) {
@@ -978,7 +1016,7 @@ export async function extractStreamtape(url, options = {}) {
 
     if (!finalLink) {
       // Fallback: search get_video in page
-      const gvMatch = html.match(/(https?:\/\/[^'"]+(?:streamtape\.com|tapecontent\.net)\/get_video\?[^'"]+)/)
+      const gvMatch = html.match(/(https?:\/\/[^'"]+(?:streamtape\.(?:com|net|to|xyz)|streamta\.pe|tapecontent\.net)\/get_video\?[^'"]+)/)
       if (gvMatch) {
         let link = gvMatch[1]
         if (!link.includes('stream=1')) link += (link.includes('?') ? '&' : '?') + 'stream=1'
@@ -995,7 +1033,7 @@ export async function extractStreamtape(url, options = {}) {
       title,
       url: finalLink,
       isHls: false,
-      referer: normalizedUrl || 'https://streamtape.com/',
+      referer: res.url || normalizedUrl || 'https://streamtape.com/',
       hoster: 'Streamtape',
     }
   } catch {
@@ -1009,7 +1047,11 @@ export async function extractStreamtape(url, options = {}) {
 
 export async function extractVidoza(url, options = {}) {
   try {
-    const targetUrl = url.replace(/\/([a-zA-Z0-9]+)(\.html)?$/, (m, id) => (id.startsWith('embed-') ? m : `/embed-${id}.html`))
+    const parsed = new URL(url)
+    parsed.pathname = parsed.pathname
+      .replace(/\/+$/, '')
+      .replace(/\/([a-zA-Z0-9]+)(\.html)?$/, (m, id) => (id.startsWith('embed-') ? m : `/embed-${id}.html`))
+    const targetUrl = parsed.href
     const res = await fetchHtml(targetUrl, options)
     if (!res.ok) return null
     const html = await res.text()
@@ -1023,15 +1065,16 @@ export async function extractVidoza(url, options = {}) {
 
     if (!srcMatch) return null
 
-    const streamUrl = new URL(srcMatch[1], targetUrl).href
+    const effectiveUrl = res.url || targetUrl
+    const streamUrl = new URL(srcMatch[1], effectiveUrl).href
     const titleMatch = html.match(/<title>([^<]+)<\/title>/i)
     const title = titleMatch ? titleMatch[1].replace(/ - Vidoza.*$/i, '').trim() : 'Vidoza Video'
 
     return {
       title,
       url: streamUrl,
-      isHls: streamUrl.includes('.m3u8'),
-      referer: targetUrl || 'https://vidoza.net/',
+      isHls: /\.m3u8(?:$|\?)/i.test(streamUrl),
+      referer: effectiveUrl || 'https://vidoza.net/',
       hoster: 'Vidoza',
     }
   } catch {
@@ -1853,27 +1896,6 @@ export async function checkAniworldOnlineUpdates(rawUrl, options = {}) {
       ...seasonMatches.map((m) => Number(m[1])),
       ...rich.seasonTabs.map((t) => t.number),
     ].filter((n) => Number.isFinite(n) && n > 0)
-    const maxSeason = seasonNums.length > 0 ? Math.max(...seasonNums) : 1
-
-    let seasonHtml = html
-    if (maxSeason > 1) {
-      try {
-        const seasonRes = await fetchHtml(`${effectiveBaseUrl}/staffel-${maxSeason}`, options)
-        if (seasonRes.ok) seasonHtml = await seasonRes.text()
-      } catch {}
-    }
-
-    const epMatches = [
-      ...seasonHtml.matchAll(
-        new RegExp(`/(?:anime|serie)(?:/stream)?/${slugPattern}/staffel-${maxSeason}/episode-(\\d+)`, 'gi'),
-      ),
-      ...seasonHtml.matchAll(/itemprop=['"]episodeNumber['"]\s+content=['"](\d+)['"]/gi),
-    ]
-    const epNums = epMatches
-      .map((m) => Number(m[1]))
-      .filter((n) => Number.isFinite(n) && n > 0)
-    const maxEpisode = epNums.length > 0 ? Math.max(...epNums) : 1
-
     const hasStaffel0 =
       rich.seasonTabs.some((t) => t.number === 0 && /\/staffel-0(?:\/|$)/i.test(t.url)) ||
       new RegExp(`/(?:anime|serie)(?:/stream)?/${slugPattern}/staffel-0(?:\\b|['"/])`, 'i').test(html)
@@ -1882,26 +1904,51 @@ export async function checkAniworldOnlineUpdates(rawUrl, options = {}) {
       new RegExp(`/(?:anime|serie)(?:/stream)?/${slugPattern}/filme(?:\\b|['"/])`, 'i').test(html)
     const hasMovies = hasStaffel0 || hasLegacyFilme
 
+    const maxSeason = seasonNums.length > 0 ? Math.max(...seasonNums) : hasMovies ? 0 : 1
+
+    const countForHtml = (pageHtml, sNum, isFilm) => {
+      const matches = isFilm
+        ? [
+            ...pageHtml.matchAll(
+              new RegExp(`/(?:anime|serie)(?:/stream)?/${slugPattern}/(?:filme/film|staffel-0/episode)-(\\d+)`, 'gi'),
+            ),
+            ...pageHtml.matchAll(/itemprop=['"]episodeNumber['"]\s+content=['"](\d+)['"]/gi),
+            ...pageHtml.matchAll(/<th\b[^>]*class=['"][^'"]*\bepisode-number-cell\b[^'"]*['"][^>]*>\s*(\d+)\s*<\/th>/gi),
+          ]
+        : [
+            ...pageHtml.matchAll(
+              new RegExp(`/(?:anime|serie)(?:/stream)?/${slugPattern}/staffel-${sNum}/episode-(\\d+)`, 'gi'),
+            ),
+            ...pageHtml.matchAll(/itemprop=['"]episodeNumber['"]\s+content=['"](\d+)['"]/gi),
+            ...pageHtml.matchAll(/<th\b[^>]*class=['"][^'"]*\bepisode-number-cell\b[^'"]*['"][^>]*>\s*(\d+)\s*<\/th>/gi),
+          ]
+      const nums = matches.map((m) => Number(m[1])).filter((n) => Number.isFinite(n) && n > 0)
+      return nums.length > 0 ? Math.max(...nums) : null
+    }
+
+    let seasonHtml = html
+    if (maxSeason > 1) {
+      try {
+        const { res: seasonRes } = await fetchAniworldWithFallback(`${effectiveBaseUrl}/staffel-${maxSeason}`, options)
+        if (seasonRes.ok) seasonHtml = await seasonRes.text()
+      } catch {}
+    } else if (maxSeason === 0 && hasMovies) {
+      try {
+        const primaryMoviesUrl = hasStaffel0 ? `${effectiveBaseUrl}/staffel-0` : `${effectiveBaseUrl}/filme`
+        let { res: fRes } = await fetchAniworldWithFallback(primaryMoviesUrl, options)
+        if (!fRes.ok && !hasStaffel0) {
+          ;({ res: fRes } = await fetchAniworldWithFallback(`${effectiveBaseUrl}/staffel-0`, options))
+        }
+        if (fRes.ok) seasonHtml = await fRes.text()
+      } catch {}
+    }
+
+    const maxEpisodeCount = countForHtml(seasonHtml, maxSeason, maxSeason === 0)
+    const maxEpisode = maxEpisodeCount ?? 0
+
     let seasons = undefined
     if (options.fullMetadata) {
-      const uniqueSeasons = [...new Set(seasonNums.length > 0 ? seasonNums : [1])].sort((a, b) => a - b)
-      const countForHtml = (pageHtml, sNum, isFilm) => {
-        const matches = isFilm
-          ? [
-              ...pageHtml.matchAll(
-                new RegExp(`/(?:anime|serie)(?:/stream)?/${slugPattern}/(?:filme/film|staffel-0/episode)-(\\d+)`, 'gi'),
-              ),
-              ...pageHtml.matchAll(/itemprop=['"]episodeNumber['"]\s+content=['"](\d+)['"]/gi),
-            ]
-          : [
-              ...pageHtml.matchAll(
-                new RegExp(`/(?:anime|serie)(?:/stream)?/${slugPattern}/staffel-${sNum}/episode-(\\d+)`, 'gi'),
-              ),
-              ...pageHtml.matchAll(/itemprop=['"]episodeNumber['"]\s+content=['"](\d+)['"]/gi),
-            ]
-        const nums = matches.map((m) => Number(m[1])).filter((n) => Number.isFinite(n) && n > 0)
-        return nums.length > 0 ? Math.max(...nums) : null
-      }
+      const uniqueSeasons = [...new Set(seasonNums.length > 0 ? seasonNums : hasMovies ? [] : [1])].sort((a, b) => a - b)
 
       const seasonEntries = await Promise.all(
         uniqueSeasons.map(async (sNum) => {
@@ -1909,10 +1956,10 @@ export async function checkAniworldOnlineUpdates(rawUrl, options = {}) {
             return { number: 1, episodes: countForHtml(html, 1, false) }
           }
           if (sNum === maxSeason && seasonHtml !== html) {
-            return { number: maxSeason, episodes: maxEpisode }
+            return { number: maxSeason, episodes: maxEpisodeCount }
           }
           try {
-            const sRes = await fetchHtml(`${effectiveBaseUrl}/staffel-${sNum}`, options)
+            const { res: sRes } = await fetchAniworldWithFallback(`${effectiveBaseUrl}/staffel-${sNum}`, options)
             if (sRes.ok) {
               const sHtml = await sRes.text()
               return { number: sNum, episodes: countForHtml(sHtml, sNum, false) }
@@ -1922,17 +1969,21 @@ export async function checkAniworldOnlineUpdates(rawUrl, options = {}) {
         }),
       )
       if (hasMovies) {
-        try {
-          const primaryMoviesUrl = hasStaffel0 ? `${effectiveBaseUrl}/staffel-0` : `${effectiveBaseUrl}/filme`
-          let fRes = await fetchHtml(primaryMoviesUrl, options)
-          if (!fRes.ok && !hasStaffel0) {
-            fRes = await fetchHtml(`${effectiveBaseUrl}/staffel-0`, options)
-          }
-          if (fRes.ok) {
-            const fHtml = await fRes.text()
-            seasonEntries.push({ number: 0, episodes: countForHtml(fHtml, 0, true) })
-          }
-        } catch {}
+        if (maxSeason === 0 && seasonHtml !== html) {
+          seasonEntries.push({ number: 0, episodes: maxEpisodeCount })
+        } else {
+          try {
+            const primaryMoviesUrl = hasStaffel0 ? `${effectiveBaseUrl}/staffel-0` : `${effectiveBaseUrl}/filme`
+            let { res: fRes } = await fetchAniworldWithFallback(primaryMoviesUrl, options)
+            if (!fRes.ok && !hasStaffel0) {
+              ;({ res: fRes } = await fetchAniworldWithFallback(`${effectiveBaseUrl}/staffel-0`, options))
+            }
+            if (fRes.ok) {
+              const fHtml = await fRes.text()
+              seasonEntries.push({ number: 0, episodes: countForHtml(fHtml, 0, true) })
+            }
+          } catch {}
+        }
       }
       seasons = seasonEntries
     }
@@ -2108,7 +2159,11 @@ export async function extractAniworld(url, options = {}) {
       return hostScore + (langIdx >= 0 ? 800 - langIdx * 150 : 0)
     }
 
-    const sortedEntries = [...hosterEntries].sort((a, b) => scoreEntry(b) - scoreEntry(a))
+    const eligibleEntries =
+      options.strictLanguage && preferredLangKey !== null
+        ? hosterEntries.filter((entry) => entry.langKey === preferredLangKey)
+        : hosterEntries
+    const sortedEntries = [...eligibleEntries].sort((a, b) => scoreEntry(b) - scoreEntry(a))
 
     // Forward session cookies from the episode page to /r?t=... redirects
     const mergedCookie = mergeCookieHeaders(options.headers?.Cookie || options.headers?.cookie, pageCookies)
@@ -2119,6 +2174,7 @@ export async function extractAniworld(url, options = {}) {
     // 4. Kandidaten zu viert gleichzeitig prüfen, die Reihenfolge bleibt dabei erhalten. So hält ein
     //    gesperrter Hoster einen, der läuft, nicht auf (bis maxMirrors Spiegel/Sprachen).
     const resolvedStreams = []
+    const fallbackEmbeds = []
     const seenCombos = new Set()
     const failedHosters = new Set()
     const BATCH_SIZE = 4
@@ -2162,6 +2218,15 @@ export async function extractAniworld(url, options = {}) {
           if (resolvedStreams.length >= maxMirrors) break
         } else {
           failedHosters.add(entry.hosterName)
+          if (embedUrl && !fallbackEmbeds.some((f) => f.embedUrl === embedUrl)) {
+            fallbackEmbeds.push({
+              provider: entry.hosterName,
+              language: entry.langLabel,
+              langKey: entry.langKey,
+              embedUrl,
+              referer: pageUrl.href,
+            })
+          }
         }
       }
     }
@@ -2171,6 +2236,7 @@ export async function extractAniworld(url, options = {}) {
         return {
           blocked: true,
           blockedHosters: [...failedHosters],
+          ...(fallbackEmbeds.length > 0 ? { fallbackEmbeds } : {}),
           canonicalUrl: pageUrl.href,
           canonicalSeriesUrl,
           title: compoundTitle,
@@ -2218,20 +2284,39 @@ export async function extractAniworld(url, options = {}) {
 /* Universal Hosters Dispatcher                                               */
 /* -------------------------------------------------------------------------- */
 
+function isExplicitVoeUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl)
+    return VOE_HOSTS.test(u.hostname) || u.hostname.includes('voe') || u.pathname.includes('/voe/')
+  } catch {
+    return false
+  }
+}
+
 export async function extractDirectHoster(rawUrl, options = {}) {
-  // Die Hoster wechseln ihre Adressen laufend. Der Name, den die Seite nennt, zählt deshalb mehr als
-  // die Adresse; passt nichts davon, werden alle Leser der Reihe nach versucht.
+  // Die Hoster wechseln ihre Adressen laufend. Kennt man Domain oder Hoster-Namen, wird gezielt
+  // dieser Leser genutzt statt unnötig fünf fremde Hoster gegen eine gesperrte Adresse zu schicken;
+  // nur bei unbekannter Wechsel-Adresse ohne Hinweis werden alle Leser der Reihe nach versucht.
   const hint = String(options.hosterHint || '').toLowerCase()
   const extractors = [
-    { key: 'filemoon', match: () => hint.includes('filemoon') || isFilemoonUrl(rawUrl), fn: extractFilemoon },
-    { key: 'voe', match: () => hint.includes('voe') || (!hint && isVoeUrl(rawUrl)), fn: extractVoe },
-    { key: 'vidmoly', match: () => hint.includes('vidmoly') || isVidmolyUrl(rawUrl), fn: extractVidmoly },
-    { key: 'streamtape', match: () => hint.includes('streamtape') || isStreamtapeUrl(rawUrl), fn: extractStreamtape },
-    { key: 'vidoza', match: () => hint.includes('vidoza') || isVidozaUrl(rawUrl), fn: extractVidoza },
-    { key: 'dood', match: () => hint.includes('dood') || isDoodstreamUrl(rawUrl), fn: extractDoodstream },
+    { key: 'filemoon', urlMatch: isFilemoonUrl(rawUrl), hintMatch: hint.includes('filemoon'), fn: extractFilemoon },
+    { key: 'voe', urlMatch: isExplicitVoeUrl(rawUrl), hintMatch: hint.includes('voe'), fn: extractVoe },
+    { key: 'vidmoly', urlMatch: isVidmolyUrl(rawUrl), hintMatch: hint.includes('vidmoly'), fn: extractVidmoly },
+    { key: 'streamtape', urlMatch: isStreamtapeUrl(rawUrl), hintMatch: hint.includes('streamtape'), fn: extractStreamtape },
+    { key: 'vidoza', urlMatch: isVidozaUrl(rawUrl), hintMatch: hint.includes('vidoza'), fn: extractVidoza },
+    { key: 'dood', urlMatch: isDoodstreamUrl(rawUrl), hintMatch: hint.includes('dood'), fn: extractDoodstream },
   ]
-  const first = extractors.filter((entry) => entry.match())
-  for (const entry of [...first, ...extractors.filter((e) => !first.includes(e))]) {
+  const byUrl = extractors.filter((e) => e.urlMatch)
+  const byHint = extractors.filter((e) => e.hintMatch && !byUrl.includes(e))
+  const candidates =
+    byUrl.length > 0
+      ? [...byUrl, ...byHint]
+      : byHint.length > 0
+        ? byHint
+        : isVoeUrl(rawUrl)
+          ? [extractors[1], ...extractors.filter((_, idx) => idx !== 1)]
+          : extractors
+  for (const entry of candidates) {
     try {
       const res = await entry.fn(rawUrl, options)
       if (res) return res

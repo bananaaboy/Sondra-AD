@@ -6,7 +6,7 @@ import { createDriveAuth } from './driveAuth.mjs'
 import { createDriveService } from './driveService.mjs'
 import { createMediaTools } from './mediaTools.mjs'
 import { createDownloaderWorker } from './downloaderWorker.mjs'
-import { createScheduler } from './scheduler.mjs'
+import { createScheduler, normalizeInputUrl } from './scheduler.mjs'
 import { createCalendarStore } from './calendar.mjs'
 import { createReleaseCalendar } from './releaseCalendar.mjs'
 import { createSharedFiles } from './sharedFiles.mjs'
@@ -86,6 +86,7 @@ export async function createEngineServer({
 }) {
   const store = createStore(dataDir)
   let driveService = null
+  let scheduler = null
   const driveAuth = createDriveAuth({
     dataDir,
     store,
@@ -94,7 +95,20 @@ export async function createEngineServer({
     onConnected: () => {
       onFocus?.()
       if (driveService) {
-        void driveService.syncMerkliste().catch(() => {})
+        void driveService
+          .syncMerkliste()
+          .then((synced) => {
+            if (
+              store.getConfig().enabled &&
+              scheduler?.isRunning() &&
+              store.getMerkItems().length > 0 &&
+              !synced?.added &&
+              !synced?.updated
+            ) {
+              void scheduler.requestCheck({ reason: 'auto' })
+            }
+          })
+          .catch(() => {})
         void driveService.heartbeatDeviceRecord().catch(() => {})
       }
     },
@@ -124,12 +138,20 @@ export async function createEngineServer({
   const releases = createReleaseCalendar({ dataDir, store, calendarStore })
   const sharedFiles = createSharedFiles({ store, driveAuth, driveService, calendarStore })
   // Nach jedem Abgleich ist bekannt, welche Sendetage Sondra schon hat – dann ziehen alte Einträge um.
-  driveService.onMerklisteSynced(() => {
+  driveService.onMerklisteSynced((result) => {
     worker.cancelArchivedJobs()
     if (calendarStore.moveAiringToSeries()) void driveService.pushMerkliste().catch(() => {})
+    if (
+      (result?.added > 0 || result?.updated > 0) &&
+      store.getConfig().enabled &&
+      scheduler?.isRunning() &&
+      !scheduler.isChecking()
+    ) {
+      void scheduler.requestCheck({ reason: 'auto' })
+    }
   })
   if (!driveAuth.isConnected()) calendarStore.moveAiringToSeries()
-  const scheduler = createScheduler({
+  scheduler = createScheduler({
     store,
     driveAuth,
     driveService,
@@ -289,6 +311,13 @@ export async function createEngineServer({
           if (updated.enabled && !prev.enabled) {
             void worker.pumpQueue()
           }
+          const monitoringBroadened =
+            !prev.enabled ||
+            updated.backlogMode !== prev.backlogMode ||
+            JSON.stringify(updated.watchStatuses || []) !== JSON.stringify(prev.watchStatuses || [])
+          if (updated.enabled && monitoringBroadened && scheduler.isRunning() && store.getMerkItems().length > 0) {
+            void scheduler.requestCheck({ reason: 'auto' })
+          }
           return sendJson(res, 200, {
             ok: true,
             config: updated,
@@ -340,7 +369,12 @@ export async function createEngineServer({
               ? 'Hintergrund-Überwachung und Warteschlange sind aktiv.'
               : 'Automatische Prüfungen und Downloads wurden angehalten.',
           })
-          if (nextEnabled) void worker.pumpQueue()
+          if (nextEnabled) {
+            void worker.pumpQueue()
+            if (!cur.enabled && scheduler.isRunning() && store.getMerkItems().length > 0) {
+              void scheduler.requestCheck({ reason: 'auto' })
+            }
+          }
           return sendJson(res, 200, { ok: true, enabled: updated.enabled, config: updated })
         }
 
@@ -373,10 +407,14 @@ export async function createEngineServer({
         if (route === 'merkliste/upsert' && req.method === 'POST') {
           const current = store.getMerkItems()
           const existing = body.id ? current.find((i) => i.id === body.id) : null
+          const normalizedBody =
+            typeof body.url === 'string' && body.url.trim()
+              ? { ...body, url: normalizeInputUrl(body.url) }
+              : body
           // Geändert wird nur, was mitgeschickt wurde – alles andere bleibt, wie es in Sondra steht.
           const incoming = normalizeMerkItem({
             ...existing,
-            ...body,
+            ...normalizedBody,
             ...(existing && body.status && body.status !== existing.status ? { unknownStatus: undefined } : {}),
             updatedAt: Date.now(),
           })
@@ -388,7 +426,7 @@ export async function createEngineServer({
             await driveService.pushMerkliste().catch(() => {})
           }
           if (body.checkImmediately !== false && incoming.url) {
-            void scheduler.runCheckCycle({ reason: 'manual', seriesId: incoming.id })
+            void scheduler.requestCheck({ reason: 'manual', seriesId: incoming.id })
           }
           return sendJson(res, 200, { ok: true, item: incoming, merkItems: store.getMerkItems() })
         }
@@ -414,6 +452,9 @@ export async function createEngineServer({
           const archive = { state: body.archived ? 'in' : 'out', at: now }
           store.saveMerkliste(items.map((item) => (item.id === id ? { ...item, archive, updatedAt: now } : item)))
           if (body.archived) worker.cancelArchivedJobs()
+          else if (store.getConfig().enabled && scheduler.isRunning()) {
+            void scheduler.requestCheck({ reason: 'auto', seriesId: id })
+          }
           if (driveAuth.isConnected()) void driveService.pushMerkliste().catch(() => {})
           return sendJson(res, 200, { ok: true, merkItems: store.getMerkItems() })
         }
@@ -429,6 +470,9 @@ export async function createEngineServer({
             overrides[seriesId] = { ...(body.override || {}) }
           }
           const updated = store.saveConfig({ seriesOverrides: overrides })
+          if (updated.enabled && scheduler.isRunning() && (body.reset || body.override?.enabled !== false)) {
+            void scheduler.requestCheck({ reason: 'auto', seriesId })
+          }
           return sendJson(res, 200, { ok: true, config: updated })
         }
 
@@ -581,7 +625,20 @@ export async function createEngineServer({
         if (route === 'drive/callback' && req.method === 'POST') {
           const status = await driveAuth.completeCallback(body.input ?? body)
           if (status.connected) {
-            void driveService.syncMerkliste().catch(() => {})
+            void driveService
+              .syncMerkliste()
+              .then((synced) => {
+                if (
+                  store.getConfig().enabled &&
+                  scheduler.isRunning() &&
+                  store.getMerkItems().length > 0 &&
+                  !synced?.added &&
+                  !synced?.updated
+                ) {
+                  void scheduler.requestCheck({ reason: 'auto' })
+                }
+              })
+              .catch(() => {})
             void driveService.heartbeatDeviceRecord().catch(() => {})
           }
           return sendJson(res, 200, { ok: true, drive: status, merkItems: store.getMerkItems() })
@@ -595,8 +652,17 @@ export async function createEngineServer({
         if (route === 'sondra/import' && req.method === 'POST') {
           const imported = await driveAuth.importFromLocalSondra(body.customDir || '')
           if (driveAuth.isConnected()) {
-            await driveService.syncMerkliste().catch(() => {})
+            const synced = await driveService.syncMerkliste().catch(() => null)
             await driveService.heartbeatDeviceRecord().catch(() => {})
+            if (
+              store.getConfig().enabled &&
+              scheduler.isRunning() &&
+              store.getMerkItems().length > 0 &&
+              !synced?.added &&
+              !synced?.updated
+            ) {
+              void scheduler.requestCheck({ reason: 'auto' })
+            }
           }
           return sendJson(res, 200, {
             ok: true,
@@ -615,8 +681,17 @@ export async function createEngineServer({
         if (route === 'pairing/import' && req.method === 'POST') {
           const status = await driveAuth.importPairing(body.bundle, body.passphrase)
           if (status.connected) {
-            await driveService.syncMerkliste().catch(() => {})
+            const synced = await driveService.syncMerkliste().catch(() => null)
             await driveService.heartbeatDeviceRecord().catch(() => {})
+            if (
+              store.getConfig().enabled &&
+              scheduler.isRunning() &&
+              store.getMerkItems().length > 0 &&
+              !synced?.added &&
+              !synced?.updated
+            ) {
+              void scheduler.requestCheck({ reason: 'auto' })
+            }
           }
           return sendJson(res, 200, {
             ok: true,

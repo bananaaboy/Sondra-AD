@@ -1,9 +1,11 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useMemo } from 'react'
 import type { ThemeChoice } from '../lib/theme'
+import type { PanelId } from '../types'
 import { useAppStore } from '../state/appStore'
 import { AppUpdateButton, useUpdateNews, VersionChip } from './AppUpdate'
 import { OPEN_PALETTE_EVENT } from './CommandPalette'
 import { PANELS } from './panelMeta'
+import { ResponsiveTabBar } from './ResponsiveTabBar'
 import { APP_VERSION, openWhatsNew } from './WhatsNew'
 import { ThemeToggle } from './ThemeToggle'
 import { Badge, Button } from './ui/primitives'
@@ -62,79 +64,40 @@ export function Logo({ onClick, chipClass }: { onClick?: () => void; chipClass?:
   )
 }
 
-const TAB_CLASS =
-  'press relative shrink-0 whitespace-nowrap px-[12px] pb-[10px] pt-[8px] text-small transition-colors duration-[var(--dur-fast)]'
-
 export function PanelTabs() {
   const panel = useAppStore((s) => s.panel)
   const setPanel = useAppStore((s) => s.setPanel)
   const queue = useAppStore((s) => s.queue)
-  const listRef = useRef<HTMLDivElement>(null)
-  const [rule, setRule] = useState<{ left: number; width: number; glide: boolean } | null>(null)
 
-  const activeJobs = queue.filter((q) => q.status === 'downloading' || q.status === 'uploading' || q.status === 'queued').length
-  const problemJobs = queue.filter((q) => q.status === 'retrying' || q.status === 'failed').length
+  const queueCount = queue.filter(
+    (q) =>
+      q.status === 'downloading' ||
+      q.status === 'uploading' ||
+      q.status === 'queued' ||
+      q.status === 'retrying' ||
+      q.status === 'failed',
+  ).length
 
-  useLayoutEffect(() => {
-    const update = () => {
-      const tab = listRef.current?.querySelector<HTMLElement>('[data-tab][aria-current="page"]')
-      if (!tab) return
-      const inset = tab === listRef.current?.firstElementChild ? 0 : 12
-      const left = tab.offsetLeft + inset
-      const width = Math.max(0, tab.offsetWidth - inset - 12)
-      setRule((before) =>
-        before && before.left === left && before.width === width
-          ? before
-          : { left, width, glide: before !== null },
-      )
-    }
-    update()
-    const observer = new ResizeObserver(update)
-    if (listRef.current) observer.observe(listRef.current)
-    void document.fonts?.ready.then(update)
-    return () => observer.disconnect()
-  }, [panel, activeJobs, problemJobs])
+  const items = useMemo(
+    () =>
+      PANELS.map((entry) => ({
+        id: entry.id,
+        label: entry.label,
+        summary: entry.summary,
+        glyph: entry.glyph,
+        badge: entry.id === 'warteschlange' ? queueCount : 0,
+      })),
+    [queueCount],
+  )
 
   return (
-    <div className="overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-      <div ref={listRef} data-tabrow className="relative flex min-w-max items-end">
-        {PANELS.map((entry, idx) => {
-          const active = entry.id === panel
-          const count = entry.id === 'warteschlange' ? activeJobs + problemJobs : 0
-          return (
-            <button
-              key={entry.id}
-              type="button"
-              data-tab
-              data-panel={entry.id}
-              aria-current={active ? 'page' : undefined}
-              onClick={() => setPanel(entry.id)}
-              title={entry.summary}
-              className={`${TAB_CLASS} ${idx === 0 ? 'pl-0' : ''} flex items-center gap-[6px] ${
-                active ? 'font-semibold text-ink' : 'text-prose hover:text-ink'
-              }`}
-            >
-              <span>{entry.label}</span>
-              {count > 0 ? (
-                <span className="value rounded-pill bg-panel-soft px-[6px] py-[1px] text-micro font-medium text-ink">
-                  {count}
-                </span>
-              ) : null}
-            </button>
-          )
-        })}
-        {rule ? (
-          <span
-            aria-hidden
-            data-tabrule
-            className={`pointer-events-none absolute bottom-0 left-0 h-[3px] w-[1px] origin-left bg-accent ${
-              rule.glide ? 'transition-transform duration-[var(--dur-slow)] ease-[var(--ease-settle)]' : ''
-            }`}
-            style={{ transform: `translateX(${rule.left}px) scaleX(${rule.width})` }}
-          />
-        ) : null}
-      </div>
-    </div>
+    <ResponsiveTabBar
+      items={items}
+      activeId={panel}
+      onSelect={(id) => setPanel(id as PanelId)}
+      tabAttr="data-tab"
+      menuLabel="Weitere Bereiche"
+    />
   )
 }
 
@@ -205,7 +168,7 @@ export function Header({
             variant="quiet"
             size="sm"
             disabled={checking}
-            onClick={() => void checkNow()}
+            onClick={() => void checkNow().catch(() => {})}
             title="Jetzt nach neuen Folgen sehen"
             className="shrink-0 whitespace-nowrap"
           >

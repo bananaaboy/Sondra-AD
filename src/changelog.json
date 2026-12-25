@@ -1,6 +1,17 @@
 {
   "versions": [
     {
+      "version": "1.1.2",
+      "date": "2026-12-25",
+      "items": [
+        "Downloads und Hoster-Wechsel repariert: Fällt ein Stream aus, greift der Ausweichweg über yt-dlp jetzt zuverlässig statt abzubrechen; auch auf Rechnern mit VPN, mehreren Netzwerkadaptern oder IPv6 wählt Sondra AD im Standardbetrieb automatisch die funktionierende Verbindung.",
+        "Schnellere und stabilere Extraktion: Komprimierte Antworten (gzip/deflate/brotli) werden sauber gelesen, gesperrte Hoster lösen keine überflüssigen Anfragen an fünf andere Hoster mehr aus, und direkte HLS-Streams (.m3u8) sowie YouTube-Adressen laden auch ohne yt-dlp.",
+        "Automatisches Laden ohne Wartezeit: Nach dem Verbinden mit Google Drive, dem Abgleichen neuer Serien oder dem Ändern von Serien- und Staffelregeln prüft Sondra AD sofort statt erst nach 30 Minuten. Auch laufende Prüfungen verschlucken keine neu hinzugefügten Serien mehr.",
+        "Filme und Staffel-Regeln verbessert: Filme (Staffel 0) lassen sich automatisch laden und in den Serienregeln steuern, abgeschlossene Serien laden keine alten Folgen nach, und ein reines Episodenlimit zählt ab dem aktuellen Stand weiter.",
+        "Reaktionsschnelle Reiterleiste: Auf schmalen Fenstern und Handys werden Reiter nicht mehr abgeschnitten – der aktive Bereich samt Bernstein-Linie bleibt immer sichtbar, die übrigen Bereiche klappen unter „Mehr“ auf, und die Anzeige folgt Größenänderungen verzögerungsfrei."
+      ]
+    },
+    {
       "version": "1.1.1",
       "date": "2026-12-25",
       "items": [

@@ -102,10 +102,11 @@ export function planParts(total, size = PART_BYTES, from = 0) {
   return parts
 }
 
-async function* chunksOf(reader, first = null) {
-  let ended = false
+async function* chunksOf(reader, first = null, endedAlready = false) {
+  let ended = endedAlready
   try {
     if (first) yield first
+    if (ended) return
     for (;;) {
       const { done, value } = await reader.read()
       if (done) {
@@ -241,10 +242,12 @@ export async function downloadToFile(
   // HLS-Segmente sind MPEG-TS – niemals unter ".mp4" ablegen, sonst ist die Datei
   // für Drive, Browser und Windows-Player unbrauchbar. Später wird sie umgepackt.
   const hlsDest = /\.ts$/i.test(destFile) ? destFile : destFile.replace(/\.[^./\\]+$/, '') + '.ts'
+  const isPlaylistUrl = /\.m3u8(?:$|\?)/i.test(url)
 
   const attempt = async (inParts) => {
-    let res = await get(inParts ? { Range: `bytes=0-${partBytes - 1}` } : {})
-    if (!res.ok && inParts && res.status !== 404 && res.status !== 410) {
+    const wantParts = inParts && !isPlaylistUrl
+    let res = await get(wantParts ? { Range: `bytes=0-${partBytes - 1}` } : {})
+    if (!res.ok && wantParts && res.status !== 404 && res.status !== 410) {
       // Manche Server lehnen Teilanfragen ganz ab, liefern die Datei am Stück aber gern.
       void res.body?.cancel().catch(() => {})
       res = await get()
@@ -253,22 +256,33 @@ export async function downloadToFile(
     const reader = res.body?.getReader()
     if (!reader) throw new Error('Stream enthielt keine Daten.')
 
-    let first = null
-    while (!first) {
+    // Bis zu 4096 Bytes einsammeln, damit auch sehr kleine erste TCP-Pakete sauber erkannt werden.
+    const headChunks = []
+    let headBytes = 0
+    let headEnded = false
+    while (headBytes < 4096) {
       const { done, value } = await reader.read()
-      if (done) throw new Error('Empfangene Datei war leer (0 Bytes).')
-      if (value?.byteLength) first = value
+      if (done) {
+        headEnded = true
+        break
+      }
+      if (value?.byteLength) {
+        headChunks.push(value)
+        headBytes += value.byteLength
+      }
     }
+    if (headBytes === 0) throw new Error('Empfangene Datei war leer (0 Bytes).')
+    const first = headChunks.length === 1 ? headChunks[0] : Buffer.concat(headChunks)
 
     // Erste Bytes ansehen: Manche Hoster schicken die m3u8-Liste ohne passenden Content-Type.
     const kind = sniffMediaBuffer(Buffer.from(first.buffer, first.byteOffset, Math.min(first.byteLength, 4096)))
-    const listed = /mpegurl/i.test(res.headers.get('content-type') || '') || /\.m3u8(?:$|\?)/i.test(url)
+    const listed = /mpegurl/i.test(res.headers.get('content-type') || '') || isPlaylistUrl
     if (kind === 'playlist') {
-      const text = (await readAll(chunksOf(reader, first))).toString('utf8')
+      const text = (await readAll(chunksOf(reader, first, headEnded))).toString('utf8')
       return downloadHlsSegmentsNative(text, res.url || url, hlsDest, { referer, localAddress, limit, maxHeight, onProgress, signal })
     }
     if (kind === 'html' || listed) {
-      await reader.cancel().catch(() => {})
+      if (!headEnded) await reader.cancel().catch(() => {})
       throw new Error(
         kind === 'html'
           ? 'Hoster lieferte statt eines Videos eine Webseite (vermutlich gesperrt oder abgelaufen).'
@@ -278,7 +292,7 @@ export async function downloadToFile(
 
     const range = rangeOf(res)
     if (res.status === 206 && range?.start !== 0) {
-      await reader.cancel().catch(() => {})
+      if (!headEnded) await reader.cancel().catch(() => {})
       throw new PartsFailed('Der Server nennt die Größe der Datei nicht.')
     }
     const total = range?.total ?? (Number(res.headers.get('content-length')) || 0)
@@ -290,7 +304,7 @@ export async function downloadToFile(
     try {
       if (range && range.total > range.end + 1) {
         await writeParts(file, res.url || url, {
-          head: chunksOf(reader, first),
+          head: chunksOf(reader, first, headEnded),
           range,
           etag: res.headers.get('etag'),
           headers,
@@ -303,7 +317,7 @@ export async function downloadToFile(
         })
       } else {
         let loaded = 0
-        for await (const chunk of chunksOf(reader, first)) {
+        for await (const chunk of chunksOf(reader, first, headEnded)) {
           if (signal?.aborted) throw abortError()
           await file.write(chunk, 0, chunk.byteLength, loaded)
           loaded += chunk.byteLength
@@ -319,7 +333,10 @@ export async function downloadToFile(
 
   try {
     return await attempt(true).catch((err) => {
-      if (err instanceof PartsFailed && !signal?.aborted) return attempt(false)
+      if (err instanceof PartsFailed && !signal?.aborted) {
+        fs.rmSync(destFile, { force: true })
+        return attempt(false)
+      }
       throw err
     })
   } catch (err) {
@@ -372,12 +389,37 @@ export async function downloadHlsSegmentsNative(
 
   if (variants.length > 0) {
     variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth)
-    const fitting = maxHeight > 0 ? variants.filter((v) => v.height <= maxHeight) : []
-    const chosen = fitting.length > 0 ? fitting[0] : variants[0]
-    const subRes = await boundedFetch(chosen.url, { headers, localAddress, signal })
-    if (!subRes.ok) throw new HttpError(subRes.status, 'Laden der HLS-Variante')
-    activeText = await subRes.text()
-    activeBase = subRes.url || chosen.url
+    let ordered = variants
+    if (maxHeight > 0) {
+      const fitting = variants.filter((v) => v.height > 0 && v.height <= maxHeight)
+      if (fitting.length > 0) {
+        ordered = [...fitting, ...variants.filter((v) => !fitting.includes(v))]
+      } else {
+        const positive = variants.filter((v) => v.height > 0).sort((a, b) => a.height - b.height || a.bandwidth - b.bandwidth)
+        ordered = positive.length > 0 ? [...positive, ...variants.filter((v) => v.height <= 0)] : variants
+      }
+    }
+    let lastVariantErr = null
+    let loadedVariant = false
+    for (const chosen of ordered) {
+      if (signal?.aborted) throw abortError()
+      try {
+        const subRes = await boundedFetch(chosen.url, { headers, localAddress, signal })
+        if (!subRes.ok) {
+          void subRes.body?.cancel().catch(() => {})
+          lastVariantErr = new HttpError(subRes.status, 'Laden der HLS-Variante')
+          continue
+        }
+        activeText = await subRes.text()
+        activeBase = subRes.url || chosen.url
+        loadedVariant = true
+        break
+      } catch (err) {
+        if (signal?.aborted) throw abortError()
+        lastVariantErr = err
+      }
+    }
+    if (!loadedVariant) throw lastVariantErr || new Error('Keine HLS-Variante erreichbar.')
   }
 
   let mediaSequence = 0

@@ -35,6 +35,17 @@ import { sniffMediaFile } from './mediaCheck.mjs'
 import { reachedCheck } from './releaseCalendar.mjs'
 import { dispatchPushNotifications } from './pushNotify.mjs'
 import { resolveBindIpv4 } from './mediaTools.mjs'
+import { formatEpisodeTag } from './downloaderWorker.mjs'
+
+export function normalizeInputUrl(raw) {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return trimmed
+  if (/^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[:/?#].*)?$/i.test(trimmed)) {
+    return `https://${trimmed}`
+  }
+  return trimmed
+}
 
 export function computeNextShutdownAt(timeStr, nowMs = Date.now()) {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(timeStr || '').trim())
@@ -121,6 +132,9 @@ export function createScheduler({
   onPowerAction = defaultExecuteSystemPowerAction,
 }) {
   let checkRunning = false
+  let pendingFullCheck = false
+  const pendingSeriesChecks = new Set()
+  let networkTickRunning = false
   let cleanupRunning = false
   let archiveRunning = false
   let tickTimer = null
@@ -157,9 +171,16 @@ export function createScheduler({
     const curSeason = typeof item.season === 'number' ? item.season : 1
     const curEpisode = typeof item.episode === 'number' && item.episode > 0 ? item.episode : 1
 
+    const hasRegularSeasons = discoveredSeasons.some((s) => s.number > 0 && typeof s.episodes === 'number' && s.episodes > 0)
+    const allowSeasonZero =
+      curSeason === 0 ||
+      seasonRules?.['0']?.enabled === true ||
+      !hasRegularSeasons ||
+      (backlogMode === 'all_unwatched' && seasonRules?.['0']?.enabled !== false)
+
     const candidates = []
     const sortedSeasons = [...discoveredSeasons]
-      .filter((s) => s.number > 0 && typeof s.episodes === 'number' && s.episodes > 0)
+      .filter((s) => (s.number > 0 || (s.number === 0 && allowSeasonZero)) && typeof s.episodes === 'number' && s.episodes > 0)
       .sort((a, b) => a.number - b.number)
 
     for (const s of sortedSeasons) {
@@ -169,7 +190,9 @@ export function createScheduler({
       const fromEp = typeof sRule?.fromEpisode === 'number' && sRule.fromEpisode > 0 ? sRule.fromEpisode : null
       const toEp = typeof sRule?.toEpisode === 'number' && sRule.toEpisode > 0 ? sRule.toEpisode : null
       const maxEp = typeof sRule?.maxEpisodes === 'number' && sRule.maxEpisodes > 0 ? sRule.maxEpisodes : null
-      const hasExplicitSeasonRule = Boolean(sRule && sRule.enabled === true && (fromEp || toEp || maxEp))
+      // Nur eine explizite Folgen-Spanne (oder gezielt aktivierte Filme) überschreibt „Ab aktuellem Stand“;
+      // ein reines maxEpisodes-Limit begrenzt nur die Anzahl ab dem aktuellen Stand.
+      const hasExplicitSeasonRule = Boolean(sRule && sRule.enabled === true && (fromEp || toEp || s.number === 0))
 
       let existingInSeason = 0
       if (maxEp) {
@@ -193,12 +216,20 @@ export function createScheduler({
 
         if (!hasExplicitSeasonRule) {
           if (status === 'done') {
-            const knownSeason = (item.seasons || []).find((ks) => ks.number === s.number)
-            const beyondKnown =
-              !knownSeason ||
-              (typeof knownSeason.episodes === 'number' && ep > knownSeason.episodes) ||
-              isBrandNewOnline
-            if (!beyondKnown) continue
+            const knownSeasons = Array.isArray(item.seasons) ? item.seasons : []
+            if (knownSeasons.length > 0) {
+              const knownSeason = knownSeasons.find((ks) => ks.number === s.number)
+              const beyondKnown =
+                !knownSeason ||
+                (typeof knownSeason.episodes === 'number' && ep > knownSeason.episodes) ||
+                isBrandNewOnline
+              if (!beyondKnown) continue
+            } else {
+              const beyondKnown = prevOnline
+                ? isBrandNewOnline
+                : s.number > curSeason || (s.number === curSeason && ep > curEpisode)
+              if (!beyondKnown) continue
+            }
           } else if (backlogMode === 'new_only') {
             if (!prevOnline) continue
             if (!isBrandNewOnline) continue
@@ -225,9 +256,10 @@ export function createScheduler({
    * halber Tag ist.
    */
   async function readOnline(item, { full, localAddress }) {
+    const targetUrl = normalizeInputUrl(item.url)
     const had = lastOnline.get(item.id)
-    if (!full && had?.url === item.url && Date.now() - had.at < 12 * HOUR) {
-      const quick = await checkAniworldOnlineUpdates(item.url, { localAddress })
+    if (!full && had?.url === targetUrl && Date.now() - had.at < 12 * HOUR) {
+      const quick = await checkAniworldOnlineUpdates(targetUrl, { localAddress })
       if (!quick) return null
       if (quick.maxSeason === had.maxSeason) {
         const seasons = had.seasons.map((s) =>
@@ -236,20 +268,23 @@ export function createScheduler({
         return { ...quick, seasons }
       }
     }
-    const online = await checkAniworldOnlineUpdates(item.url, { fullMetadata: true, localAddress })
-    if (online?.seasons?.every((s) => s.episodes > 0)) {
-      const url = upgradeStoredSeriesUrl(item.url, online.canonicalUrl)
+    const online = await checkAniworldOnlineUpdates(targetUrl, { fullMetadata: true, localAddress })
+    if (online?.seasons?.length > 0 && online.seasons.every((s) => typeof s.episodes === 'number' && s.episodes > 0)) {
+      const url = upgradeStoredSeriesUrl(targetUrl, online.canonicalUrl)
       lastOnline.set(item.id, { url, at: Date.now(), maxSeason: online.maxSeason, seasons: online.seasons })
     }
     return online
   }
 
-  async function checkSingleSeries(item, cfg, { full = true } = {}) {
+  async function checkSingleSeries(item, cfg, { full = true, retryFailed = false } = {}) {
     const localAddress = resolveBindIpv4(cfg.bindAddress)
+    const itemUrl = normalizeInputUrl(item.url)
+    if (!itemUrl) return { checked: false, queued: 0 }
+    const itemMode = item.mode === 'audio' ? 'audio' : undefined
     let queuedCount = 0
 
-    if (isAniworldUrl(item.url)) {
-      const online = await readOnline(item, { full, localAddress })
+    if (isAniworldUrl(itemUrl)) {
+      const online = await readOnline({ ...item, url: itemUrl }, { full, localAddress })
       if (!online || !Array.isArray(online.seasons)) return { checked: false, queued: 0 }
 
       const toDownload = selectEpisodesForSeries(item, online.seasons, cfg)
@@ -262,7 +297,7 @@ export function createScheduler({
       }
 
       let metadataChanged = false
-      let seriesUrl = item.url
+      let seriesUrl = itemUrl
       const nextItems = store.getMerkItems().map((entry) => {
         if (entry.id !== item.id) return entry
         // Den Stand von jetzt nehmen: Während der Prüfung kann ein Abgleich die Serie geändert haben.
@@ -270,7 +305,7 @@ export function createScheduler({
         const reopen = entry.status === 'done' && toDownload.length > 0
         const newCover = Boolean(online.coverUrl && !entry.cover)
         // Umgezogene Seiten und umbenannte Serien: Der Link in der Merkliste zieht mit um.
-        seriesUrl = online.canonicalUrl ? upgradeStoredSeriesUrl(entry.url, online.canonicalUrl) : entry.url
+        seriesUrl = online.canonicalUrl ? upgradeStoredSeriesUrl(itemUrl, online.canonicalUrl) : itemUrl
         metadataChanged = changed || reopen || newCover || seriesUrl !== entry.url
         return {
           ...entry,
@@ -303,23 +338,24 @@ export function createScheduler({
         if (!epUrl) continue
         const enq = worker.enqueueJob({
           url: epUrl,
-          title: `${item.title} - S${String(epInfo.season).padStart(2, '0')}E${String(epInfo.episode).padStart(2, '0')}`,
+          title: `${item.title} - ${formatEpisodeTag(epInfo.season, epInfo.episode)}`,
           seriesId: item.id,
           seriesTitle: item.title,
           season: epInfo.season,
           episode: epInfo.episode,
           language: item.language !== 'auto' ? item.language : undefined,
-          mode: item.mode,
+          mode: itemMode,
           videoPref: item.videoPref !== 'untouched' ? item.videoPref : undefined,
+          retryFailed,
         })
-        if (enq.added) queuedCount += 1
+        if (enq.added || enq.woken) queuedCount += 1
       }
 
       return { checked: true, queued: queuedCount, metadataChanged }
     }
 
-    if (isPodcastOrRssUrl(item.url)) {
-      const feed = await extractPodcast(item.url, { localAddress })
+    if (isPodcastOrRssUrl(itemUrl)) {
+      const feed = await extractPodcast(itemUrl, { localAddress })
       if (!feed || !Array.isArray(feed.items)) return { checked: false, queued: 0 }
       const ordered = [...feed.items].reverse()
       const discovered = [{ number: 1, episodes: ordered.length }]
@@ -334,15 +370,16 @@ export function createScheduler({
           seriesTitle: item.title,
           season: 1,
           episode: t.episode,
-          mode: item.mode || 'audio',
+          mode: itemMode || 'audio',
+          retryFailed,
         })
-        if (enq.added) queuedCount += 1
+        if (enq.added || enq.woken) queuedCount += 1
       }
       return { checked: true, queued: queuedCount, metadataChanged: false }
     }
 
-    if (/[?&]list=|\/playlist\b|\/sets\//i.test(item.url)) {
-      const pl = await mediaTools.listPlaylistEntries(item.url)
+    if (/[?&]list=|\/playlist\b|\/sets\//i.test(itemUrl)) {
+      const pl = await mediaTools.listPlaylistEntries(itemUrl)
       if (!pl || !Array.isArray(pl.entries)) return { checked: false, queued: 0 }
       const discovered = [{ number: item.season || 1, episodes: pl.entries.length }]
       const targets = selectEpisodesForSeries(item, discovered, cfg)
@@ -356,26 +393,28 @@ export function createScheduler({
           seriesTitle: item.title,
           season: t.season,
           episode: t.episode,
-          mode: item.mode,
+          mode: itemMode,
+          retryFailed,
         })
-        if (enq.added) queuedCount += 1
+        if (enq.added || enq.woken) queuedCount += 1
       }
       return { checked: true, queued: queuedCount, metadataChanged: false }
     }
 
     const epNum = item.episode || 1
     const sNum = item.season || 1
-    if (!isEpisodeWatched(item, sNum, epNum) && !store.hasEpisode(item.id, sNum, epNum)) {
+    if (!isEpisodeWatched(item, sNum, epNum) && !store.hasEpisode(item.id, sNum, epNum) && !store.isSkipped(item.id, sNum, epNum)) {
       const enq = worker.enqueueJob({
-        url: item.url,
+        url: itemUrl,
         title: item.title,
         seriesId: item.id,
         seriesTitle: item.title,
         season: sNum,
         episode: epNum,
-        mode: item.mode,
+        mode: itemMode,
+        retryFailed,
       })
-      if (enq.added) queuedCount += 1
+      if (enq.added || enq.woken) queuedCount += 1
     }
     return { checked: true, queued: queuedCount, metadataChanged: false }
   }
@@ -515,7 +554,7 @@ export function createScheduler({
         if (!current) continue
         triedAt.set(current.id, Date.now())
         try {
-          const res = await checkSingleSeries(current, cfg, { full: byHand })
+          const res = await checkSingleSeries(current, cfg, { full: byHand, retryFailed: Boolean(byHand && seriesId) })
           if (res.checked) {
             checkedSeries += 1
             checkedAt.set(current.id, Date.now())
@@ -540,8 +579,13 @@ export function createScheduler({
 
       if (!seriesId) {
         const now = Date.now()
-        const nextCheckAt = now + Math.max(5, Number(cfg.checkIntervalMinutes) || 30) * 60_000
-        store.updateMerkMeta({ lastCheckAt: now, nextCheckAt })
+        const hasMonitored = items.some((i) => shouldWatchSeries(i, cfg))
+        // Wenn noch keine überwachte Serie vorhanden ist (z. B. direkt nach Start vor dem
+        // ersten Drive-Abgleich), keinen 30-Minuten-Sperrstempel setzen.
+        if (hasMonitored || byHand) {
+          const nextCheckAt = now + Math.max(5, Number(cfg.checkIntervalMinutes) || 30) * 60_000
+          store.updateMerkMeta({ lastCheckAt: now, nextCheckAt })
+        }
       }
 
       if (totalQueued > 0 || byHand) {
@@ -557,11 +601,42 @@ export function createScheduler({
     } finally {
       checkRunning = false
       store.events.emit('status', { checking: false })
+      if (pendingFullCheck || pendingSeriesChecks.size > 0) {
+        const runFull = pendingFullCheck
+        const nextSeries = !runFull ? pendingSeriesChecks.values().next().value : null
+        if (runFull) {
+          pendingFullCheck = false
+          pendingSeriesChecks.clear()
+        } else if (nextSeries) {
+          pendingSeriesChecks.delete(nextSeries)
+        }
+        setTimeout(() => {
+          if (runFull) {
+            void runCheckCycle({ reason: 'auto' }).catch(() => {})
+          } else if (nextSeries) {
+            void runCheckCycle({ reason: 'auto', seriesId: nextSeries }).catch(() => {})
+          }
+        }, 0).unref?.()
+      }
     }
   }
 
+  function requestCheck({ reason = 'auto', seriesId = null } = {}) {
+    if (seriesId) {
+      checkedAt.delete(seriesId)
+    } else {
+      checkedAt.clear()
+    }
+    if (checkRunning) {
+      if (seriesId) pendingSeriesChecks.add(seriesId)
+      else pendingFullCheck = true
+      return Promise.resolve({ ok: true, deferred: true })
+    }
+    return runCheckCycle({ reason, seriesId }).catch(() => ({ ok: false }))
+  }
+
   async function enqueueManualUrl({ url, language, mode, videoPref }) {
-    const cleanUrl = String(url || '').trim()
+    const cleanUrl = normalizeInputUrl(url)
     if (!/^https?:\/\//i.test(cleanUrl) || !URL.canParse(cleanUrl)) {
       throw new Error('Bitte eine gültige http(s)-Adresse eingeben.')
     }
@@ -587,7 +662,7 @@ export function createScheduler({
             videoPref,
             manualForce: true,
           })
-          if (res.added) added += 1
+          if (res.added || res.woken) added += 1
         }
         return { count: added, playlistTitle: seasonInfo.title }
       }
@@ -610,7 +685,7 @@ export function createScheduler({
             mode: mode || 'audio',
             manualForce: true,
           })
-          if (res.added) added += 1
+          if (res.added || res.woken) added += 1
         }
         return { count: added, playlistTitle: feed.title }
       }
@@ -636,7 +711,7 @@ export function createScheduler({
             videoPref,
             manualForce: true,
           })
-          if (res.added) added += 1
+          if (res.added || res.woken) added += 1
         }
         return { count: added, playlistTitle: folderOrSeries.title }
       }
@@ -660,7 +735,7 @@ export function createScheduler({
             videoPref,
             manualForce: true,
           })
-          if (res.added) added += 1
+          if (res.added || res.woken) added += 1
         }
         return { count: added, playlistTitle: pl.title }
       }
@@ -707,7 +782,7 @@ export function createScheduler({
       videoPref,
       manualForce: true,
     })
-    return { count: res.added ? 1 : 0, job: res.job }
+    return { count: res.added || res.woken ? 1 : 0, job: res.job }
   }
 
   async function runStorageCleanup({ dryRun = false } = {}) {
@@ -1554,6 +1629,8 @@ export function createScheduler({
     triggerShutdownAfterQueueIfReady()
   })
 
+  let bootTimer = null
+
   async function tick() {
     const cfg = store.getConfig()
     const now = Date.now()
@@ -1569,57 +1646,63 @@ export function createScheduler({
 
     if (shutdownWaitingForDownloads || shutdownCountdownEndsAt) return
 
-    const syncEveryMs = Math.max(1, Number(cfg.merkSyncIntervalMinutes) || 5) * 60_000
-    if (driveAuth.isConnected() && now - lastSyncRun >= syncEveryMs) {
-      lastSyncRun = now
-      // Auch wenn das Laden pausiert ist: Der Kalender erinnert weiter und braucht den aktuellen
-      // Stand. Welche Folgen in Drive liegen, muss er dafür nicht wissen.
-      await driveService.syncMerkliste({ tree: cfg.enabled }).catch(() => {})
-      await sharedFiles?.sync().catch(() => {})
-    }
-
-    // Der Kalender zeigt die Termine auch, wenn das Laden pausiert ist.
-    void releases?.refresh({ all: false, now })
-
-    if (!cfg.enabled) return
-
-    if (driveAuth.isConnected() && now - lastHeartbeatRun >= 2 * 60_000) {
-      lastHeartbeatRun = now
-      await driveService.heartbeatDeviceRecord().catch(() => {})
-    }
-
-    await runReleaseChecks(now).catch(() => {})
-
-    const meta = store.getMerkMeta()
-    const checkEveryMs = Math.max(5, Number(cfg.checkIntervalMinutes) || 30) * 60_000
-    if (!meta.lastCheckAt || now - meta.lastCheckAt >= checkEveryMs) {
-      await runCheckCycle({ reason: 'scheduled' }).catch(() => {})
-      await runLanguageUpgradeCheck().catch(() => {})
-    }
-
-    if (now - lastCleanupRun >= 15 * 60_000) {
-      lastCleanupRun = now
-      if (cfg.cleanupEnabled) {
-        await runStorageCleanup({ dryRun: false }).catch(() => {})
+    if (networkTickRunning) return
+    networkTickRunning = true
+    try {
+      const syncEveryMs = Math.max(1, Number(cfg.merkSyncIntervalMinutes) || 5) * 60_000
+      if (driveAuth.isConnected() && now - lastSyncRun >= syncEveryMs) {
+        lastSyncRun = now
+        // Auch wenn das Laden pausiert ist: Der Kalender erinnert weiter und braucht den aktuellen
+        // Stand. Welche Folgen in Drive liegen, muss er dafür nicht wissen.
+        await driveService.syncMerkliste({ tree: cfg.enabled }).catch(() => {})
+        await sharedFiles?.sync().catch(() => {})
       }
-      if (cfg.inactivityEnabled) {
-        await runInactivityCheck({ dryRun: false }).catch(() => {})
-      }
-    }
 
-    if (cfg.autoRetryOnNetworkRestore && driveAuth.isConnected()) {
-      const probeOk = await driveAuth
-        .getAccessToken(false)
-        .then(() => true)
-        .catch(() => false)
-      if (probeOk && !lastOnlineState) {
-        const retrying = store.getQueue().filter((j) => j.status === 'retrying')
-        for (const r of retrying) {
-          store.patchQueueItem(r.id, { status: 'queued', nextRetryAt: null })
+      // Der Kalender zeigt die Termine auch, wenn das Laden pausiert ist.
+      void releases?.refresh({ all: false, now })
+
+      if (!cfg.enabled) return
+
+      if (driveAuth.isConnected() && now - lastHeartbeatRun >= 2 * 60_000) {
+        lastHeartbeatRun = now
+        await driveService.heartbeatDeviceRecord().catch(() => {})
+      }
+
+      await runReleaseChecks(now).catch(() => {})
+
+      const meta = store.getMerkMeta()
+      const checkEveryMs = Math.max(5, Number(cfg.checkIntervalMinutes) || 30) * 60_000
+      if (!meta.lastCheckAt || now - meta.lastCheckAt >= checkEveryMs) {
+        await runCheckCycle({ reason: 'scheduled' }).catch(() => {})
+        await runLanguageUpgradeCheck().catch(() => {})
+      }
+
+      if (now - lastCleanupRun >= 15 * 60_000) {
+        lastCleanupRun = now
+        if (cfg.cleanupEnabled) {
+          await runStorageCleanup({ dryRun: false }).catch(() => {})
         }
-        if (retrying.length > 0) void worker.pumpQueue()
+        if (cfg.inactivityEnabled) {
+          await runInactivityCheck({ dryRun: false }).catch(() => {})
+        }
       }
-      lastOnlineState = probeOk
+
+      if (cfg.autoRetryOnNetworkRestore && driveAuth.isConnected()) {
+        const probeOk = await driveAuth
+          .getAccessToken(false)
+          .then(() => true)
+          .catch(() => false)
+        if (probeOk && !lastOnlineState) {
+          const retrying = store.getQueue().filter((j) => j.status === 'retrying')
+          for (const r of retrying) {
+            store.patchQueueItem(r.id, { status: 'queued', nextRetryAt: null })
+          }
+          if (retrying.length > 0) void worker.pumpQueue()
+        }
+        lastOnlineState = probeOk
+      }
+    } finally {
+      networkTickRunning = false
     }
   }
 
@@ -1632,9 +1715,11 @@ export function createScheduler({
         nextCheckAt: Date.now() + 15_000,
       })
     }
-    setTimeout(() => {
+    bootTimer = setTimeout(() => {
+      bootTimer = null
       void tick()
-    }, 3_000).unref?.()
+    }, 3_000)
+    bootTimer.unref?.()
 
     tickTimer = setInterval(() => {
       void tick()
@@ -1644,6 +1729,10 @@ export function createScheduler({
 
   function stop() {
     clearShutdownTimer()
+    if (bootTimer) {
+      clearTimeout(bootTimer)
+      bootTimer = null
+    }
     if (tickTimer) {
       clearInterval(tickTimer)
       tickTimer = null
@@ -1653,6 +1742,7 @@ export function createScheduler({
   return {
     start,
     stop,
+    isRunning: () => Boolean(tickTimer),
     isChecking: () => checkRunning,
     getShutdownState,
     recomputeShutdownSchedule,
@@ -1664,6 +1754,7 @@ export function createScheduler({
     runReleaseChecks,
     remindFromCalendar,
     runCheckCycle,
+    requestCheck,
     enqueueManualUrl,
     runStorageCleanup,
     runInactivityCheck,

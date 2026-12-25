@@ -3,13 +3,14 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { DEFAULT_USER_AGENT, detectPrimaryIpv4, isVirtualAdapterName } from '../api/extractors.js'
+import { DEFAULT_USER_AGENT, isVirtualAdapterName } from '../api/extractors.js'
 import { detectLocalSondra } from './driveAuth.mjs'
 
 const YTDLP_RELEASES = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/'
 const YTDLP_ASSET = { win32: 'yt-dlp.exe', darwin: 'yt-dlp_macos', linux: 'yt-dlp_linux' }[process.platform] ?? 'yt-dlp'
 const YTDLP_OWN_NAME = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp'
 const UPDATE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000
+const FFMPEG_MISS_TTL_MS = 60_000
 
 export function listNetworkAdapters() {
   const nets = os.networkInterfaces()
@@ -30,9 +31,9 @@ export function listNetworkAdapters() {
 }
 
 export function resolveBindIpv4(chosen) {
-  if (!chosen || chosen === 'default') return detectPrimaryIpv4()
+  if (!chosen || chosen === 'default') return null
   const active = listNetworkAdapters().some((a) => a.address === chosen)
-  return active ? String(chosen) : detectPrimaryIpv4()
+  return active ? String(chosen) : null
 }
 
 /**
@@ -55,8 +56,10 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
   const ownYtdlp = path.join(dataDir, 'bin', YTDLP_OWN_NAME)
   let cachedYtdlp = null
   let cachedFfmpeg = undefined
+  let cachedFfmpegMissAt = 0
   let cachedGpuEncoder = undefined
   let installingYtdlp = null
+  let selfUpdatedYtdlp = false
   const running = new Set()
 
   function runProcess(bin, args, { timeoutMs = 120_000, signal, onStderrLine, onStdoutLine } = {}) {
@@ -223,15 +226,20 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
   }
 
   function findFfmpeg() {
-    if (cachedFfmpeg !== undefined) return cachedFfmpeg
+    if (cachedFfmpeg) return cachedFfmpeg
+    if (cachedFfmpeg === null && Date.now() - cachedFfmpegMissAt < FFMPEG_MISS_TTL_MS) return null
     const exe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
+    const localSondra = detectLocalSondra()
     const winExtra = []
     if (process.platform === 'win32') {
       const local = process.env.LOCALAPPDATA || ''
+      const progData = process.env.ProgramData || 'C:\\ProgramData'
       winExtra.push(
         path.join(local, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'),
         path.join(local, 'Microsoft', 'WindowsApps', 'ffmpeg.exe'),
         path.join(process.env.ProgramFiles || 'C:\\Program Files', 'ffmpeg', 'bin', 'ffmpeg.exe'),
+        path.join(progData, 'chocolatey', 'bin', 'ffmpeg.exe'),
+        path.join(os.homedir(), 'scoop', 'shims', 'ffmpeg.exe'),
       )
       const wingetPkgs = path.join(local, 'Microsoft', 'WinGet', 'Packages')
       try {
@@ -250,6 +258,7 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     const candidates = [
       process.env.SONDRA_FFMPEG,
       path.join(dataDir, 'bin', exe),
+      localSondra?.dataDir ? path.join(localSondra.dataDir, 'bin', exe) : null,
       ...winExtra,
       exe,
     ].filter(Boolean)
@@ -259,11 +268,13 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
         const res = spawnSync(bin, ['-version'], { stdio: 'ignore', timeout: 4000, windowsHide: true })
         if (res.status === 0) {
           cachedFfmpeg = bin
+          cachedFfmpegMissAt = 0
           return bin
         }
       } catch {}
     }
     cachedFfmpeg = null
+    cachedFfmpegMissAt = Date.now()
     return null
   }
 
@@ -301,23 +312,29 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     return []
   }
 
+  const COOKIE_ERROR_RE =
+    /could not copy|failed to decrypt|dpapi|could not find|permission denied|unable to open|locked|no such file/i
+
   async function listPlaylistEntries(url) {
     const tool = await ensureYtdlp({ autoInstall: true })
     if (!tool) return null
     const cfg = store.getConfig()
     const bind = resolveBindIpv4(cfg.bindAddress)
-    const args = [
+    const buildArgs = (includeCookies) => [
       '--flat-playlist',
       '-J',
       '--no-warnings',
-      ...(bind ? ['--source-address', bind, '--force-ipv4'] : ['--force-ipv4']),
+      ...(bind ? ['--source-address', bind, '--force-ipv4'] : []),
       '--user-agent',
       DEFAULT_USER_AGENT,
-      ...buildCookieArgs(cfg),
+      ...(includeCookies ? buildCookieArgs(cfg) : []),
       '--',
       url,
     ]
-    const res = await runProcess(tool.bin, args, { timeoutMs: 90_000 })
+    let res = await runProcess(tool.bin, buildArgs(true), { timeoutMs: 90_000 })
+    if (res.code !== 0 && buildCookieArgs(cfg).length > 0 && /cookie/i.test(res.stderr) && COOKIE_ERROR_RE.test(res.stderr)) {
+      res = await runProcess(tool.bin, buildArgs(false), { timeoutMs: 90_000 })
+    }
     if (res.code !== 0 || !res.stdout) return null
     try {
       const parsed = JSON.parse(res.stdout)
@@ -389,6 +406,8 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     }
 
     const rateLimit = maxBandwidthKbps !== null ? Number(maxBandwidthKbps) || 0 : Number(cfg.maxBandwidthKbps) || 0
+    // Prozentzeichen in Serien- oder Episodentiteln (z. B. „Mob Psycho 100%“) dürfen nicht als yt-dlp-Platzhalter gelten.
+    const safeTemplateBase = outputPathNoExt.replaceAll('%', '%%')
 
     const buildArgs = (includeCookies) => {
       const args = [
@@ -396,7 +415,7 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
         '--no-playlist',
         '--no-warnings',
         '--no-check-certificates',
-        ...(bind ? ['--source-address', bind, '--force-ipv4'] : ['--force-ipv4']),
+        ...(bind ? ['--source-address', bind, '--force-ipv4'] : []),
         '--user-agent',
         DEFAULT_USER_AGENT,
         '--socket-timeout',
@@ -422,7 +441,12 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
         args.push('--merge-output-format', 'mp4')
       }
 
-      args.push('-o', nameFromPage ? path.join(path.dirname(outputPathNoExt), '%(title).140B.%(ext)s') : `${outputPathNoExt}.%(ext)s`, '--', url)
+      args.push(
+        '-o',
+        nameFromPage ? path.join(path.dirname(outputPathNoExt), '%(title).140B.%(ext)s') : `${safeTemplateBase}.%(ext)s`,
+        '--',
+        url,
+      )
       return args
     }
 
@@ -448,6 +472,7 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
       onProgress({ pct, loaded, total, speedBps, etaSeconds })
     }
 
+    let usedCookies = true
     let res = await runProcess(tool.bin, buildArgs(true), {
       timeoutMs: 4 * 60 * 60_000,
       signal,
@@ -459,14 +484,37 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
       res.code !== 0 &&
       buildCookieArgs(cfg).length > 0 &&
       /cookie/i.test(res.stderr) &&
-      /could not copy|failed to decrypt|dpapi|could not find|permission denied|unable to open|locked|no such file/i.test(res.stderr)
+      COOKIE_ERROR_RE.test(res.stderr)
     ) {
+      usedCookies = false
       res = await runProcess(tool.bin, buildArgs(false), {
         timeoutMs: 4 * 60 * 60_000,
         signal,
         onStdoutLine: parseLine,
         onStderrLine: parseLine,
       })
+    }
+
+    if (
+      res.code !== 0 &&
+      !signal?.aborted &&
+      tool.bin === ownYtdlp &&
+      !selfUpdatedYtdlp &&
+      /unable to extract|nsig|signature extraction|requested format is not available|extractor error|please update|unsupported url/i.test(
+        res.stderr,
+      )
+    ) {
+      selfUpdatedYtdlp = true
+      const upd = await runProcess(ownYtdlp, ['-U'], { timeoutMs: 120_000, signal })
+      if (upd.code === 0 && !signal?.aborted) {
+        cachedYtdlp = null
+        res = await runProcess(tool.bin, buildArgs(usedCookies), {
+          timeoutMs: 4 * 60 * 60_000,
+          signal,
+          onStdoutLine: parseLine,
+          onStderrLine: parseLine,
+        })
+      }
     }
 
     if (res.code !== 0) {
@@ -480,11 +528,20 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
 
     const dir = path.dirname(outputPathNoExt)
     const basePrefix = path.basename(outputPathNoExt) + '.'
-    const created = fs
+    const dirFiles = fs
       .readdirSync(dir)
-      .filter((name) => (nameFromPage || name.startsWith(basePrefix)) && !name.endsWith('.part') && !name.endsWith('.ytdl'))
-      .map((name) => path.join(dir, name))
-      .sort((a, b) => fs.statSync(b).size - fs.statSync(a).size)[0]
+      .filter((name) => !name.endsWith('.part') && !name.endsWith('.ytdl') && !name.endsWith('.tmp'))
+      .map((name) => ({ name, full: path.join(dir, name) }))
+      .filter(({ full }) => {
+        try {
+          return fs.statSync(full).isFile() && fs.statSync(full).size > 0
+        } catch {
+          return false
+        }
+      })
+      .sort((a, b) => fs.statSync(b.full).size - fs.statSync(a.full).size)
+    const exactMatch = dirFiles.find(({ name }) => nameFromPage || name.startsWith(basePrefix))
+    const created = (exactMatch ?? dirFiles[0])?.full
 
     if (!created || !fs.existsSync(created)) {
       throw new Error('yt-dlp hat keine Ausgabedatei erzeugt.')
@@ -532,16 +589,30 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
       ...(originHeader ? [originHeader] : []),
     ].join('\r\n') + '\r\n'
 
-    const args = ['-y', '-headers', headersArg, '-i', m3u8Url]
-    if (mode === 'audio') {
-      args.push('-vn', ...(AUDIO_CODECS[audioFormat === 'original' ? 'm4a' : audioFormat] ?? AUDIO_CODECS.m4a)[0])
-    } else {
-      args.push('-c', 'copy', '-bsf:a', 'aac_adtstoasc')
+    const codecAttempts =
+      mode === 'audio'
+        ? (AUDIO_CODECS[audioFormat === 'original' ? 'm4a' : audioFormat] ?? AUDIO_CODECS.m4a).map((c) => ['-vn', ...c])
+        : [
+            ['-c', 'copy', '-bsf:a', 'aac_adtstoasc'],
+            ['-c', 'copy'],
+            ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k'],
+          ]
+
+    for (const codecArgs of codecAttempts) {
+      try {
+        fs.rmSync(outputFile, { force: true })
+      } catch {}
+      const args = ['-y', '-headers', headersArg, '-i', m3u8Url, ...codecArgs]
+      if (/\.(?:mp4|m4v|m4a|mov)$/i.test(outputFile)) args.push('-movflags', '+faststart')
+      args.push(outputFile)
+      const res = await runProcess(bin, args, { timeoutMs: 3 * 60 * 60_000, signal })
+      if (res.code === 0 && fs.existsSync(outputFile) && fs.statSync(outputFile).size > 0) return true
+      try {
+        fs.rmSync(outputFile, { force: true })
+      } catch {}
+      if (signal?.aborted) return false
     }
-    if (/\.(?:mp4|m4v|m4a|mov)$/i.test(outputFile)) args.push('-movflags', '+faststart')
-    args.push(outputFile)
-    const res = await runProcess(bin, args, { timeoutMs: 3 * 60 * 60_000, signal })
-    return res.code === 0 && fs.existsSync(outputFile) && fs.statSync(outputFile).size > 0
+    return false
   }
 
   /**
@@ -576,6 +647,8 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
       return res.code === 0 && fs.existsSync(outputFile) && fs.statSync(outputFile).size > 0
     }
     if (await attempt(['-c:a', 'copy', '-bsf:a', 'aac_adtstoasc'])) return true
+    if (signal?.aborted) return false
+    if (await attempt(['-c:a', 'copy'])) return true
     if (signal?.aborted) return false
     if (await attempt(['-c:a', 'aac', '-b:a', '192k'])) return true
     try {

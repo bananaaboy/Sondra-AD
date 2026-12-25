@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, MouseEvent, ReactNode } from 'react'
 import type { ShapeName } from '../lib/shapes'
 import type { ThemeChoice } from '../lib/theme'
@@ -14,6 +14,7 @@ import {
   onWindowsArm,
 } from '../lib/downloads'
 import { Logo } from './AppShell'
+import { ResponsiveTabBar } from './ResponsiveTabBar'
 import { APP_VERSION, openWhatsNew, WhatsNewDialog } from './WhatsNew'
 import { PageHead } from './PageHead'
 import { ShapeArt } from './ShapeArt'
@@ -344,8 +345,16 @@ export function WebsiteView({
   const [enterDir, setEnterDir] = useState(0)
   const [arm, setArm] = useState(false)
   const [defender, setDefender] = useState<{ url: string; portable: boolean } | null>(null)
-  const listRef = useRef<HTMLDivElement>(null)
-  const [rule, setRule] = useState<{ left: number; width: number; glide: boolean } | null>(null)
+
+  const siteTabItems = useMemo(
+    () =>
+      SITE_TABS.map((entry) => ({
+        id: entry.id,
+        label: entry.label,
+        glyph: SITE_ART[entry.id].glyph,
+      })),
+    [],
+  )
 
   useEffect(() => {
     void onWindowsArm().then(setArm)
@@ -371,26 +380,6 @@ export function WebsiteView({
     setTab(next)
   }
 
-  useLayoutEffect(() => {
-    const update = () => {
-      const activeEl = listRef.current?.querySelector<HTMLElement>('[data-site-tab][aria-current="page"]')
-      if (!activeEl) return
-      const inset = activeEl === listRef.current?.firstElementChild ? 0 : 12
-      const left = activeEl.offsetLeft + inset
-      const width = Math.max(0, activeEl.offsetWidth - inset - 12)
-      setRule((before) =>
-        before && before.left === left && before.width === width
-          ? before
-          : { left, width, glide: before !== null },
-      )
-    }
-    update()
-    const observer = new ResizeObserver(update)
-    if (listRef.current) observer.observe(listRef.current)
-    void document.fonts?.ready.then(update)
-    return () => observer.disconnect()
-  }, [tab])
-
   const primarySetup = arm ? WINDOWS_SETUP_ARM64 : WINDOWS_SETUP
   const secondarySetup = arm ? WINDOWS_SETUP : WINDOWS_SETUP_ARM64
   const primaryPortable = arm ? WINDOWS_PORTABLE_ARM64 : WINDOWS_PORTABLE
@@ -415,37 +404,13 @@ export function WebsiteView({
         </div>
 
         <nav aria-label="Website-Navigation" className="shell mt-[8px] sm:mt-[12px]">
-          <div className="overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            <div ref={listRef} className="relative flex min-w-max items-end">
-              {SITE_TABS.map((entry, idx) => {
-                const active = entry.id === tab
-                return (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    data-site-tab
-                    data-panel={entry.id}
-                    aria-current={active ? 'page' : undefined}
-                    onClick={() => selectTab(entry.id)}
-                    className={`press relative shrink-0 whitespace-nowrap px-[12px] pb-[10px] pt-[8px] text-small transition-colors duration-[var(--dur-fast)] ${
-                      idx === 0 ? 'pl-0' : ''
-                    } ${active ? 'font-semibold text-ink' : 'text-prose hover:text-ink'}`}
-                  >
-                    {entry.label}
-                  </button>
-                )
-              })}
-              {rule ? (
-                <span
-                  aria-hidden
-                  className={`pointer-events-none absolute bottom-0 left-0 h-[3px] w-[1px] origin-left bg-accent ${
-                    rule.glide ? 'transition-transform duration-[var(--dur-slow)] ease-[var(--ease-settle)]' : ''
-                  }`}
-                  style={{ transform: `translateX(${rule.left}px) scaleX(${rule.width})` }}
-                />
-              ) : null}
-            </div>
-          </div>
+          <ResponsiveTabBar
+            items={siteTabItems}
+            activeId={tab}
+            onSelect={(id) => selectTab(id as SiteTab)}
+            tabAttr="data-site-tab"
+            menuLabel="Weitere Seiten"
+          />
         </nav>
       </header>
 

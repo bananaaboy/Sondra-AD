@@ -9,7 +9,9 @@
 
 import http from 'node:http'
 import crypto from 'node:crypto'
+import zlib from 'node:zlib'
 import {
+  boundedFetch,
   unpackPackedJs,
   extractVoe,
   extractFilemoon,
@@ -892,6 +894,123 @@ check('Podcast: Episode 1 URL', parsedRss?.items?.[0]?.url, 'https://storage.exa
   try {
     const blocked = await extractAniworld('https://aniworld.to/anime/gated-test/staffel-1/episode-1', { reportBlocked: true })
     check('AniWorld Gate: reportBlocked meldet ehrliche Schutzprüfung', blocked?.blocked, true)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+}
+
+// 1.1.2: boundedFetch gzip decompression, no 6x redundant probes on known hosters,
+// strictLanguage filtering + fallbackEmbeds, empty season = 0 episodes, Vidmoly post-redirect referer
+{
+  let blockedVoeHits = 0
+  const extraSrv = http.createServer((req, res) => {
+    const p = req.url || '/'
+    if (p === '/gzip-voe/e/gz1') {
+      const encoded = createVoePayload('Gzipped Episode', 'https://cdn.example/gzip/master.m3u8')
+      const body = zlib.gzipSync(
+        Buffer.from(`<!DOCTYPE html><html><head><title>GZ</title></head><body><script type="application/json">["${encoded}"]</script></body></html>`),
+      )
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Encoding': 'gzip' })
+      return res.end(body)
+    }
+    if (p === '/voe/e/always-blocked') {
+      blockedVoeHits += 1
+      res.writeHead(403, { 'Content-Type': 'text/html' })
+      return res.end('<html><body>Access Denied</body></html>')
+    }
+    if (p === '/vidmoly/redirect-entry') {
+      res.writeHead(302, { Location: `${extraBase}/vidmoly/embed-redir99.html` })
+      return res.end()
+    }
+    if (p === '/vidmoly/embed-redir99.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      return res.end(`<html><head><title>Redir</title></head><body><script>sources: [{ file: "https://cdn.vidmoly.example/stream.m3u8" }]</script></body></html>`)
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise((r) => extraSrv.listen(0, '127.0.0.1', r))
+  const extraBase = `http://127.0.0.1:${extraSrv.address().port}`
+  try {
+    // boundedFetch decodes gzip responses even when using node:http path
+    const gzRes = await boundedFetch(`${extraBase}/gzip-voe/e/gz1`)
+    const gzText = await gzRes.text()
+    check('1.1.2 boundedFetch: entpackt gzip-Antwort sauber', gzText.includes('application/json'), true)
+
+    const gzVoe = await extractVoe(`${extraBase}/gzip-voe/e/gz1`)
+    check('1.1.2 VOE: Extraktion über gzip-Antwort', gzVoe?.url, 'https://cdn.example/gzip/master.m3u8')
+
+    // Known hoster domain returning 403 must only be probed once (not 6x across unrelated extractors)
+    blockedVoeHits = 0
+    const blockedRes = await extractDirectHoster(`${extraBase}/voe/e/always-blocked`, { hosterHint: 'VOE' })
+    check('1.1.2 Dispatcher: gesperrter bekannter Hoster gibt null zurück', blockedRes, null)
+    check('1.1.2 Dispatcher: keine 6x Doppelanfragen bei bekannter Hoster-Domain', blockedVoeHits, 1)
+
+    // Vidmoly post-redirect origin referer
+    const vmRedir = await extractVidmoly(`${extraBase}/vidmoly/redirect-entry`)
+    check('1.1.2 Vidmoly: Referer nutzt Origin nach Redirect', vmRedir?.referer, `${extraBase}/`)
+  } finally {
+    extraSrv.closeAllConnections?.()
+    await new Promise((r) => extraSrv.close(r))
+  }
+
+  // strictLanguage must NOT fall back to another language & must expose fallbackEmbeds
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u === 'https://aniworld.to/anime/strict-test/staffel-1/episode-1') {
+      return new Response(
+        `<h1 class="episode-title"><span class="episode-title__context">Strict Test · Staffel 1 · Episode 1</span><span class="episode-title__main">Ep 1</span></h1>
+         <button class="hb-host-item" data-link-id="1" data-play-url="/r?t=dub_unparseable" data-provider-name="VOE" data-language-label="Deutsch · Synchron" data-track-key="de" data-language-id="1"></button>
+         <button class="hb-host-item" data-link-id="2" data-play-url="/r?t=sub_ok" data-provider-name="Vidmoly" data-language-label="Deutsch · Untertitel" data-track-key="ja+de" data-language-id="3"></button>`,
+        { status: 200, headers: { 'Content-Type': 'text/html' } },
+      )
+    }
+    if (u === 'https://aniworld.to/r?t=dub_unparseable') {
+      return new Response(null, { status: 302, headers: { Location: 'https://voe.sx/e/unparseable123' } })
+    }
+    if (u === 'https://voe.sx/e/unparseable123') {
+      return new Response('<html><body><div id="new-player-format"></div></body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } })
+    }
+    if (u === 'https://aniworld.to/r?t=sub_ok') {
+      return new Response(null, { status: 302, headers: { Location: 'https://vidmoly.net/embed-subok.html' } })
+    }
+    if (u === 'https://vidmoly.net/embed-subok.html') {
+      return new Response('<script>sources: [{ file: "https://cdn.example/sub.m3u8" }]</script>', { status: 200, headers: { 'Content-Type': 'text/html' } })
+    }
+    if (u === 'https://aniworld.to/anime/empty-season-test') {
+      return new Response(
+        `<h1 class="series-hero__title">Empty Season Test</h1>
+         <a href="/anime/empty-season-test/staffel-1" data-season-pill="1">1</a>
+         <a href="/anime/empty-season-test/staffel-2" data-season-pill="2">2</a>
+         <table><tbody>
+           <tr><th class="episode-number-cell">1</th></tr>
+           <tr><th class="episode-number-cell">2</th></tr>
+         </tbody></table>`,
+        { status: 200, headers: { 'Content-Type': 'text/html' } },
+      )
+    }
+    if (u === 'https://aniworld.to/anime/empty-season-test/staffel-2') {
+      return new Response('<html><body><p>Noch keine Folgen angekündigt.</p></body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } })
+    }
+    return new Response('404', { status: 404 })
+  }
+  try {
+    const strictBlocked = await extractAniworld('https://aniworld.to/anime/strict-test/staffel-1/episode-1', {
+      language: 'ger_dub',
+      strictLanguage: true,
+      reportBlocked: true,
+    })
+    check('1.1.2 AniWorld strictLanguage: fällt nicht auf andere Sprache zurück', strictBlocked?.blocked, true)
+    check('1.1.2 AniWorld strictLanguage: liefert fallbackEmbeds für yt-dlp', strictBlocked?.fallbackEmbeds?.[0]?.embedUrl, 'https://voe.sx/e/unparseable123')
+
+    const emptySeason = await checkAniworldOnlineUpdates('https://aniworld.to/anime/empty-season-test', { fullMetadata: true })
+    check('1.1.2 AniWorld online: leere Staffel 2 meldet maxEpisode 0 statt 1', emptySeason?.maxEpisode, 0)
+    check(
+      '1.1.2 AniWorld online: episode-number-cell & leere Staffel als null',
+      emptySeason?.seasons?.map((s) => `${s.number}:${s.episodes}`).join(','),
+      '1:2,2:null',
+    )
   } finally {
     globalThis.fetch = realFetch
   }

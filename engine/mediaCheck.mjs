@@ -47,6 +47,16 @@ export function sniffMediaBuffer(input) {
   }
   if (sample.length > 0 && printable / sample.length > 0.97) return 'text'
 
+  // Manche HLS-CDNs stellen wenige Füll- oder Schein-Header-Bytes vor die MPEG-TS-Pakete.
+  if (buf.length >= 188 * 3 + 2) {
+    const maxOffset = Math.min(255, buf.length - 188 * 3 - 1)
+    for (let off = 1; off <= maxOffset; off += 1) {
+      if (buf[off] === 0x47 && buf[off + 188] === 0x47 && buf[off + 376] === 0x47 && buf[off + 564] === 0x47) {
+        return 'ts'
+      }
+    }
+  }
+
   return 'unknown'
 }
 
