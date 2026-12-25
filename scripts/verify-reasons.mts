@@ -230,7 +230,14 @@ export async function verifyReasons(workDir: string) {
     return settled(address)
   }
   const logged = (title: string) => store.getLogs(1000).filter((entry) => entry.title.startsWith(title)).length
-  const files = () => (fs.existsSync(localDir) ? fs.readdirSync(localDir, { recursive: true }).map(String).filter((name) => name.endsWith('.mp4')).sort() : [])
+  const files = () =>
+    !fs.existsSync(localDir)
+      ? []
+      : fs
+          .readdirSync(localDir, { recursive: true })
+          .map((name) => String(name).split(path.sep).join('/'))
+          .filter((name) => name.endsWith('.mp4'))
+          .sort()
   const orion = (season: number, episode: number) => ({ title: 'Orion', seriesId: 'orion', seriesTitle: 'Orion', season, episode })
 
   try {
