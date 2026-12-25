@@ -12,6 +12,7 @@
         "Nur echte Fehlversuche zählen: Gibt es eine Folge noch nicht oder ist eine Seite nicht zu erreichen, wartet der Download, statt nach ein paar Versuchen aufzugeben. Antwortet die Seite wieder, geht es sofort weiter.",
         "Volles Ziel: Ist in Google Drive, auf der Festplatte oder auf dem WebDAV-Server kein Platz mehr, warten die Downloads mit diesem Grund und gehen von selbst weiter, sobald wieder Platz ist.",
         "Immer die richtige Folge: Fehlt eine Folge oder ein Film auf der Seite, lädt Sondra AD nicht mehr still die erste Folge der Serie. Filme sucht es unter beiden Adressen, unter denen die Seiten sie führen. Erscheint ein neuer Film, steht er jetzt auch unter „Als Nächstes“.",
+        "Immer die richtige Sprache: Fehlt die gewählte, entscheidet Ihre Reihenfolge und nicht mehr der Hoster. Das Auto-Upgrade ersetzt eine Fassung, die Sie selbst gewählt haben, nicht mehr durch eine andere.",
         "Ehrliche Prüfung: Ließ sich eine Serie nicht prüfen, steht in der Merkliste und auf der Übersicht der Grund statt „alles aktuell“. Sondra AD sieht dann bald wieder nach und nicht erst bei der nächsten Runde.",
         "Große Dateien auf WebDAV: Uploads, die länger als fünf Minuten dauern, brechen nicht mehr ab. Auch Dateien über 2 GB kommen an, und der Fortschritt ist zu sehen.",
         "Große Warteschlangen: Auch Hunderte Folgen sind sofort eingereiht oder abgebrochen. Oben steht, was lädt, darunter in der richtigen Reihenfolge, was als Nächstes kommt.",

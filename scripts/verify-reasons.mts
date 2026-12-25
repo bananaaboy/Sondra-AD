@@ -28,7 +28,14 @@ const until = async (what: string, done: () => unknown, ms = 8000) => {
  * `/filme/`, und was sie nicht kennt, leitet sie auf die Serie um.
  */
 function startSite() {
-  const state = { answers: 'ok' as 'ok' | 'none' | 'blocked' | 'error', withoutStream: new Set<string>(), unknown: new Set<string>(), seasonDown: -1 }
+  const state = {
+    answers: 'ok' as 'ok' | 'none' | 'blocked' | 'error',
+    withoutStream: new Set<string>(),
+    /** Diese Folgen gibt es auch auf Englisch, bei VOE. */
+    english: new Set<string>(),
+    unknown: new Set<string>(),
+    seasonDown: -1,
+  }
   const media = crypto.randomBytes(60_000)
   media.write('\0\0\0\x18ftypisom', 0, 'latin1')
   const asked: string[] = []
@@ -57,10 +64,12 @@ function startSite() {
     }
     if (rest && !episode && state.seasonDown === season) return void res.writeHead(500).end()
     if (episode) {
-      const stream = state.withoutStream.has(pathname)
-        ? ''
-        : `<li class="episodeLink1" data-lang-key="3" data-link-target="/zu/${slug}-${season}-${episode}"><a href="/zu/${slug}-${season}-${episode}"><h4>Filemoon</h4></a></li>`
-      return page(`<h1 itemprop="name"><span>${slug}</span></h1><ul>${stream}</ul>`)
+      const stream = (language: number, hoster: string) => {
+        const link = `/zu/${slug}-${season}-${episode}-${language}`
+        return `<li class="episodeLink1" data-lang-key="${language}" data-link-target="${link}"><a href="${link}"><h4>${hoster}</h4></a></li>`
+      }
+      const streams = [...(state.english.has(pathname) ? [stream(2, 'VOE')] : []), ...(state.withoutStream.has(pathname) ? [] : [stream(3, 'Filemoon')])]
+      return page(`<h1 itemprop="name"><span>${slug}</span></h1><ul>${streams.join('')}</ul>`)
     }
     const tabs = Object.keys(seasons).map((nr) => `<a href="${address(slug, Number(nr))}">${nr}</a>`)
     const rows = Array.from({ length: seasons[season] }, (_, i) => {
@@ -283,6 +292,14 @@ export async function verifyReasons(workDir: string) {
     worker.enqueueJob({ url: `${site.base}/orion/staffel-0/episode-1`, ...orion(0, 1) })
     assert.equal((await settled('orion/staffel-0/episode-1')).status, 'completed')
     assert.ok(files().includes('Orion/Filme/Orion - Film 1.mp4'))
+
+    // Fehlt die gewählte Sprache, entscheidet die eigene Reihenfolge und nicht, welcher Hoster zuerst käme.
+    site.state.english.add('/anime/orion/staffel-2/episode-2')
+    store.saveConfig({ language: 'ger_dub', waitForPreferredLanguage: false })
+    worker.enqueueJob({ url: `${site.base}/orion/staffel-2/episode-2`, ...orion(2, 2) })
+    assert.equal((await settled('orion/staffel-2/episode-2')).status, 'completed')
+    assert.equal(store.getEpisodeIndex().downloaded['orion::S2E2'].language, 'ger_sub')
+    store.saveConfig({ language: 'auto' })
 
     // Die Seite antwortet nicht: Nach dem zweiten Mal fragt niemand mehr, und im Protokoll steht es einmal für alle.
     await call('history/clear', {})

@@ -284,6 +284,12 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     }
   }
 
+  /** Welche Sprachfassung zuerst zählt: die gewünschte, danach die eigene Reihenfolge. */
+  function languageOrder(job) {
+    const { language, languagePriority } = effectiveSettingsForJob(job)
+    return [...new Set([language, ...(languagePriority ?? [])])].filter((code) => code && code !== 'auto')
+  }
+
   /**
    * Stellt sicher, dass am Ende eine abspielbare Datei hochgeladen wird:
    * - HTML-Fehlerseiten, m3u8-Listen und leere Dateien werden abgelehnt (→ nächster Hoster),
@@ -689,7 +695,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           report,
           localAddress,
           language: settings.language,
-          languagePriority: settings.language === 'auto' ? settings.languagePriority : undefined,
+          languagePriority: settings.languagePriority,
           hosterPriority: effectiveHosterPriority,
           maxMirrors: 6,
           strictLanguage: shouldStrictWaitLanguage,
@@ -1787,6 +1793,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     enqueueJob,
     enqueueJobs,
     isLoaded,
+    languageOrder,
     noteSite,
     restingSite,
     askSitesAgain,

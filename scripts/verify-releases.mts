@@ -227,6 +227,25 @@ export async function verifyReleases(workDir: string) {
     await until('Folge 3 auf Deutsch', () => loaded().some((rec) => rec.episode === 3 && rec.language === 'ger_dub'))
     assert.equal(loaded().filter((rec) => rec.language === 'ger_dub').length, 1)
 
+    // Die gewünschte Sprache steht vorn, ob für alle, in der Merkliste oder als Regel: Was so geladen ist, ersetzt keine andere.
+    const upgradeOf = async (episode: number) => {
+      await scheduler.runLanguageUpgradeCheck({ only: new Set([store.episodeKey('lyra', 2, episode)]) })
+      return store.getQueue().find((job) => job.isUpgrade && job.episode === episode && job.status === 'queued')?.language ?? null
+    }
+    const wish = (all: string, onList: string, rule?: string) => {
+      store.saveConfig({ enabled: false, language: all, seriesOverrides: rule ? { lyra: { language: rule } } : {} })
+      store.saveMerkliste(store.getMerkItems().map((item) => (item.id === 'lyra' ? { ...item, language: onList } : item)))
+    }
+    for (const places of [['ger_sub', 'auto'], ['auto', 'ger_sub'], ['ger_dub', 'ger_dub', 'ger_sub']] as const) {
+      wish(...places)
+      assert.equal(await upgradeOf(2), null)
+    }
+    assert.equal(await upgradeOf(3), 'ger_sub')
+    wish('auto', 'auto')
+    assert.equal(await upgradeOf(2), 'ger_dub')
+    await call('queue/cancel-all', {})
+    store.saveConfig({ enabled: true })
+
     // Eine von Hand eingereihte Folge einer Serie der Merkliste zählt dort mit; die Adresse der Serie allein nicht.
     const byHand = async (path: string) => (await call('queue/add', { url: `${site.base}/anime/${path}` })).job
     const added = await byHand('lyra/staffel-2/episode-9')

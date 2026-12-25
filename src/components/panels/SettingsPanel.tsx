@@ -567,6 +567,9 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
 
           <div className="flex flex-col gap-[12px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0">
             <h4 className="m-0 text-body font-semibold text-ink">Sprach-Priorität & Auto-Upgrade</h4>
+            <p className="m-0 max-w-[32em] text-small leading-[1.5] text-muted">
+              Gilt bei „Automatisch“ und wenn die bevorzugte Sprache fehlt.
+            </p>
             <div className="flex flex-wrap items-center gap-[8px]">
               {(config.languagePriority?.length
                 ? config.languagePriority

@@ -299,6 +299,10 @@ export function createScheduler({
   /** Reiht ein, was eine Adresse hat, und sagt, wie viele dadurch neu dran sind. */
   const enqueueAll = (jobs) => worker.enqueueJobs(jobs.filter((job) => job.url)).filter((res) => res.added || res.woken).length
 
+  /** Die Sprache einer Serie laut Merkliste; „Automatisch“ heißt dort: wie in den Einstellungen. */
+  const wishOf = (item) => (item.language !== 'auto' ? item.language : undefined)
+  const languageOrderOf = (item) => worker.languageOrder({ seriesId: item.id, language: wishOf(item) })
+
   /** Ließ sich die Seite einer Serie nicht lesen, sagt `text` in einem Satz, warum. */
   async function checkSingleSeries(item, cfg, { full = true, retryFailed = false } = {}) {
     const localAddress = resolveBindIpv4(cfg.bindAddress)
@@ -374,7 +378,7 @@ export function createScheduler({
           seriesTitle: item.title,
           season,
           episode,
-          language: item.language !== 'auto' ? item.language : undefined,
+          language: wishOf(item),
           mode: itemMode,
           videoPref: item.videoPref !== 'untouched' ? item.videoPref : undefined,
           retryFailed,
@@ -1612,18 +1616,16 @@ export function createScheduler({
    */
   async function runLanguageUpgradeCheck({ only = null } = {}) {
     const cfg = store.getConfig()
-    const prio = Array.isArray(cfg.languagePriority) ? cfg.languagePriority.filter((l) => l && l !== 'auto') : []
-    if (!cfg.autoUpgradeLanguage || prio.length < 2) return { upgraded: 0 }
+    if (!cfg.autoUpgradeLanguage) return { upgraded: 0 }
 
     const itemsById = new Map(store.getMerkItems().map((m) => [m.id, m]))
     const localAddress = resolveBindIpv4(cfg.bindAddress)
     const now = Date.now()
     const keyOf = (rec) => store.episodeKey(rec.seriesId, rec.season, rec.episode)
     const candidates = Object.values(store.getEpisodeIndex().downloaded)
-      .filter((rec) => rec?.seriesId && prio.indexOf(rec.language) > 0)
       .filter((rec) => {
-        const item = itemsById.get(rec.seriesId)
-        return item && !isArchivedInSondra(item) && isAniworldUrl(item.url)
+        const item = itemsById.get(rec?.seriesId)
+        return item && !isArchivedInSondra(item) && isAniworldUrl(item.url) && languageOrderOf(item).indexOf(rec.language) > 0
       })
       .filter((rec) => (only ? only.has(keyOf(rec)) : now - (askedUpgradeAt.get(keyOf(rec)) ?? 0) >= 24 * HOUR))
       .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
@@ -1643,7 +1645,8 @@ export function createScheduler({
       askedUpgradeAt.set(keyOf(rec), Date.now())
       if (missed) continue
       const there = new Set((page.availableLanguages ?? []).map((lang) => lang.code))
-      const better = prio.slice(0, prio.indexOf(rec.language)).find((code) => there.has(code))
+      const order = languageOrderOf(item)
+      const better = order.slice(0, order.indexOf(rec.language)).find((code) => there.has(code))
       if (!better) continue
       const tag = formatEpisodeTag(rec.season, rec.episode)
       const enq = worker.enqueueJob({
@@ -1682,7 +1685,6 @@ export function createScheduler({
   async function runReleaseChecks(now = Date.now()) {
     if (!releases || checkRunning) return []
     const cfg = store.getConfig()
-    const prio = cfg.autoUpgradeLanguage ? cfg.languagePriority ?? [] : []
     const items = new Map(store.getMerkItems().map((item) => [item.id, item]))
     const { downloaded } = store.getEpisodeIndex()
     const seenOnline = store.getMerkMeta().seenOnline ?? {}
@@ -1706,8 +1708,9 @@ export function createScheduler({
           woken = true
         }
         const key = store.episodeKey(seriesId, inSeason, episode)
-        const wanted = prio.indexOf(langCode)
-        if (wanted !== -1 && wanted < prio.indexOf(downloaded[key]?.language) && (askedUpgradeAt.get(key) ?? 0) < since) better.add(key)
+        const order = cfg.autoUpgradeLanguage ? languageOrderOf(item) : []
+        const wanted = order.indexOf(langCode)
+        if (wanted !== -1 && wanted < order.indexOf(downloaded[key]?.language) && (askedUpgradeAt.get(key) ?? 0) < since) better.add(key)
       }
       if (!found && (triedAt.get(seriesId) ?? 0) < since) due.set(seriesId, Math.max(since, due.get(seriesId) ?? 0))
     }
