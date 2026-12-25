@@ -11,9 +11,9 @@ Sondra AD verbindet sich mit demselben `Sondra`-Ordner in Google Drive (`drive.f
 | Reiter | Aufgabe |
 |---|---|
 | **Übersicht** | Laufzeitstatus, letzte und nächste Prüfung, die nächsten Folgen, aktive Downloads, Speicherbelegung und letzte Ereignisse |
-| **Merkliste** | Serien aus `Sondra-Merkliste.sqlite`, Einzelprüfung, Hinzufügen neuer Serien sowie serienbezogene Regeln für Sprache, Modus und Vorausladen |
+| **Merkliste** | Serien aus `Sondra-Merkliste.sqlite`, Einzelprüfung mit Ergebnis (oder dem Grund, warum sie nicht ging), Hinzufügen neuer Serien sowie serienbezogene Regeln für Sprache, Modus und Vorausladen |
 | **Kalender** | Derselbe Wochenkalender wie in Sondra: Sendetage Ihrer Serien samt Zeitraum und Pause, eingebundene Release-Kalender und eigene Termine mit Erinnerung. Zu jeder Folge steht, ob sie lädt, wartet oder schon da ist |
-| **Warteschlange** | Laufende Downloads und Resumable-Uploads, Hoster-Wechsel, Sprach-Warteliste, Wiederholungszähler, Pause, Sofort-Wiederholung und manueller Link-Einwurf |
+| **Warteschlange** | Laufende Downloads und Resumable-Uploads, Hoster-Wechsel, Sprach-Warteliste, Pause, Sofort-Wiederholung und zu jedem wartenden Eintrag der Grund. Ein eingefügter Serienlink öffnet die Auswahl: ganze Staffeln, Filme oder einzelne Folgen |
 | **Speicher & Archiv** | Grenzwerte für Google Drive und lokale Datenträger, automatisches Löschen gesehener Folgen, Inaktivitäts-Regeln, Archiv-Verwaltung und Wiederherstellung |
 | **Protokoll** | Durchsuchbares Ereignisprotokoll (`logs.jsonl`) für Downloads, Hoster-Fallbacks, Fehlversuche, Synchronisation, Speicherbereinigung und Archivierung |
 | **Einstellungen** | Acht Teile: Verbindung, Downloads, Dauerbetrieb, Zeitplan, Meldungen, Darstellung (hell oder dunkel, Festtage), Erweitert und Über Sondra AD |
@@ -49,9 +49,10 @@ Zusätzlich trägt sich Sondra AD mit einem ECDSA-P-256-signierten Geräteeintra
 - **Merklisten-Umfang:** Überwacht wahlweise Einträge mit Status `Am Schauen`, `Laufend`, `Hiatus`, `Angekündigt`, `Später`, `Pausiert` und `Fertig`. Erscheint bei einer bereits abgeschlossenen Serie online eine neue Staffel oder Zusatzfolge, wird sie automatisch erkannt und eingereiht. Während einer Pause genügt eine Prüfung am Tag.
 - **Genau zur Erscheinungszeit:** Eingebundene Release-Kalender (AniWorld, SerienStream, AniList, LiveChart, `.ics`) und eingetragene Sendezeiten sagen, wann eine Folge kommt. Dann sieht Sondra AD kurz darauf nach und bis zu drei Stunden lang immer wieder, bis sie da ist.
 - **Mehrere Verbindungen:** Dateien kommen in Teilen zu 4 MB über vier Verbindungen, HLS-Streams über sechs. Bricht eine ab, geht es an derselben Stelle weiter. Ein Tempolimit gilt für alle Downloads zusammen.
-- **Hoster-Reihenfolge:** Prüft bei AniWorld- und SerienStream-Episoden nacheinander `VOE`, `FileMoon`, `Vidmoly`, `Streamtape`, `Vidoza` und `Doodstream` (Reihenfolge frei anpassbar) sowie `yt-dlp` für weitere Quellen. Antwortet ein Hoster mit einem Fehler oder abgebrochenem Stream, wechselt Sondra AD sofort zum nächsten Spiegelserver. Verlangen alle gerade eine Prüfung im Browser, steht das in der Warteschlange, und der Auftrag kommt später noch einmal dran.
+- **Hoster-Reihenfolge:** Prüft bei AniWorld- und SerienStream-Episoden nacheinander `VOE`, `FileMoon`, `Vidmoly`, `Streamtape`, `Vidoza` und `Doodstream` (Reihenfolge frei anpassbar) sowie `yt-dlp` für weitere Quellen. Antwortet ein Hoster mit einem Fehler oder abgebrochenem Stream, wechselt Sondra AD sofort zum nächsten Spiegelserver. Gibt keiner das Video heraus, steht bei jedem, woran es lag.
+- **Gründe statt Fehlversuche:** Kennt die Seite eine Folge nicht, führt sie dort noch keinen Stream, lehnt sie automatische Abrufe ab oder antwortet sie gar nicht, steht genau das in der Warteschlange, der Merkliste und dem Protokoll (`engine/reasons.mjs`). Nichts davon zählt als Fehlversuch: Sondra AD sieht erst bald und dann seltener wieder nach und fragt eine stumme Seite nur einmal für alle. Nie kommt eine andere Folge an die Stelle der verlangten.
 - **Auf Wunschsprache warten:** Ist etwa `Deutsch Sub` oder `Deutsch Dub` gewählt, aber online bisher nur `Englisch Sub` verfügbar, verbleibt die Folge in der Sprach-Warteliste und wird bei den nächsten Prüfläufen geladen, sobald die Wunschsprache erscheint (optional mit Zeitgrenze für den Ausweich-Download).
-- **Exponentielle Wiederholung:** Fehlgeschlagene Aufträge werden automatisch mit wachsendem Abstand erneut versucht und bei zurückkehrender Internetverbindung sofort wieder aufgenommen.
+- **Exponentielle Wiederholung:** Abgebrochene und fehlgeschlagene Downloads werden automatisch mit wachsendem Abstand erneut versucht und bei zurückkehrender Internetverbindung sofort wieder aufgenommen.
 - **Zero-Footprint-Upload:** Im Standardmodus `Nur Google Drive` wird jede Folge in einem temporären Arbeitsordner vorbereitet, per wiederaufnehmbarem Chunk-Upload (HTTP 308) nach Google Drive übertragen und lokal unmittelbar danach gelöscht.
 
 ## Speicherbereinigung & Inaktivitäts-Archiv
@@ -108,7 +109,7 @@ Optionale Umgebungsvariablen für den Server-Betrieb:
 | `npm run dev` | Vite-Entwicklungsserver |
 | `npm run typecheck` | TypeScript-Typprüfung ohne Dateiausgabe |
 | `npm run build` | Produktionsbündel nach `dist/` bauen |
-| `npm run verify` | Vollständige Funktionsprüfung (Symbole und Verknüpfungen, SQLite-Merkliste, Kalender und Release-Kalender, Kopplungspaket, Geräte-Signatur, Hoster-Fallback, Laden in Teilen, Resumable-Upload, Staffel-Erkennung, Speicherbereinigung, Archiv, Updates und Beenden der Windows-App) |
+| `npm run verify` | Vollständige Funktionsprüfung (Symbole und Verknüpfungen, SQLite-Merkliste, Kalender und Release-Kalender, Kopplungspaket, Geräte-Signatur, Hoster-Fallback, Gründe und Auswahl aus einem Serienlink, Laden in Teilen, Resumable-Upload, Staffel-Erkennung, Speicherbereinigung, Archiv, Updates und Beenden der Windows-App) |
 | `npm run verify:e2e` | Browser-End-to-End-Prüfung (App-Modus und statische Download-/Datenschutz-/Lizenz-Website) |
 | `npm run build:desktop` | Windows-Installer (`NSIS`) und portable Fassung bauen |
 | `node scripts/build-desktop.mjs --store` | MSIX-Paket für den Microsoft Store bauen |

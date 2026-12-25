@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useAppStore } from '../../state/appStore'
 import { episodeLabel, formatBytes, formatRelativeTime } from '../../lib/format'
-import { jobLine, jobMark } from '../../lib/jobs'
+import { addedLine, canSwitchHoster, jobLine, jobMark, orderJobs } from '../../lib/jobs'
 import type { EpisodeRecord, QueueJob } from '../../types'
 import { PanelHead } from '../PageHead'
+import { SeasonChooser } from '../queue/SeasonChooser'
 import { Button, Card, Notice, Progress, RowMark, SectionHead, Select, SourceTitle, TextInput } from '../ui/primitives'
 
 type QueueFilter = 'all' | 'active' | 'retry' | 'completed'
+
+/** So viele Zeilen stehen zuerst da: Eine ganze Serie kann über tausend Folgen haben. */
+const FIRST_ROWS = 60
 
 export function QueuePanel() {
   const config = useAppStore((s) => s.config)
@@ -14,6 +18,7 @@ export function QueuePanel() {
   const episodeIndex = useAppStore((s) => s.episodeIndex)
   const merkItems = useAppStore((s) => s.merkItems)
   const addQueueUrl = useAppStore((s) => s.addQueueUrl)
+  const seriesOffer = useAppStore((s) => s.seriesOffer)
   const toggleEngine = useAppStore((s) => s.toggleEngine)
   const retryJob = useAppStore((s) => s.retryJob)
   const retryAllFailed = useAppStore((s) => s.retryAllFailed)
@@ -29,6 +34,7 @@ export function QueuePanel() {
   const [adding, setAdding] = useState(false)
   const [feedback, setFeedback] = useState<string | null>(null)
   const [filter, setFilter] = useState<QueueFilter>('all')
+  const [rows, setRows] = useState(FIRST_ROWS)
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
@@ -42,9 +48,9 @@ export function QueuePanel() {
     setAdding(true)
     setFeedback(null)
     try {
-      const count = await addQueueUrl({ url: manualUrl.trim() })
+      const result = await addQueueUrl(manualUrl.trim())
       setManualUrl('')
-      setFeedback(count > 0 ? `${count} ${count === 1 ? 'Eintrag' : 'Einträge'} in die Warteschlange aufgenommen.` : 'Eintrag befindet sich bereits in der Warteschlange.')
+      if (!result.choose) setFeedback(addedLine(result))
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : String(err))
     } finally {
@@ -79,20 +85,7 @@ export function QueuePanel() {
     return list
   }, [episodeIndex.downloaded, queue, seriesTitleMap])
 
-  const ordered = [...queue].sort((a, b) => {
-    const rank = (s: QueueJob['status']) =>
-      s === 'downloading' || s === 'uploading'
-        ? 0
-        : s === 'queued'
-          ? 1
-          : s === 'retrying' || s === 'waiting_language'
-            ? 2
-            : s === 'failed'
-              ? 3
-              : 4
-    return rank(a.status) - rank(b.status) || b.updatedAt - a.updatedAt
-  })
-
+  const ordered = useMemo(() => orderJobs(queue), [queue])
   const visible = ordered.filter((job) => {
     if (filter === 'active') return job.status === 'downloading' || job.status === 'uploading' || job.status === 'queued'
     if (filter === 'retry') return job.status === 'retrying' || job.status === 'failed' || job.status === 'waiting_language'
@@ -102,6 +95,7 @@ export function QueuePanel() {
 
   const showStandaloneInView = filter === 'completed' || filter === 'all'
   const standaloneVisible = showStandaloneInView ? standaloneHistory : []
+  const hidden = Math.max(0, visible.length + standaloneVisible.length - rows)
 
   const running = queue.filter((q) => q.status === 'downloading' || q.status === 'uploading').length
   const waitingAutoCount = queue.filter((q) => q.status === 'queued').length
@@ -113,9 +107,8 @@ export function QueuePanel() {
       q.status === 'retrying' ||
       q.status === 'waiting_language',
   ).length
-  const retryCount = queue.filter(
-    (q) => q.status === 'retrying' || q.status === 'failed' || q.status === 'waiting_language' || q.status === 'cancelled',
-  ).length
+  const troubledCount = queue.filter((q) => q.status === 'retrying' || q.status === 'failed' || q.status === 'waiting_language').length
+  const retryCount = troubledCount + queue.filter((q) => q.status === 'cancelled').length
   const completedCount = queue.filter((q) => q.status === 'completed' || q.status === 'cancelled').length
   const historyCount = completedCount + standaloneHistory.length
 
@@ -167,7 +160,7 @@ export function QueuePanel() {
 
       <Card tone="mint" className="p-[16px] sm:p-[20px]">
         <form onSubmit={(e) => void handleAddUrl(e)} className="flex flex-col gap-[10px]">
-          <span className="text-small font-semibold text-ink">Einzelne Folge, Staffel oder Wiedergabeliste direkt einreihen</span>
+          <span className="text-small font-semibold text-ink">Serie, Staffel, einzelne Folge oder Wiedergabeliste laden</span>
           <div className="flex flex-col gap-[10px] sm:flex-row">
             <TextInput
               placeholder="https://aniworld.to/anime/… oder direkte Medienadresse"
@@ -179,8 +172,17 @@ export function QueuePanel() {
               {adding ? 'Wird aufgelöst …' : 'Einreihen'}
             </Button>
           </div>
-          {feedback ? <p className="text-micro text-ink">{feedback}</p> : null}
+          {feedback ? (
+            <p role="status" className="text-small text-ink">
+              {feedback}
+            </p>
+          ) : null}
         </form>
+        {seriesOffer ? (
+          <div className="mt-[16px] border-t border-line pt-[16px]">
+            <SeasonChooser key={seriesOffer.url} offer={seriesOffer} onDone={setFeedback} />
+          </div>
+        ) : null}
       </Card>
 
       <div className="flex flex-col justify-between gap-[12px] sm:flex-row sm:items-center">
@@ -189,7 +191,7 @@ export function QueuePanel() {
             [
               ['all', `Alle (${queue.length + standaloneHistory.length})`],
               ['active', 'Aktiv & Eingereiht'],
-              ['retry', `Wiederholung & Fehler (${retryCount})`],
+              ['retry', `Wiederholung & Fehler (${troubledCount})`],
               ['completed', `Verlauf (${historyCount})`],
             ] as const
           ).map(([key, label]) => {
@@ -199,7 +201,10 @@ export function QueuePanel() {
                 key={key}
                 type="button"
                 aria-pressed={on}
-                onClick={() => setFilter(key)}
+                onClick={() => {
+                  setFilter(key)
+                  setRows(FIRST_ROWS)
+                }}
                 className={`press rounded-pill px-[12px] py-[6px] text-small font-medium ${
                   on ? 'bg-ink font-semibold text-on-ink' : 'bg-panel-soft text-prose hover:text-ink'
                 }`}
@@ -218,7 +223,7 @@ export function QueuePanel() {
           ) : null}
           {retryCount > 0 ? (
             <Button variant="ghost" size="sm" onClick={() => void retryAllFailed()}>
-              Fehlversuche wiederholen
+              Alle wiederholen ({retryCount})
             </Button>
           ) : null}
           {historyCount > 0 ? (
@@ -235,7 +240,7 @@ export function QueuePanel() {
         </SectionHead>
       ) : (
         <ul className="rise-list flex flex-col">
-          {visible.map((job) => (
+          {visible.slice(0, rows).map((job) => (
             <QueueRow
               key={job.id}
               job={job}
@@ -245,7 +250,7 @@ export function QueuePanel() {
               onRemove={() => handleRemoveJob(job)}
             />
           ))}
-          {standaloneVisible.map((entry) => (
+          {standaloneVisible.slice(0, Math.max(0, rows - visible.length)).map((entry) => (
             <li
               key={entry.key}
               className="flex flex-col gap-[6px] border-t border-line py-[14px] first:border-t-0"
@@ -271,6 +276,11 @@ export function QueuePanel() {
           ))}
         </ul>
       )}
+      {hidden > 0 ? (
+        <Button variant="quiet" size="sm" className="self-start" onClick={() => setRows(rows * 3)}>
+          Weitere anzeigen ({hidden})
+        </Button>
+      ) : null}
     </div>
   )
 }
@@ -304,6 +314,7 @@ function QueueRow({
   const [hosterChoice, setHosterChoice] = useState(job.preferredHoster || '')
   const isRunning = job.status === 'downloading' || job.status === 'uploading'
   const troubled = job.status === 'retrying' || job.status === 'failed'
+  const pickHoster = canSwitchHoster(job)
   const tried = job.triedHosters?.length ? `Geprüfte Hoster: ${job.triedHosters.join(' → ')}` : ''
 
   return (
@@ -330,10 +341,10 @@ function QueueRow({
         />
       ) : null}
 
-      {job.error ? <p className="m-0 text-small text-ink">{job.error}</p> : null}
+      {job.error ? <p className="m-0 max-w-none text-small text-ink wrap-anywhere">{job.error}</p> : null}
 
       <RowFoot note={savedAt(job) || tried}>
-        {troubled ? (
+        {pickHoster ? (
           <div className="w-[190px]">
             <Select value={hosterChoice} onChange={(e) => setHosterChoice(e.target.value)} aria-label="Hoster wählen">
               <option value="">Hoster automatisch</option>
@@ -347,7 +358,7 @@ function QueueRow({
           </div>
         ) : null}
         {troubled || job.status === 'waiting_language' || job.status === 'cancelled' ? (
-          <Button variant="ghost" size="sm" onClick={() => onRetry(hosterChoice || null)}>
+          <Button variant="ghost" size="sm" onClick={() => onRetry(pickHoster ? hosterChoice : null)}>
             Sofort wiederholen
           </Button>
         ) : null}

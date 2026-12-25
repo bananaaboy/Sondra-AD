@@ -14,6 +14,7 @@ import { resolveBindIpv4 } from '../engine/mediaTools.mjs'
 import { createStore } from '../engine/store.mjs'
 import { downloadHlsSegmentsNative } from '../engine/transfer.mjs'
 import { verifyDesktop } from './verify-desktop.mts'
+import { verifyReasons } from './verify-reasons.mts'
 import { verifyReleases } from './verify-releases.mts'
 import { verifyTransfer } from './verify-transfer.mts'
 import { dispatchPushNotifications } from '../engine/pushNotify.mjs'
@@ -1941,6 +1942,9 @@ async function main() {
         await new Promise((r) => autoSrv.close(r))
       }
     }
+
+    console.log('19. Prüfe Gründe statt „kein Stream“, stumme Seiten, ehrliche Prüfungen & Auswahl aus einem Serienlink …')
+    await verifyReasons(workDir)
 
     console.log('Alle Prüfungen erfolgreich bestanden.')
   } finally {

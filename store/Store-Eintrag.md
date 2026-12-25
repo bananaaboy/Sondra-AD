@@ -36,7 +36,7 @@ IMMER ABSPIELBARE DATEIEN
 Jede geladene Folge wird vor dem Hochladen geprüft und bei Bedarf verlustfrei in ein normales MP4 umgepackt, damit sie in Google Drive, im Browser und in jedem Player sofort startet.
 
 WARTESCHLANGE MIT WIEDERHOLUNGEN
-Laufende Downloads und Uploads mit Fortschritt, Geschwindigkeit und Restzeit, auch im Symbol der Taskleiste. Dateien kommen in mehreren Teilen gleichzeitig. Fehlgeschlagene Aufträge werden mit wachsendem Abstand erneut versucht und bei zurückkehrender Internetverbindung sofort fortgesetzt.
+Laufende Downloads und Uploads mit Fortschritt, Geschwindigkeit und Restzeit, auch im Symbol der Taskleiste. Dateien kommen in mehreren Teilen gleichzeitig. Aus dem Link einer Serie wählen Sie ganze Staffeln, Filme oder einzelne Folgen. Geht etwas gerade nicht, steht der Grund dabei; fehlgeschlagene Aufträge werden mit wachsendem Abstand erneut versucht und bei zurückkehrender Internetverbindung sofort fortgesetzt.
 
 SPEICHER IM GRIFF
 Grenzwerte für Google Drive und die lokale Festplatte, automatisches Löschen bereits gesehener Folgen und ein Archiv für lange nicht genutzte Serien – ungesehene Folgen bleiben immer geschützt.
@@ -54,6 +54,8 @@ Kein eigenes Konto, keine Werbung, kein Abo. Ihre Google-Anmeldung wird verschl�
 
 ```
 Laufende Produktpflege, neue Funktionen und Stabilitätsoptimierungen:
+- Auswahl aus einem Serienlink: Kreuzen Sie Staffeln, Filme oder einzelne Folgen an, statt jede Adresse einzufügen.
+- Klare Gründe: Geht ein Download oder eine Prüfung gerade nicht, steht dabei, woran es liegt und wann Sondra Studio AD wieder nachsieht.
 - Release-Kalender: Binden Sie den Sendeplan einer Seite oder eine .ics-Adresse ein. Sondra Studio AD sieht dann genau zur Erscheinungszeit nach.
 - Im Kalender und auf der Übersicht steht zu jeder Folge, ob sie lädt, wartet oder schon da ist.
 - Neue Stände „Laufend“, „Hiatus“ und „Angekündigt“ mit Zeitraum, Pause und Rückkehr, wie in Sondra Studio.

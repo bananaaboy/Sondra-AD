@@ -5,8 +5,8 @@
  * Das passiert an einer Stelle: Alles, was der Hintergrunddienst schickt, geht hier durch, bevor es in den Zustand der
  * Oberfläche kommt. Kein Bereich muss selbst daran denken.
  */
-import { isLocked, LOCKED_NAME, maskLocked } from '../../shared/merklisteMerge.mjs'
-import type { EpisodeRecord, LogRecord, QueueJob, ReleaseSnapshot, SavedLinkItem } from '../types'
+import { isLocked, LOCKED_NAME, maskLocked, urlsMatchSeries } from '../../shared/merklisteMerge.mjs'
+import type { EpisodeRecord, LogRecord, QueueJob, ReleaseSnapshot, SavedLinkItem, SeriesOffer } from '../types'
 import type { EpisodeIndex } from './upcoming'
 
 /** Die Teile des Zustands, in denen Namen stehen. */
@@ -16,6 +16,7 @@ export interface Concealable {
   logs?: LogRecord[]
   episodeIndex?: EpisodeIndex
   releases?: ReleaseSnapshot
+  seriesOffer?: SeriesOffer | null
 }
 
 /** Die gesperrten Serien mit ihren echten Namen – nur hier, damit sie in Texten zu finden sind. */
@@ -78,6 +79,15 @@ export function conceal<T extends Concealable>(patch: T, shown: boolean): T {
       entries: patch.releases.entries.map((entry) =>
         ids.has(entry.seriesId ?? '') ? { ...entry, title: LOCKED_NAME, url: '', seriesUrl: '', coverUrl: '' } : entry,
       ),
+    }
+  }
+  const offer = patch.seriesOffer
+  if (offer && locked.some(({ id, url }) => id === offer.seriesId || urlsMatchSeries(url, offer.url))) {
+    next.seriesOffer = {
+      ...offer,
+      title: LOCKED_NAME,
+      cover: null,
+      seasons: offer.seasons.map((season) => ({ ...season, episodes: season.episodes && season.episodes.map((episode) => ({ ...episode, name: '' })) })),
     }
   }
   return next

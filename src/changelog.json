@@ -1,6 +1,20 @@
 {
   "versions": [
     {
+      "version": "1.1.3",
+      "date": "2026-12-25",
+      "items": [
+        "Auswahl aus einem Serienlink: Fügen Sie die Adresse einer Serie ein, erscheinen alle Staffeln und Filme zum Ankreuzen, auf Wunsch auch einzelne Folgen. Was schon geladen ist oder wartet, steht dabei. Bisher kam ungefragt nur eine Staffel in die Warteschlange.",
+        "Klare Gründe: Statt „Kein funktionierender Stream“ steht jetzt da, woran es liegt. Die Seite kennt die Folge nicht, führt noch keinen Stream, weist automatische Abrufe ab oder antwortet nicht. Bei den Hostern steht es für jeden einzeln.",
+        "Nur echte Fehlversuche zählen: Gibt es eine Folge noch nicht oder ist eine Seite nicht zu erreichen, wartet der Download, statt nach ein paar Versuchen aufzugeben. Antwortet die Seite wieder, geht es sofort weiter.",
+        "Immer die richtige Folge: Fehlt eine Folge oder ein Film auf der Seite, lädt Sondra AD nicht mehr still die erste Folge der Serie. Filme sucht es unter beiden Adressen, unter denen die Seiten sie führen.",
+        "Ehrliche Prüfung: Ließ sich eine Serie nicht prüfen, steht in der Merkliste und auf der Übersicht der Grund statt „alles aktuell“. Sondra AD sieht dann bald wieder nach und nicht erst bei der nächsten Runde.",
+        "Große Warteschlangen: Auch Hunderte Folgen sind sofort eingereiht oder abgebrochen. Oben steht, was lädt, darunter in der richtigen Reihenfolge, was als Nächstes kommt.",
+        "Immer der neueste Stand: Die Anzeige springt nicht mehr auf einen älteren zurück und stimmt auch nach einer unterbrochenen Verbindung. In der Windows-App läuft der Fortschritt in der Taskleiste und neben der Uhr jetzt mit.",
+        "Protokoll: Was yt-dlp zu einem Fehler sagt, steht klein dabei und auch im Export."
+      ]
+    },
+    {
       "version": "1.1.2",
       "date": "2026-12-25",
       "items": [

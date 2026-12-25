@@ -3,7 +3,7 @@ import { useAppStore } from '../../state/appStore'
 import { episodeCode, episodeLabel, formatRelativeTime } from '../../lib/format'
 import { WEEKDAYS_LONG, type Airing } from '../../lib/calendar'
 import { isConcealed } from '../../lib/locked'
-import { isArchived, isLocked, isMonitored, statusLabel, statusOf, STATUSES } from '../../lib/series'
+import { checkWord, isArchived, isLocked, isMonitored, statusLabel, statusOf, STATUSES, unreadSeries } from '../../lib/series'
 import type {
   AniworldLanguagePref,
   BacklogMode,
@@ -32,6 +32,7 @@ export function WatchlistPanel() {
   const checking = useAppStore((s) => s.checking)
   const merkItems = useAppStore((s) => s.merkItems)
   const episodeIndex = useAppStore((s) => s.episodeIndex)
+  const merkMeta = useAppStore((s) => s.merkMeta)
   const merkFocus = useAppStore((s) => s.merkFocus)
   const showLocked = useAppStore((s) => s.showLocked)
   const setShowLocked = useAppStore((s) => s.setShowLocked)
@@ -45,10 +46,11 @@ export function WatchlistPanel() {
   const removeWatchHistory = useAppStore((s) => s.removeWatchHistory)
 
   const [search, setSearch] = useState('')
-  const [statusFilter, setStatusFilter] = useState<'all' | 'archived' | SavedLinkStatus>('all')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'unread' | 'archived' | SavedLinkStatus>('all')
   const [syncing, setSyncing] = useState(false)
   const [checkingId, setCheckingId] = useState<string | null>(null)
-  const [checkedId, setCheckedId] = useState<string | null>(null)
+  /** Was die letzte Prüfung ergab, ein paar Sekunden lang auf ihrem Knopf; ohne `id` galt sie allen. */
+  const [checked, setChecked] = useState<{ id?: string; word: string } | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
 
   const [addOpen, setAddOpen] = useState(false)
@@ -64,8 +66,7 @@ export function WatchlistPanel() {
       setStatusFilter('all')
     }
     if (merkFocus.add) {
-      // Mit Namen kommt die Serie aus einem Release-Kalender: Dann läuft sie gerade.
-      setFormItem(merkFocus.title ? { ...EMPTY_FORM, title: merkFocus.title, status: 'ongoing' } : EMPTY_FORM)
+      setFormItem({ ...EMPTY_FORM, ...merkFocus.add })
       setAddOpen(true)
     }
     // Verbraucht: ein späterer Besuch der Merkliste beginnt wieder mit der ganzen Liste.
@@ -117,9 +118,12 @@ export function WatchlistPanel() {
 
   const lockedCount = merkItems.filter(isLocked).length
   const visible = merkItems.filter((item) => !isConcealed(item))
+  const unread = new Map(unreadSeries(visible, merkMeta).map(({ id, text }) => [id, text]))
   const filtered = visible.filter((item) => {
     if (statusFilter === 'archived') {
       if (!isArchived(item)) return false
+    } else if (statusFilter === 'unread') {
+      if (!unread.has(item.id)) return false
     } else if (statusFilter !== 'all' && statusOf(item) !== statusFilter) return false
     const q = search.trim().toLowerCase()
     return !q || item.title.toLowerCase().includes(q) || item.url.toLowerCase().includes(q)
@@ -130,6 +134,7 @@ export function WatchlistPanel() {
     { key: 'all', label: `Alle (${visible.length})` },
     ...STATUSES.filter(({ id }) => statusFilter === id || visible.some((item) => statusOf(item) === id)).map(({ id, label }) => ({ key: id, label })),
     ...(archivedCount > 0 || statusFilter === 'archived' ? [{ key: 'archived' as const, label: `Archiviert (${archivedCount})` }] : []),
+    ...(unread.size > 0 || statusFilter === 'unread' ? [{ key: 'unread' as const, label: `Nicht lesbar (${unread.size})` }] : []),
   ]
 
   const openAddDialog = (existing?: SavedLinkItem) => {
@@ -175,14 +180,14 @@ export function WatchlistPanel() {
     }
   }
 
-  const handleCheckSingle = async (id: string) => {
-    setCheckingId(id)
+  const handleCheck = async (id?: string) => {
+    setCheckingId(id ?? null)
     try {
-      await checkNow(id)
-      setCheckedId(id)
-      window.setTimeout(() => setCheckedId((now) => (now === id ? null : now)), 4000)
+      const mine = { id, word: checkWord(await checkNow(id)) }
+      setChecked(mine)
+      window.setTimeout(() => setChecked((now) => (now === mine ? null : now)), 4000)
     } catch {
-      /* Fehler ist bereits im Store gesetzt */
+      // Eben hat von selbst eine Prüfung begonnen: Was sie findet, erscheint ohnehin.
     } finally {
       setCheckingId(null)
     }
@@ -203,8 +208,8 @@ export function WatchlistPanel() {
             <Button size="sm" onClick={() => openAddDialog()}>
               Serie hinzufügen
             </Button>
-            <Button variant="quiet" size="sm" disabled={checking} onClick={() => void checkNow().catch(() => {})}>
-              {checking ? 'Prüft …' : 'Alle prüfen'}
+            <Button variant="quiet" size="sm" disabled={checking} onClick={() => void handleCheck()}>
+              {checking ? 'Prüft …' : checked && !checked.id ? checked.word : 'Alle prüfen'}
             </Button>
             {drive?.connected ? (
               <Button variant="quiet" size="sm" disabled={syncing} onClick={() => void handleSync()}>
@@ -326,6 +331,7 @@ export function WatchlistPanel() {
                       {counts.archived > 0 ? ` · ${counts.archived} im Archiv` : ''}
                     </p>
 
+                    {unread.has(item.id) ? <p className="m-0 max-w-[56em] text-small text-ink">{unread.get(item.id)}</p> : null}
                     {item.url ? null : <p className="m-0 max-w-none text-micro text-muted">Ohne Adresse lädt Sondra AD hier nichts.</p>}
                   </div>
                 </div>
@@ -350,11 +356,11 @@ export function WatchlistPanel() {
                     <Button
                       variant="quiet"
                       size="sm"
-                      disabled={checkingId === item.id}
+                      disabled={checking}
                       title={online?.checkedAt ? `Zuletzt geprüft ${formatRelativeTime(online.checkedAt)}` : undefined}
-                      onClick={() => void handleCheckSingle(item.id)}
+                      onClick={() => void handleCheck(item.id)}
                     >
-                      {checkingId === item.id ? 'Prüft …' : checkedId === item.id ? 'Geprüft' : 'Prüfen'}
+                      {checkingId === item.id ? 'Prüft …' : checked?.id === item.id ? checked.word : 'Prüfen'}
                     </Button>
                   ) : null}
 

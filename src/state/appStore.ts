@@ -1,15 +1,20 @@
 import { create, type StateCreator } from 'zustand'
 import type {
   AdConfig,
+  AddResult,
+  CheckResult,
   DriveStatusInfo,
   EpisodeRecord,
   LogRecord,
+  MerkMeta,
   PanelId,
   QueueJob,
   ReleaseFeed,
   ReleasePreview,
   ReleaseSnapshot,
   SavedLinkItem,
+  SeasonPick,
+  SeriesOffer,
   SeriesOverride,
   SettingsPart,
   ShutdownState,
@@ -34,6 +39,13 @@ export function setStoredToken(token: string): void {
   } catch {}
 }
 
+const live = createLiveQueue()
+
+const withLiveQueue = <T extends object>(data: T): T =>
+  'queueRev' in data && 'queue' in data
+    ? { ...data, queue: live.whole(useAppStore.getState().queue, data.queue as QueueJob[], Number(data.queueRev)) }
+    : data
+
 export async function apiCall<T = Record<string, unknown>>(
   endpoint: string,
   options: { method?: 'GET' | 'POST'; body?: unknown } = {},
@@ -56,7 +68,7 @@ export async function apiCall<T = Record<string, unknown>>(
   if (!res.ok || data.ok === false) {
     throw new Error(data.error || `Anfrage fehlgeschlagen (${res.status})`)
   }
-  return data
+  return withLiveQueue(data)
 }
 
 const SLUGS: Record<PanelId, string> = {
@@ -82,7 +94,9 @@ export function panelFromHash(hash: string): PanelId {
 
 import { IN_ELECTRON_APP } from '../lib/downloads'
 import { EMPTY_CALENDAR, EMPTY_RELEASES, type Airing, type CalEvent, type CalendarSnapshot } from '../lib/calendar'
+import { createLiveQueue } from '../lib/liveQueue'
 import { conceal } from '../lib/locked'
+import { markQueued, type Picked } from '../lib/seriesOffer'
 
 export type SurfaceMode = 'loading' | 'app' | 'website'
 
@@ -97,8 +111,8 @@ function initialSurfaceMode(): SurfaceMode {
 
 export interface MerkFocus {
   query?: string
-  add?: boolean
-  title?: string
+  /** Öffnet „Serie hinzufügen“; was hier steht, ist schon ausgefüllt. */
+  add?: Partial<Pick<SavedLinkItem, 'title' | 'url' | 'status'>>
 }
 
 export interface AppState {
@@ -117,7 +131,7 @@ export interface AppState {
   drive: DriveStatusInfo | null
   tools: ToolsStatusInfo | null
   merkItems: SavedLinkItem[]
-  merkMeta: { lastSyncAt: number; lastCheckAt: number; nextCheckAt: number }
+  merkMeta: MerkMeta
   queue: QueueJob[]
   episodeIndex: { downloaded: Record<string, EpisodeRecord>; archived: Record<string, EpisodeRecord> }
   logs: LogRecord[]
@@ -130,10 +144,13 @@ export interface AppState {
   reminderLines: { key: string; title: string; body: string }[]
   storage: StorageReport | null
   loadingStorage: boolean
+  /** Die Serie, aus der gerade Staffeln und Folgen ausgewählt werden, und was davon schon angekreuzt ist. */
+  seriesOffer: SeriesOffer | null
+  picked: Picked
 
   /** Der offene Teil der Einstellungen; `null` ist auf dem Handy die Liste der Teile. */
   settingsPart: SettingsPart | null
-  /** Was Schnellsuche und Kalender der Merkliste mitgeben: ein Suchwort oder „Serie hinzufügen“, auch mit Titel. */
+  /** Was Schnellsuche, Kalender und Warteschlange der Merkliste mitgeben: ein Suchwort oder „Serie hinzufügen“. */
   merkFocus: MerkFocus | null
 
   setPanel: (next: PanelId) => void
@@ -159,13 +176,19 @@ export interface AppState {
   setShutdownAfterQueue: (enabled: boolean) => Promise<void>
   testPushNotifications: () => Promise<{ channel: string; ok: boolean; status?: number; error?: string }[]>
   testWebdav: () => Promise<{ ok: boolean; status?: number; url?: string }>
-  checkNow: (seriesId?: string) => Promise<{ checkedSeries: number; totalQueued: number }>
+  checkNow: (seriesId?: string) => Promise<CheckResult>
   syncMerkliste: () => Promise<void>
   upsertSeries: (item: Partial<SavedLinkItem> & { checkImmediately?: boolean }) => Promise<void>
   removeSeries: (id: string) => Promise<void>
   setSeriesOverride: (seriesId: string, override: SeriesOverride | null) => Promise<void>
   setSeriesArchived: (id: string, archived: boolean) => Promise<void>
-  addQueueUrl: (payload: { url: string; language?: string; mode?: string; videoPref?: string }) => Promise<number>
+  /** Reiht eine Adresse ein. Gehört sie zu einer ganzen Serie, steht danach `seriesOffer` zum Auswählen da. */
+  addQueueUrl: (url: string) => Promise<AddResult & { choose: boolean }>
+  /** Liest eine weitere Staffel der angebotenen Serie. */
+  readOfferedSeason: (season: number) => Promise<void>
+  setPicked: (picked: Picked) => void
+  addPicks: (picks: SeasonPick[]) => Promise<AddResult>
+  closeSeriesOffer: () => void
   retryJob: (id: string, preferredHoster?: string | null) => Promise<void>
   retryAllFailed: () => Promise<number>
   cancelJob: (id: string) => Promise<void>
@@ -191,7 +214,9 @@ const concealing =
     const put: typeof set = (change) =>
       set((state) => {
         const patch = typeof change === 'function' ? change(state) : change
-        return conceal(patch, patch.showLocked ?? state.showLocked)
+        // Eine offene Auswahl kommt nicht mit jeder neuen Merkliste mit; gesperrt sein kann ihre Serie seitdem trotzdem.
+        const offer = patch.merkItems && state.seriesOffer ? { seriesOffer: state.seriesOffer } : {}
+        return conceal({ ...offer, ...patch }, patch.showLocked ?? state.showLocked)
       })
     api.setState = put
     return create_(put, get, api)
@@ -225,6 +250,8 @@ const initState: StateCreator<AppState> = (set, get) => ({
   reminderLines: [],
   storage: null,
   loadingStorage: false,
+  seriesOffer: null,
+  picked: {},
   settingsPart: null,
   merkFocus: null,
 
@@ -281,7 +308,7 @@ const initState: StateCreator<AppState> = (set, get) => ({
         drive: DriveStatusInfo
         tools: ToolsStatusInfo
         merkItems: SavedLinkItem[]
-        merkMeta: { lastSyncAt: number; lastCheckAt: number; nextCheckAt: number }
+        merkMeta: MerkMeta
         queue: QueueJob[]
         episodeIndex: { downloaded: Record<string, EpisodeRecord>; archived: Record<string, EpisodeRecord> }
         logs: LogRecord[]
@@ -311,7 +338,7 @@ const initState: StateCreator<AppState> = (set, get) => ({
         tools: data.tools,
         merkItems: data.merkItems,
         merkMeta: data.merkMeta,
-        queue: data.queue,
+        queue: withLiveQueue(data).queue,
         episodeIndex: data.episodeIndex,
         logs: data.logs,
         calendar: data.calendar ?? EMPTY_CALENDAR,
@@ -389,8 +416,8 @@ const initState: StateCreator<AppState> = (set, get) => ({
 
   setShowLocked: (show) => {
     if (show === get().showLocked) return
-    const { merkItems, queue, logs, episodeIndex, releases } = get()
-    set({ showLocked: show, merkItems, queue, logs, episodeIndex, releases })
+    const { merkItems, queue, logs, episodeIndex, releases, seriesOffer } = get()
+    set({ showLocked: show, merkItems, queue, logs, episodeIndex, releases, seriesOffer })
     // Beim Ausblenden sind die Namen sofort weg; beim Einblenden kennt sie nur der Hintergrunddienst.
     if (show) void get().bootstrap()
   },
@@ -452,20 +479,16 @@ const initState: StateCreator<AppState> = (set, get) => ({
   checkNow: async (seriesId) => {
     set({ checking: true })
     try {
-      const res = await apiCall<{
-        checkedSeries: number
-        totalQueued: number
-        merkItems: SavedLinkItem[]
-        merkMeta: { lastSyncAt: number; lastCheckAt: number; nextCheckAt: number }
-        queue: QueueJob[]
-      }>('check-now', { body: seriesId ? { seriesId } : {} })
+      const res = await apiCall<CheckResult & { merkItems: SavedLinkItem[]; merkMeta: MerkMeta; queue: QueueJob[] }>('check-now', {
+        body: seriesId ? { seriesId } : {},
+      })
       set({
         checking: false,
         merkItems: res.merkItems,
         merkMeta: res.merkMeta,
         queue: res.queue,
       })
-      return { checkedSeries: res.checkedSeries ?? 0, totalQueued: res.totalQueued ?? 0 }
+      return { checkedSeries: res.checkedSeries ?? 0, totalQueued: res.totalQueued ?? 0, unread: res.unread ?? [] }
     } catch (err) {
       set({ checking: false })
       throw err
@@ -475,7 +498,7 @@ const initState: StateCreator<AppState> = (set, get) => ({
   syncMerkliste: async () => {
     const res = await apiCall<{
       merkItems: SavedLinkItem[]
-      merkMeta: { lastSyncAt: number; lastCheckAt: number; nextCheckAt: number }
+      merkMeta: MerkMeta
       episodeIndex: { downloaded: Record<string, EpisodeRecord>; archived: Record<string, EpisodeRecord> }
       calendar?: CalendarSnapshot
     }>('merkliste/sync', { body: {} })
@@ -509,11 +532,39 @@ const initState: StateCreator<AppState> = (set, get) => ({
     set({ config: res.config })
   },
 
-  addQueueUrl: async (payload) => {
-    const res = await apiCall<{ count: number; queue: QueueJob[] }>('queue/add', { body: payload })
-    set({ queue: res.queue })
-    return res.count
+  addQueueUrl: async (url) => {
+    const res = await apiCall<AddResult & { series?: SeriesOffer; queue: QueueJob[] }>('queue/add', { body: { url, choose: true } })
+    set({ queue: res.queue, ...(res.series ? { seriesOffer: res.series, picked: {} } : {}) })
+    return { ...res, choose: Boolean(res.series) }
   },
+
+  readOfferedSeason: async (season) => {
+    const url = get().seriesOffer?.url
+    if (!url) return
+    const { series } = await apiCall<{ series: SeriesOffer }>('queue/look', { body: { url, season } })
+    const read = series.seasons.find((entry) => entry.number === season)
+    const offer = get().seriesOffer
+    // Inzwischen kann die Auswahl zu sein oder eine andere Serie zeigen.
+    if (!read || offer?.url !== url) return
+    set({ seriesOffer: { ...offer, seasons: offer.seasons.map((entry) => (entry.number === season ? read : entry)) } })
+  },
+
+  setPicked: (picked) => set({ picked }),
+
+  addPicks: async (picks) => {
+    const { url, title } = get().seriesOffer ?? {}
+    const res = await apiCall<AddResult & { queue: QueueJob[] }>('queue/pick', { body: { url, title, picks } })
+    set({ queue: res.queue })
+    const offer = get().seriesOffer
+    if (offer?.url !== url) return res
+    // Ging alles, ist die Auswahl erledigt. Sonst bleibt angekreuzt, was nicht zu lesen war.
+    const missed = (res.unread ?? []).map(({ season }) => season)
+    if (missed.length === 0) get().closeSeriesOffer()
+    else if (offer) set({ seriesOffer: { ...offer, seasons: markQueued(offer.seasons, picks, missed) }, picked: Object.fromEntries(missed.map((season) => [season, 'all'])) })
+    return res
+  },
+
+  closeSeriesOffer: () => set({ seriesOffer: null, picked: {} }),
 
   retryJob: async (id, preferredHoster = null) => {
     const res = await apiCall<{ queue: QueueJob[] }>('queue/retry', { body: { id, preferredHoster } })
@@ -593,31 +644,34 @@ export function connectLiveEvents(): () => void {
     const es = new EventSource(url)
     sseSource = es
 
+    let wasOpen = false
+    es.addEventListener('ready', (ev) => {
+      // Was geschah, bevor die Leitung stand oder während sie unterbrochen war, hat hier niemand gemeldet.
+      if (wasOpen || JSON.parse(ev.data).queueRev !== live.rev()) {
+        live.restart()
+        void useAppStore.getState().bootstrap()
+      }
+      wasOpen = true
+    })
+
     es.addEventListener('job', (ev) => {
       try {
-        const updated = JSON.parse((ev as MessageEvent).data) as QueueJob
-        useAppStore.setState((s) => {
-          const exists = s.queue.some((q) => q.id === updated.id)
-          return {
-            queue: exists
-              ? s.queue.map((q) => (q.id === updated.id ? updated : q))
-              : [...s.queue, updated],
-          }
-        })
+        const job = JSON.parse(ev.data) as QueueJob
+        useAppStore.setState((s) => ({ queue: live.step(s.queue, job, Number(ev.lastEventId)) }))
       } catch {}
     })
 
     es.addEventListener('queue', (ev) => {
       try {
-        const queue = JSON.parse((ev as MessageEvent).data) as QueueJob[]
-        useAppStore.setState({ queue })
+        const queue = JSON.parse(ev.data) as QueueJob[]
+        useAppStore.setState((s) => ({ queue: live.whole(s.queue, queue, Number(ev.lastEventId)) }))
       } catch {}
     })
 
     es.addEventListener('log', (ev) => {
       try {
         const log = JSON.parse((ev as MessageEvent).data) as LogRecord
-        useAppStore.setState((s) => ({ logs: [log, ...s.logs].slice(0, 600) }))
+        useAppStore.setState((s) => (s.logs.some(({ id }) => id === log.id) ? {} : { logs: [log, ...s.logs].slice(0, 600) }))
       } catch {}
     })
 
@@ -642,7 +696,7 @@ export function connectLiveEvents(): () => void {
 
     es.addEventListener('change', (ev) => {
       try {
-        const chg = JSON.parse((ev as MessageEvent).data) as { type?: string; id?: string }
+        const chg = JSON.parse((ev as MessageEvent).data) as { type?: string; id?: string; meta?: MerkMeta }
         if (chg.type === 'merkliste' || chg.type === 'drive-auth' || chg.type === 'episodes' || chg.type === 'config') {
           void useAppStore.getState().bootstrap()
         } else if (chg.type === 'calendar') {
@@ -650,6 +704,8 @@ export function connectLiveEvents(): () => void {
           void useAppStore.getState().fetchReleases()
         } else if (chg.type === 'releases') {
           void useAppStore.getState().fetchReleases()
+        } else if (chg.type === 'meta' && chg.meta) {
+          useAppStore.setState({ merkMeta: chg.meta })
         } else if (chg.type === 'logs-cleared') {
           useAppStore.setState({ logs: [] })
         } else if (chg.type === 'logs-updated' && chg.id) {

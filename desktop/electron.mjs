@@ -19,7 +19,7 @@ import {
 } from 'electron'
 import electronUpdater from 'electron-updater'
 import { createEngineServer } from '../engine/httpServer.mjs'
-import { createLeaving, tellAboutUpdate, workOf } from './background.mjs'
+import { createLeaving, tellAboutUpdate, WORK_EVENTS, workOf } from './background.mjs'
 import { renewShortcuts, shortcutFolders } from './shortcuts.mjs'
 import { buildTrayIconPng } from './trayIcon.mjs'
 import { setupUpdates } from './updater.mjs'
@@ -287,7 +287,7 @@ function rebuildTrayMenu() {
 
 function setupTray() {
   if (SMOKE) return
-  for (const event of ['queue', 'status', 'config']) engine.store.events.on(event, scheduleTrayRebuild)
+  for (const event of WORK_EVENTS) engine.store.events.on(event, scheduleTrayRebuild)
   try {
     tray = new Tray(trayImage(true))
     tray.on('click', () => showMainWindow())

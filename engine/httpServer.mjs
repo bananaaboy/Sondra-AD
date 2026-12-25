@@ -165,8 +165,8 @@ export async function createEngineServer({
   })
 
   const sseClients = new Set()
-  const broadcastSse = (event, data) => {
-    const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+  const broadcastSse = (event, data, id) => {
+    const line = `${id ? `id: ${id}\n` : ''}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
     for (const client of sseClients) {
       try {
         client.write(line)
@@ -176,8 +176,8 @@ export async function createEngineServer({
     }
   }
 
-  store.events.on('job', (job) => broadcastSse('job', job))
-  store.events.on('queue', (queue) => broadcastSse('queue', queue))
+  store.events.on('job', (job, rev) => broadcastSse('job', job, rev))
+  store.events.on('queue', (queue, rev) => broadcastSse('queue', queue, rev))
   store.events.on('log', (log) => broadcastSse('log', log))
   store.events.on('status', (st) => broadcastSse('status', st))
   store.events.on('change', (chg) => broadcastSse('change', chg))
@@ -220,7 +220,7 @@ export async function createEngineServer({
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
         })
-        res.write(`event: ready\ndata: ${JSON.stringify({ at: Date.now() })}\n\n`)
+        res.write(`event: ready\ndata: ${JSON.stringify({ queueRev: store.queueNow().queueRev })}\n\n`)
         sseClients.add(res)
         req.on('close', () => sseClients.delete(res))
         return
@@ -243,7 +243,7 @@ export async function createEngineServer({
             tools,
             merkItems: store.getMerkItems(),
             merkMeta: store.getMerkMeta(),
-            queue: store.getQueue(),
+            ...store.queueNow(),
             episodeIndex: store.getEpisodeIndex(),
             logs: store.getLogs(400),
             calendar: calendarStore.snapshot(),
@@ -388,7 +388,7 @@ export async function createEngineServer({
             ...result,
             merkItems: store.getMerkItems(),
             merkMeta: store.getMerkMeta(),
-            queue: store.getQueue(),
+            ...store.queueNow(),
           })
         }
 
@@ -478,37 +478,46 @@ export async function createEngineServer({
 
         if (route === 'queue/add' && req.method === 'POST') {
           const result = await scheduler.enqueueManualUrl(body)
-          return sendJson(res, 200, { ok: true, ...result, queue: store.getQueue() })
+          return sendJson(res, 200, { ok: true, ...result, ...store.queueNow() })
+        }
+
+        if (route === 'queue/look' && req.method === 'POST') {
+          return sendJson(res, 200, { ok: true, series: await scheduler.lookAtSeries(body) })
+        }
+
+        if (route === 'queue/pick' && req.method === 'POST') {
+          const result = await scheduler.enqueuePicks(body)
+          return sendJson(res, 200, { ok: true, ...result, ...store.queueNow() })
         }
 
         if (route === 'queue/retry' && req.method === 'POST') {
           const job = worker.retryJob(String(body.id || ''), body.preferredHoster ?? null)
-          return sendJson(res, 200, { ok: true, job, queue: store.getQueue() })
+          return sendJson(res, 200, { ok: true, job, ...store.queueNow() })
         }
 
         if (route === 'queue/retry-all' && req.method === 'POST') {
           const count = worker.retryAllFailed()
-          return sendJson(res, 200, { ok: true, count, queue: store.getQueue() })
+          return sendJson(res, 200, { ok: true, count, ...store.queueNow() })
         }
 
         if (route === 'queue/cancel' && req.method === 'POST') {
           worker.cancelJob(String(body.id || ''))
-          return sendJson(res, 200, { ok: true, queue: store.getQueue() })
+          return sendJson(res, 200, { ok: true, ...store.queueNow() })
         }
 
         if (route === 'queue/cancel-all' && req.method === 'POST') {
           const count = worker.cancelAllJobs()
-          return sendJson(res, 200, { ok: true, count, queue: store.getQueue() })
+          return sendJson(res, 200, { ok: true, count, ...store.queueNow() })
         }
 
         if (route === 'queue/remove' && req.method === 'POST') {
           worker.removeJob(String(body.id || ''))
-          return sendJson(res, 200, { ok: true, queue: store.getQueue() })
+          return sendJson(res, 200, { ok: true, ...store.queueNow() })
         }
 
         if (route === 'queue/clear-completed' && req.method === 'POST') {
           worker.clearCompletedJobs()
-          return sendJson(res, 200, { ok: true, queue: store.getQueue() })
+          return sendJson(res, 200, { ok: true, ...store.queueNow() })
         }
 
         if (route === 'history/remove' && req.method === 'POST') {
@@ -521,7 +530,7 @@ export async function createEngineServer({
           return sendJson(res, 200, {
             ok: true,
             episodeIndex: store.getEpisodeIndex(),
-            queue: store.getQueue(),
+            ...store.queueNow(),
           })
         }
 
@@ -533,7 +542,7 @@ export async function createEngineServer({
           return sendJson(res, 200, {
             ok: true,
             episodeIndex: store.getEpisodeIndex(),
-            queue: store.getQueue(),
+            ...store.queueNow(),
           })
         }
 

@@ -16,6 +16,9 @@ function nameOf(job, items) {
   return series ? `${short(series, 40)} ${formatEpisodeTag(job.season ?? 1, job.episode ?? 1)}` : short(maskLocked(job.title || 'Eine Folge', items), 48)
 }
 
+/** Was sich im Motor meldet, wenn sich die Zeile ändern kann; jeder Schritt eines Downloads ist ein `job`. */
+export const WORK_EVENTS = ['job', 'queue', 'status', 'change']
+
 /** Was gerade läuft. `percent` ist der gemeinsame Stand aller laufenden Downloads, -1 ohne einen. */
 export function workOf(queue, items, enabled = true) {
   const jobs = queue.filter((job) => job.status === 'downloading' || job.status === 'uploading')

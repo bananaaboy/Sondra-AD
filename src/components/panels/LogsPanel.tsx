@@ -35,7 +35,8 @@ export function LogsPanel() {
       entry.title.toLowerCase().includes(q) ||
       entry.message.toLowerCase().includes(q) ||
       (entry.seriesTitle && entry.seriesTitle.toLowerCase().includes(q)) ||
-      (entry.hoster && entry.hoster.toLowerCase().includes(q))
+      (entry.hoster && entry.hoster.toLowerCase().includes(q)) ||
+      entry.detail?.toLowerCase().includes(q)
     )
   })
 
@@ -44,7 +45,7 @@ export function LogsPanel() {
       (l) =>
         `[${new Date(l.at).toISOString()}] [${l.level.toUpperCase()}] [${l.category}] ${l.title} — ${l.message}${
           l.triedHosters?.length ? ` | Hoster: ${l.triedHosters.join(' -> ')}` : ''
-        }`,
+        }${l.detail ? ` | ${l.detail.replace(/\s+/g, ' ')}` : ''}`,
     )
     const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' })
     const url = URL.createObjectURL(blob)
@@ -149,11 +150,16 @@ export function LogsPanel() {
                 </div>
               </div>
 
-              <p className="pl-[22px] text-small text-prose">{entry.message}</p>
+              <p className="max-w-none pl-[22px] text-small text-prose wrap-anywhere">{entry.message}</p>
 
               {entry.triedHosters && entry.triedHosters.length > 0 ? (
-                <p className="value pl-[22px] text-micro text-muted">
+                <p className="value max-w-none pl-[22px] text-micro text-muted">
                   Hoster-Verlauf: {entry.triedHosters.join(' → ')}
+                </p>
+              ) : null}
+              {entry.detail ? (
+                <p title={entry.detail} className="value line-clamp-2 max-w-none pl-[22px] text-micro text-muted wrap-anywhere">
+                  {entry.detail}
                 </p>
               ) : null}
             </li>

@@ -6,7 +6,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
 import { dayItems, dayLong, merkItemsForCalendar, todayYmd, weekDates, weekStart, WEEKDAYS_LONG } from '../lib/calendar'
 import { episodeLabel } from '../lib/format'
-import { jobWord } from '../lib/jobs'
+import { addedLine, jobWord } from '../lib/jobs'
 import { isConcealed } from '../lib/locked'
 import { pastedUrl, quickSearch, type QuickCategory, type QuickEntry } from '../lib/quickSearch'
 import { isArchived, statusLabel, statusOf } from '../lib/series'
@@ -186,7 +186,7 @@ function PaletteBody({
       words: 'neu eintragen anlegen',
       glyph: GLYPH.plus,
       quick: true,
-      run: () => store().openMerkliste({ add: true }),
+      run: () => store().openMerkliste({ add: {} }),
     })
     if (queue.some((job) => job.status === 'failed' || job.status === 'retrying')) {
       add('aktion', {
@@ -320,11 +320,11 @@ function PaletteBody({
     setBusy(true)
     setNotice('Adresse wird geprüft …')
     try {
-      const count = await useAppStore.getState().addQueueUrl({ url })
-      if (count > 0) {
+      const result = await useAppStore.getState().addQueueUrl(url)
+      if (result.choose || result.count > 0) {
         close()
         useAppStore.getState().setPanel('warteschlange')
-      } else setNotice('Steht schon in der Warteschlange.')
+      } else setNotice(addedLine(result))
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err))
     } finally {

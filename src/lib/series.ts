@@ -1,6 +1,7 @@
 /** Was die Oberfläche an vielen Stellen über eine Serie wissen will: ihr Status, ob sie überwacht wird und ob sie gesperrt ist. */
 import { isArchivedInSondra, isLocked } from '../../shared/merklisteMerge.mjs'
-import type { AdConfig, SavedLinkItem, SavedLinkStatus } from '../types'
+import type { AdConfig, CheckResult, MerkMeta, SavedLinkItem, SavedLinkStatus } from '../types'
+import { formatAmount } from './format'
 
 export { isArchivedInSondra as isArchived, isLocked }
 
@@ -27,4 +28,15 @@ export function isMonitored(item: SavedLinkItem, config: AdConfig): boolean {
   if (typeof own === 'boolean') return own
   const status = statusOf(item)
   return Boolean(item.url) && status !== 'dropped' && config.watchStatuses.includes(status)
+}
+
+/** Die Serien, deren Seite bei der letzten Prüfung nicht zu lesen war, und warum. */
+export const unreadSeries = (items: SavedLinkItem[], { unread = {} }: MerkMeta) =>
+  items.flatMap((item) => (unread[item.id] ? [{ id: item.id, name: item.title, text: unread[item.id].text }] : []))
+
+/** Was eine Prüfung ergab, kurz genug für den Knopf. */
+export function checkWord({ checkedSeries, totalQueued, unread }: CheckResult): string {
+  if (totalQueued > 0) return formatAmount(totalQueued, 'neue Folge', 'neue Folgen')
+  if (unread.length > 0) return checkedSeries > 0 ? `${unread.length} nicht lesbar` : 'Nicht lesbar'
+  return checkedSeries > 0 ? 'Alles aktuell' : 'Nichts zu prüfen'
 }

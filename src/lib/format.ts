@@ -12,6 +12,23 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${val.toLocaleString('de-DE', { minimumFractionDigits: digits, maximumFractionDigits: digits })} ${units[idx]}`
 }
 
+/** „1 Folge“, „12 Folgen“. */
+export const formatAmount = (count: number, one: string, many: string) => `${count.toLocaleString('de-DE')} ${count === 1 ? one : many}`
+
+/** „Bleach, Naruto und One Piece“ – ab dem vierten nur noch, wie viele es sind. */
+export function formatNames(names: string[]): string {
+  const shown = names.slice(0, 3)
+  if (names.length > 3) return `${shown.join(', ')} und ${names.length - 3} weitere`
+  return shown.length > 1 ? `${shown.slice(0, -1).join(', ')} und ${shown.at(-1)}` : (shown[0] ?? '')
+}
+
+/** Dieselbe Auskunft zu mehreren Dingen steht nur einmal da, mit allen Namen davor. */
+export function groupByText(entries: { name: string; text: string }[]): { names: string[]; text: string }[] {
+  const groups = new Map<string, Set<string>>()
+  for (const { name, text } of entries) groups.set(text, (groups.get(text) ?? new Set()).add(name))
+  return [...groups].map(([text, names]) => ({ names: [...names], text }))
+}
+
 export function formatSpeed(bps: number | null | undefined): string {
   if (!bps || bps <= 0) return '—'
   return `${formatBytes(bps)}/s`

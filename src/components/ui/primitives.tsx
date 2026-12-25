@@ -391,15 +391,23 @@ export function Reveal({
   children,
   className = '',
   defaultOpen = false,
+  rule = true,
+  onOpen,
 }: {
-  label: string
+  label: ReactNode
   children: ReactNode
   className?: string
   defaultOpen?: boolean
+  rule?: boolean
+  onOpen?: () => void
 }) {
   const [initiallyOpen] = useState(defaultOpen)
   return (
-    <details open={initiallyOpen || undefined} className={`group border-t border-line ${className}`}>
+    <details
+      open={initiallyOpen || undefined}
+      onToggle={(event) => event.currentTarget.open && onOpen?.()}
+      className={`group ${rule ? 'border-t border-line' : ''} ${className}`}
+    >
       <summary className="press inline-flex cursor-pointer list-none items-center gap-[8px] py-[8px] text-small text-muted hover:text-ink">
         <svg viewBox="0 0 12 12" className="h-[10px] w-[10px] shrink-0 text-ink" fill="none" aria-hidden>
           <path d="M1.5 6h9" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
@@ -415,6 +423,22 @@ export function Reveal({
       </summary>
       <div className="rise pb-[8px]">{children}</div>
     </details>
+  )
+}
+
+/** Das Kreuz oben rechts. */
+export function CloseButton({ onClick, className = '' }: { onClick: () => void; className?: string }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label="Schließen"
+      className={`press rounded-nav p-[4px] text-muted transition-colors hover:text-ink ${className}`}
+    >
+      <svg viewBox="0 0 16 16" className="h-[16px] w-[16px]" fill="none" aria-hidden>
+        <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      </svg>
+    </button>
   )
 }
 
@@ -459,16 +483,7 @@ export function Dialog({
       <div className="flex max-h-[min(88vh,900px)] flex-col">
         <div className="flex items-center justify-between gap-[12px] border-b border-rule/60 px-[16px] py-[14px] sm:px-[26px] sm:py-[18px]">
           <p className="display-sm">{title}</p>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Schließen"
-            className="press rounded-nav p-[4px] text-muted transition-colors hover:text-ink"
-          >
-            <svg viewBox="0 0 16 16" className="h-[16px] w-[16px]" fill="none" aria-hidden>
-              <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
-          </button>
+          <CloseButton onClick={onClose} />
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-[16px] py-[16px] sm:px-[24px] sm:py-[20px]">{children}</div>
       </div>

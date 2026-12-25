@@ -1,12 +1,50 @@
 /** Wie es um einen Auftrag steht, in Worten – in der Warteschlange, auf der Übersicht und im Kalender dieselben. */
-import type { QueueJob } from '../types'
-import { formatBytes, formatEta, formatRelativeTime, formatSpeed } from './format'
+import { aniworldSeriesPath } from '../../shared/merklisteMerge.mjs'
+import type { AddResult, QueueJob } from '../types'
+import { formatAmount, formatBytes, formatEta, formatNames, formatRelativeTime, formatSpeed, groupByText } from './format'
 
 /** Das Zeichen vor der Zeile (`RowMark`). Wartet ein Auftrag nur auf die Hoster, ist nichts schiefgegangen. */
 export function jobMark(job: QueueJob): 'done' | 'running' | 'error' | 'pending' {
   if (job.status === 'completed') return 'done'
   if (job.status === 'downloading' || job.status === 'uploading') return 'running'
   return job.status === 'failed' || (job.status === 'retrying' && job.attempts > 0) ? 'error' : 'pending'
+}
+
+/** Die Seite führt es nicht: Weder ein neuer Versuch noch ein anderer Hoster hilft. */
+const isMissing = (job: QueueJob) => job.reason === 'not-there'
+
+/** Hilft hier ein anderer Hoster? Nur, wenn es zur Folge mehrere gibt und es an ihnen lag, nicht an der Seite. */
+export const canSwitchHoster = (job: QueueJob) =>
+  (job.status === 'retrying' || job.status === 'failed') && job.triedHosters?.length > 0 && aniworldSeriesPath(job.url) !== null
+
+/** Wie die Warteschlange sie zeigt: was läuft, was als Nächstes drankommt, was wartet, was nicht ging, zuletzt der Verlauf. */
+export function orderJobs(queue: QueueJob[]): QueueJob[] {
+  const rank = ({ status }: QueueJob) =>
+    ({ downloading: 0, uploading: 0, queued: 1, retrying: 2, waiting_language: 2, failed: 3, completed: 4, cancelled: 4 })[status]
+  return [...queue].sort((a, b) => {
+    const at = rank(a)
+    if (at !== rank(b)) return at - rank(b)
+    // Eingereihte bleiben, wie sie stehen: In dieser Reihenfolge laden sie auch.
+    if (at === 1) return 0
+    return at === 2 ? (a.nextRetryAt ?? 0) - (b.nextRetryAt ?? 0) : b.updatedAt - a.updatedAt
+  })
+}
+
+/** Was aus einer eingeworfenen Adresse oder Auswahl wurde, in ein, zwei Sätzen. */
+export function addedLine({ count, skipped = 0, already = 0, note, unread = [] }: AddResult): string {
+  if (note) return `${note} Der Link wartet solange in der Warteschlange.`
+  const there = [
+    skipped > 0 && `${formatAmount(skipped, 'ist', 'sind')} schon geladen`,
+    already > 0 && `${formatAmount(already, 'steht', 'stehen')} schon in der Warteschlange`,
+  ].filter(Boolean)
+  const lines = [
+    count > 0 && `${formatAmount(count, 'Eintrag', 'Einträge')} eingereiht.`,
+    there.length > 0 && `${there.join(', ')}.`,
+    ...groupByText(unread.map(({ season, text }) => ({ name: season === 0 ? 'Filme' : `Staffel ${season}`, text }))).map(
+      ({ names, text }) => `Nicht eingereiht: ${formatNames(names)}. ${text}`,
+    ),
+  ].filter(Boolean)
+  return lines.join(' ') || 'Steht schon in der Warteschlange.'
 }
 
 /** „in 25 Min.“ – oder „gleich“, wenn es schon so weit ist. */
@@ -26,7 +64,7 @@ export function jobWord(job: QueueJob, now: number): string {
     case 'completed':
       return 'Geladen'
     case 'failed':
-      return 'Fehlgeschlagen'
+      return isMissing(job) ? 'Nicht gefunden' : 'Fehlgeschlagen'
     case 'cancelled':
       return 'Abgebrochen'
     default:
@@ -50,7 +88,7 @@ export function jobLine(job: QueueJob, now: number): string {
     case 'completed':
       return list('Fertig', job.totalBytes > 0 && formatBytes(job.totalBytes), job.activeHoster)
     case 'failed':
-      return `Dauerhaft fehlgeschlagen (${job.attempts} Versuche)`
+      return isMissing(job) ? jobWord(job, now) : `Dauerhaft fehlgeschlagen (${formatAmount(job.attempts, 'Versuch', 'Versuche')})`
     default:
       return jobWord(job, now)
   }

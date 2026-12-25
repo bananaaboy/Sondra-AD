@@ -311,7 +311,7 @@ export function ReleaseEntryDialog({
     if (!aniworldSeriesPath(entry.seriesUrl || entry.url)) {
       // AniList und LiveChart nennen nur den Titel: Die Adresse zum Laden fehlt noch.
       onClose()
-      openMerkliste({ add: true, title: entry.title })
+      openMerkliste({ add: { title: entry.title, status: 'ongoing' } })
       return
     }
     void run(() =>
@@ -350,7 +350,7 @@ export function ReleaseEntryDialog({
               disabled={busy}
               onClick={() =>
                 void run(async () => {
-                  await addQueueUrl({ url: entry.url })
+                  await addQueueUrl(entry.url)
                   setPanel('warteschlange')
                 })
               }

@@ -224,13 +224,75 @@ export interface QueueJob {
   drivePath?: string | null
   localPath?: string | null
   error: string | null
-  /** So oft hat gerade kein Hoster ein Video herausgegeben – kein Fehlversuch, nur eine längere Wartezeit. */
+  /** Warum es gerade kein Video gibt, als Kürzel aus `engine/reasons.mjs`. Der Satz dazu steht in `error`. */
+  reason?: string | null
+  /** So oft hing er in Folge an diesem Grund – kein Fehlversuch, nur eine längere Wartezeit. */
   blockedCount?: number
   /** Ersetzt eine geladene Folge durch eine Fassung in besserer Sprache. */
   isUpgrade?: boolean
   createdAt: number
   updatedAt: number
   completedAt?: number
+}
+
+/** Wann zuletzt und wann als Nächstes nachgesehen wird – und welche Serien dabei nicht zu lesen waren. */
+export interface MerkMeta {
+  lastSyncAt: number
+  lastCheckAt: number
+  nextCheckAt: number
+  unread?: Record<string, { reason: string; text: string; at: number }>
+}
+
+/** Was eine Prüfung ergab. `unread`: Serien, deren Seite nicht zu lesen war. */
+export interface CheckResult {
+  checkedSeries: number
+  totalQueued: number
+  unread: { id: string; text: string }[]
+}
+
+export interface EpisodeOffer {
+  number: number
+  name: string
+  state: 'queued' | 'loaded' | 'watched' | null
+}
+
+export interface SeasonOffer {
+  /** 0 sind die Filme. */
+  number: number
+  label: string
+  count: number | null
+  /** `null`, solange die Staffel noch nicht gelesen ist. */
+  episodes: EpisodeOffer[] | null
+}
+
+/** Eine ganze Serie zum Auswählen: ihre Staffeln und Filme. */
+export interface SeriesOffer {
+  url: string
+  /** Die Serie der Merkliste, zu der sie gehört. */
+  seriesId: string | null
+  title: string
+  cover: string | null
+  seasons: SeasonOffer[]
+}
+
+/** Ganze Staffeln (`null`) oder einzelne Folgen daraus. */
+export interface SeasonPick {
+  season: number
+  episodes: Pick<EpisodeOffer, 'number' | 'name'>[] | null
+}
+
+/** Was aus einer eingeworfenen Adresse oder einer Auswahl wurde. */
+export interface AddResult {
+  /** Neu in der Warteschlange. */
+  count: number
+  /** Schon geladen, deshalb nicht noch einmal. */
+  skipped?: number
+  /** Stand schon in der Warteschlange. */
+  already?: number
+  /** Warum der Link erst einmal wartet. */
+  note?: string
+  /** Staffeln der Auswahl, die nicht zu lesen waren. */
+  unread?: { season: number; text: string }[]
 }
 
 /** Eine eingebundene Quelle samt dem Stand ihres letzten Abrufs. */

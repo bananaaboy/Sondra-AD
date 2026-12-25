@@ -173,6 +173,27 @@ function startE2EMockServer() {
       return
     }
 
+    // Eine Serie mit zwei Staffeln und einem Film, zum Auswählen.
+    const orion = /^\/anime\/stream\/orion(?:\/(?:staffel-(\d+)|filme)(?:\/(?:episode|film)-(\d+))?)?$/.exec(u.pathname)
+    if (orion) {
+      const season = u.pathname.includes('/filme') ? 0 : Number(orion[1] ?? 1)
+      const at = (nr, ep = '') => `/anime/stream/orion/${nr ? `staffel-${nr}` : 'filme'}${ep && `/${nr ? 'episode' : 'film'}-${ep}`}`
+      const count = [1, 2, 3][season]
+      if (!count || Number(orion[2] ?? 1) > count) {
+        res.writeHead(302, { Location: '/anime/stream/orion' })
+        res.end()
+        return
+      }
+      const rows = Array.from({ length: count }, (_, i) => `<tr data-episode-id="${i + 1}"><td><a href="${at(season, i + 1)}">${i + 1}</a></td><td><a href="${at(season, i + 1)}"><strong>Titel ${season}-${i + 1}</strong></a></td></tr>`)
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`
+        <div class="series-title"><h1><span>Orion</span></h1></div>
+        ${[1, 2, 0].map((nr) => `<a href="${at(nr)}">${nr || 'Filme'}</a>`).join('')}
+        ${orion[2] ? '<ul><li class="episodeLink" data-lang-key="3" data-link-target="/redirect/1"><h4>Filemoon</h4></li></ul>' : `<table>${rows.join('')}</table>`}
+      `)
+      return
+    }
+
     if (u.pathname === '/redirect/1') {
       res.writeHead(302, { Location: `${origin}/filemoon/ep1` })
       res.end()
@@ -334,6 +355,41 @@ async function runE2E() {
     await page.click('button:has-text("Verlauf leeren")')
     await page.waitForFunction(() => document.body.innerText.includes('Verlauf (0)'), null, { timeout: 5_000 })
 
+    // Ein Serienlink lädt nichts ungefragt: Erst stehen Staffeln, Filme und Folgen zum Ankreuzen da.
+    await page.fill('main form input', `${mock.baseUrl}/anime/stream/orion`)
+    await page.click('main form button:has-text("Einreihen")')
+    await page.waitForSelector('[data-season-chooser]:has-text("2 Staffeln und Filme")')
+    assert.equal(engine.store.getQueue().some((job) => job.title.startsWith('Orion')), false)
+    await page.click('[data-season="2"] summary')
+    await page.click('[data-season="2"] label:has-text("Titel 2-1") input')
+    await page.click('[data-season="2"] label:has-text("Titel 2-2") input', { modifiers: ['Shift'] })
+    await page.click('[data-season-chooser] button:has-text("Auswahl laden (2)")', { trial: true })
+    // Auf die Merkliste: Das Formular ist ausgefüllt, und die Haken stehen danach noch da.
+    await page.click('[data-season-chooser] button:has-text("Auf die Merkliste")')
+    await page.waitForSelector('dialog[open]:has-text("Serie auf die Merkliste setzen")')
+    assert.equal(await page.inputValue('dialog[open] input[placeholder*="Frieren"]'), 'Orion')
+    assert.equal(await page.inputValue('dialog[open] input[placeholder*="aniworld"]'), `${mock.baseUrl}/anime/stream/orion`)
+    await page.keyboard.press('Escape')
+    await page.click('[data-tab][data-panel="warteschlange"]')
+    await page.click('[data-season-chooser] button:has-text("Auswahl laden (2)")', { trial: true })
+    await page.click('[data-season="0"] > input')
+    await page.click('[data-season-chooser] button:has-text("Auswahl laden")')
+    await page.waitForSelector('[role="status"]:has-text("3 Einträge eingereiht.")')
+    await page.waitForSelector('[data-season-chooser]', { state: 'detached' })
+    await page.waitForFunction(() => document.body.innerText.includes('Verlauf (3)'), null, { timeout: 15_000 })
+    assert.deepEqual(
+      engine.store.getQueue().filter((job) => job.title.startsWith('Orion')).map((job) => [job.title, job.status]).sort(),
+      [['Orion - Film 1 - Titel 0-1', 'completed'], ['Orion - S02E01 - Titel 2-1', 'completed'], ['Orion - S02E02 - Titel 2-2', 'completed']],
+    )
+    // Eine einzelne Folge, die es dort nicht gibt: Das steht dann auch so da.
+    await page.fill('main form input', `${mock.baseUrl}/anime/stream/orion/staffel-2/episode-9`)
+    await page.click('main form button:has-text("Einreihen")')
+    await page.waitForSelector('main li:has-text("S02E09"):has-text("Nicht gefunden")')
+    await page.click('main li:has-text("S02E09") button:has-text("Entfernen")')
+    await page.waitForSelector('main li:has-text("S02E09")', { state: 'detached' })
+    await page.click('button:has-text("Verlauf leeren")')
+    await page.waitForFunction(() => document.body.innerText.includes('Verlauf (0)'), null, { timeout: 5_000 })
+
     // Jeder Bereich beginnt mit demselben Kopf: Formen, Name, ein Satz.
     for (const panel of ['uebersicht', 'merkliste', 'kalender', 'warteschlange', 'speicher', 'protokoll', 'einstellungen']) {
       await page.click(`[data-tab][data-panel="${panel}"]`)
@@ -358,7 +414,7 @@ async function runE2E() {
     await page.waitForSelector('[data-archived]')
     await page.click('button:has-text("Archiviert (1)")')
     await page.click('button:has-text("Aus dem Archiv holen")')
-    await page.waitForSelector('text=Auto-Download an', { state: 'attached' }).catch(() => {})
+    await page.waitForSelector('button:has-text("Archiviert (0)")')
     assert.equal(engine.store.getMerkItems()[0].archive.state, 'out')
 
     // Release-Kalender: einbinden, nur die Merkliste zeigen, dann alle; eine fremde Serie auf die Merkliste setzen.
@@ -625,7 +681,7 @@ async function runE2E() {
     await webPage.close()
 
     assert.deepEqual(pageErrors, [])
-    console.log('Browser-E2E erfolgreich abgeschlossen (App-Modus, responsive Reiter-Anzeige + Website mit Downloads, Store, Datenschutz & Lizenzen).')
+    console.log('Browser-E2E erfolgreich abgeschlossen (App-Modus, Auswahl aus einer Serie, responsive Reiter-Anzeige + Website mit Downloads, Store, Datenschutz & Lizenzen).')
   } finally {
     await browser?.close()
     await engine.close()

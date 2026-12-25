@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useAppStore } from '../../state/appStore'
-import { episodeLabel, formatBytes, formatRelativeTime } from '../../lib/format'
+import { episodeLabel, formatAmount, formatBytes, formatNames, formatRelativeTime, groupByText } from '../../lib/format'
 import { dayNear, todayYmd } from '../../lib/calendar'
-import { jobLine, jobMark } from '../../lib/jobs'
-import { isMonitored } from '../../lib/series'
+import { jobLine, jobMark, orderJobs } from '../../lib/jobs'
+import { isMonitored, unreadSeries } from '../../lib/series'
 import { upcomingEpisodes } from '../../lib/upcoming'
 import { EpisodeMark } from '../calendar/EpisodeMark'
 import { Button, Notice, Progress, RowMark, SectionHead, Stat } from '../ui/primitives'
@@ -114,6 +114,8 @@ export function OverviewPanel() {
 
   const activeDownloads = queue.filter((q) => q.status === 'downloading' || q.status === 'uploading' || q.status === 'queued')
   const retryDownloads = queue.filter((q) => q.status === 'retrying' || q.status === 'failed' || q.status === 'waiting_language')
+  const failedCount = retryDownloads.filter((q) => q.status === 'failed').length
+  const unread = unreadSeries(merkItems, merkMeta)
   const downloadedCount = Object.keys(episodeIndex.downloaded || {}).length
   const archivedCount = Object.keys(episodeIndex.archived || {}).length
 
@@ -173,9 +175,21 @@ export function OverviewPanel() {
         }
       />
 
-      {retryDownloads.some((job) => job.status === 'failed') ? (
-        <Notice tone="warn" title="Einige Downloads haben das Wiederholungslimit erreicht">
-          Öffnen Sie die Warteschlange, um die betroffenen Episoden mit einem anderen Hoster erneut zu starten oder die Ursache im Protokoll einzusehen.
+      {failedCount > 0 ? (
+        <Notice tone="warn" title={formatAmount(failedCount, 'Download kommt so nicht weiter', 'Downloads kommen so nicht weiter')}>
+          Woran es liegt, steht in der Warteschlange. Dort können Sie es noch einmal versuchen oder den Eintrag entfernen.
+        </Notice>
+      ) : null}
+
+      {unread.length > 0 ? (
+        <Notice tone="warn" title={formatAmount(unread.length, 'Serie ließ sich nicht prüfen', 'Serien ließen sich nicht prüfen')}>
+          {groupByText(unread)
+            .slice(0, 3)
+            .map(({ names, text }) => (
+              <p key={text} className="m-0 max-w-none">
+                <span className="font-medium text-ink">{formatNames(names)}:</span> {text}
+              </p>
+            ))}
         </Notice>
       ) : null}
 
@@ -218,7 +232,7 @@ export function OverviewPanel() {
             </p>
           ) : (
             <ul className="rise-list flex flex-col">
-              {[...activeDownloads, ...retryDownloads].slice(0, 5).map((job) => (
+              {orderJobs([...activeDownloads, ...retryDownloads]).slice(0, 5).map((job) => (
                 <li key={job.id} className="flex flex-col gap-[4px] border-t border-line py-[9px] first:border-t-0">
                   <div className="flex min-w-0 items-center gap-[8px]">
                     <RowMark state={jobMark(job)} />
@@ -226,7 +240,7 @@ export function OverviewPanel() {
                   </div>
                   {job.status === 'downloading' || job.status === 'uploading' ? <Progress value={job.progress > 0 ? job.progress / 100 : null} /> : null}
                   <span className="value text-micro text-muted">{jobLine(job, now)}</span>
-                  {job.error ? <p className="text-small text-prose">{job.error}</p> : null}
+                  {job.error ? <p className="max-w-none text-small text-prose wrap-anywhere">{job.error}</p> : null}
                 </li>
               ))}
             </ul>

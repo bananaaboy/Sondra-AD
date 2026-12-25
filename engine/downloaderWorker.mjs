@@ -6,6 +6,7 @@ import {
   extractDirectMedia,
   is9AnimeUrl,
   isAnimeKaizenUrl,
+  isAniworldSeasonUrl,
   isAniworldUrl,
   isBilibiliUrl,
   isGoogleDriveUrl,
@@ -27,6 +28,7 @@ import {
 import { extensionForKind, isFragmentedMp4, isNonMediaKind, sniffMediaFile } from './mediaCheck.mjs'
 import { resolveBindIpv4 } from './mediaTools.mjs'
 import { dispatchPushNotifications } from './pushNotify.mjs'
+import { hosterMiss, isSiteTrouble, MISS_TITLES, missText, reasonOf, siteOf, waitFor } from './reasons.mjs'
 import { createSpeedLimit, downloadToFile } from './transfer.mjs'
 import { deleteWebdavFile, uploadFileToWebdav } from './webdavClient.mjs'
 
@@ -147,6 +149,10 @@ export function formatEpisodeTag(season, episode) {
   return `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
 }
 
+/** Wie ein Auftrag im Protokoll und in Meldungen heißt: „Orion S02E03“; ohne Serie oder für eine ganze Staffel sein Titel. */
+const nameOf = (job) =>
+  job.seriesTitle && !isAniworldSeasonUrl(job.url) ? `${job.seriesTitle} ${formatEpisodeTag(job.season ?? 1, job.episode ?? 1)}` : job.title
+
 function mimeForExt(ext, mode) {
   const clean = String(ext || '').toLowerCase().replace(/^\./, '')
   const map = {
@@ -173,7 +179,10 @@ export function computeRetryDelayMs(attempt, baseMinutes = 5) {
 }
 
 const OPEN_STATUSES = ['queued', 'downloading', 'uploading', 'retrying', 'waiting_language']
-const CANCELLED = { status: 'cancelled', speedBps: 0, etaSeconds: null, nextRetryAt: null, error: 'Von Hand abgebrochen' }
+const CANCELLED = { status: 'cancelled', speedBps: 0, etaSeconds: null, nextRetryAt: null, reason: null, error: 'Von Hand abgebrochen' }
+
+/** So oft darf eine Seite eine Folge abstreiten, die sie eben noch selbst genannt hat, bevor Sondra AD aufgibt. */
+const DENIALS = 3
 
 /** Angefangenes vom letzten Mal: Nach einem Stromausfall oder harten Beenden lägen die halben Dateien sonst für immer da. */
 function clearLeftovers(tempDir) {
@@ -195,6 +204,9 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
   let onQueueIdle = null
   let lastLowSpaceLogAt = 0
   const budgetLogAt = new Map()
+  /** Seiten, die zuletzt nicht antworteten oder ablehnten: `{ reason, count, at, logged }`. */
+  const troubledSites = new Map()
+  const siteLoggedAt = new Map()
 
   function effectiveSettingsForJob(job) {
     const cfg = store.getConfig()
@@ -356,11 +368,115 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     return match ? { ...job, seriesId: match.id, seriesTitle: match.title || job.seriesTitle } : job
   }
 
+  /**
+   * Ob eine Seite gerade überhaupt antwortet; der Planer sagt es hier genauso wie der Arbeiter. Ging es zweimal
+   * hintereinander nicht, liegt es an der Seite und nicht an der einen Folge: Das steht dann einmal im Protokoll, und
+   * bis sie wieder antwortet, fragt kaum jemand nach.
+   */
+  function noteSite(address, reason) {
+    const site = siteOf(address)
+    const before = troubledSites.get(site)
+    if (isSiteTrouble(reason)) {
+      const trouble = { reason, count: (before?.count ?? 0) + 1, at: Date.now(), logged: before?.logged ?? false }
+      troubledSites.set(site, trouble)
+      if (trouble.count !== 2 || Date.now() - (siteLoggedAt.get(site) ?? 0) < 60 * 60_000) return
+      trouble.logged = true
+      siteLoggedAt.set(site, Date.now())
+      store.addLog({
+        category: 'sync',
+        level: 'warn',
+        title: `${MISS_TITLES[reason]}: ${site}`,
+        message: `${missText(reason, new URL(address).origin)} Sondra AD sieht von selbst wieder nach und holt dann nach, was fehlt.`,
+      })
+      return
+    }
+    if (!before) return
+    troubledSites.delete(site)
+    if (before.count < 2) return
+    // Sie antwortet wieder: Was nur auf sie gewartet hat, kommt gleich dran.
+    for (const job of store.getQueue()) {
+      if (job.status === 'retrying' && isSiteTrouble(job.reason) && siteOf(job.url) === site) store.patchQueueItem(job.id, { nextRetryAt: Date.now() })
+    }
+    if (before.logged) {
+      store.addLog({ category: 'sync', title: `Wieder da: ${site}`, message: 'Die Seite antwortet wieder. Was auf sie gewartet hat, kommt jetzt dran.' })
+    }
+    void pumpQueue()
+  }
+
+  /** Solange eine Seite nicht antwortet, fragt niemand weiter: 25 wartende Folgen klopften sonst 25-mal an. */
+  function restingSite(address) {
+    const trouble = troubledSites.get(siteOf(address))
+    return trouble && trouble.count >= 2 && Date.now() - trouble.at < waitFor(trouble.reason) / 2 ? trouble : null
+  }
+
+  /** Von Hand gestartet oder wieder online: Jede Seite wird noch einmal gefragt. Ob sie zuletzt schwieg, bleibt gemerkt. */
+  const askSitesAgain = () => {
+    for (const trouble of troubledSites.values()) trouble.at = 0
+  }
+
+  /** Die Verbindung ist wieder da: Alles, was auf einen neuen Versuch wartet, sofort noch einmal. */
+  function retryWaiting() {
+    askSitesAgain()
+    const waiting = store.getQueue().filter((job) => job.status === 'retrying')
+    for (const job of waiting) store.patchQueueItem(job.id, { status: 'queued', nextRetryAt: null })
+    if (waiting.length > 0) void pumpQueue()
+  }
+
+  /**
+   * Es gibt gerade kein Video, und der Grund ist bekannt. Das ist kein Fehlversuch: Der Auftrag wartet und sieht wieder
+   * nach, erst bald, dann seltener. Aufgegeben wird nur, was die Seite nicht kennt – eine von Hand eingeworfene Adresse
+   * sofort; eine Folge, die die Seite in ihrer Liste führt, erst nach dem dritten Mal.
+   */
+  async function settleMiss(job, { reason, text, settings, tried = [], detail = '' }) {
+    const again = job.reason === reason
+    const times = again ? (job.blockedCount || 0) + 1 : 1
+    const gone = reason === 'not-there' && (job.manualForce || times >= DENIALS)
+    if (gone && job.isUpgrade) {
+      // Die geladene Folge bleibt, wie sie ist; nur die bessere Fassung kommt nicht.
+      store.setQueue(store.getQueue().filter((q) => q.id !== job.id), true)
+      return
+    }
+    const waitMs = waitFor(reason, times)
+    store.patchQueueItem(
+      job.id,
+      {
+        status: gone ? 'failed' : 'retrying',
+        reason,
+        blockedCount: times,
+        nextRetryAt: gone ? null : Date.now() + waitMs,
+        progress: 0,
+        speedBps: 0,
+        etaSeconds: null,
+        activeHoster: null,
+        triedHosters: tried,
+        error: text,
+      },
+      true,
+    )
+    // Ins Protokoll und aufs Handy nur, was neu ist, sonst stünde es dort bei jedem Nachsehen. Liegt es an AniWorld oder
+    // SerienStream selbst, steht es dort einmal für alle (`noteSite`).
+    if ((isSiteTrouble(reason) && isAniworldUrl(job.url)) || (again && !(gone && times === DENIALS))) return
+    store.addLog({
+      category: 'retry',
+      level: gone ? 'error' : 'warn',
+      title: `${MISS_TITLES[reason] ?? 'Kein Video'}: ${nameOf(job)}`,
+      message: `${text}${gone ? '' : ` Sondra AD sieht von selbst wieder nach, erst nach ${Math.round(waitMs / 60_000)} Minuten, dann seltener.`}`,
+      seriesId: job.seriesId,
+      seriesTitle: job.seriesTitle,
+      season: job.season,
+      episode: job.episode,
+      ...(tried.length > 0 ? { triedHosters: tried } : {}),
+      ...(detail ? { detail } : {}),
+    })
+    if (gone && settings.notifyOnFailure) await sendNotification(`Nicht gefunden: ${nameOf(job)}`, text, 'error')
+  }
+
   async function executeSingleJob(rawJob) {
     let job = rawJob
     try {
       job = withSeriesIdentity(rawJob)
-      if (job.seriesId !== rawJob.seriesId || job.seriesTitle !== rawJob.seriesTitle) {
+      // Ein Auftrag für eine ganze Staffel ist keine Folge: Mit der Serie daran zählte er als deren erste.
+      if (!isAniworldSeasonUrl(job.url) && (job.seriesId !== rawJob.seriesId || job.seriesTitle !== rawJob.seriesTitle)) {
         store.patchQueueItem(job.id, { seriesId: job.seriesId, seriesTitle: job.seriesTitle })
       }
     } catch {
@@ -373,13 +489,24 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     const stageDir = path.join(settings.tempDir, job.id)
 
     const triedHosters = []
+    /** Was yt-dlp dazu sagte, fürs Protokoll. */
+    const said = []
+    const noteYtdlp = (who, failure) => said.push(`${who}: ${failure?.message ?? failure}`)
+    const ytdlpDetail = () => (said.length > 0 ? `yt-dlp meldet: ${said.join(' · ')}` : '')
     let usedHoster = null
     let downloadedPath = null
     let finalFileName = null
     let resolvedLanguage = settings.language !== 'auto' ? settings.language : null
 
     try {
+      const resting = isAniworldUrl(job.url) ? restingSite(job.url) : null
+      // Von Hand gestartet, wird noch einmal gefragt – außer die Seite hat auch danach schon nicht geantwortet.
+      if (resting && !(job.manualForce && job.updatedAt > resting.at)) {
+        await settleMiss(job, { reason: resting.reason, text: missText(resting.reason, job.url), settings })
+        return
+      }
       fs.mkdirSync(stageDir, { recursive: true })
+      // `job` behält den alten Grund: Bleibt es dabei, steht er nicht noch einmal im Protokoll.
       store.patchQueueItem(
         job.id,
         {
@@ -388,6 +515,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           speedBps: 0,
           etaSeconds: null,
           error: null,
+          reason: null,
           startedAt: Date.now(),
         },
         true,
@@ -444,7 +572,9 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
             ]
           : settings.hosterPriority
 
+        const report = {}
         const extracted = await extractDirectMedia(job.url, {
+          report,
           localAddress,
           language: settings.language,
           languagePriority: settings.language === 'auto' ? settings.languagePriority : undefined,
@@ -454,6 +584,16 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           reportBlocked: true,
           signal: controller.signal,
         })
+        if (controller.signal.aborted) throw new Error('Abgebrochen')
+        const onSeriesSite = isAniworldUrl(job.url)
+        if (onSeriesSite) {
+          const reason = reasonOf(report)
+          noteSite(job.url, extracted ? null : reason)
+          if (!extracted) {
+            await settleMiss(job, { reason, text: missText(reason, job.url), settings })
+            return
+          }
+        }
         if (!resolvedLanguage && extracted?.selectedLanguage) {
           resolvedLanguage = extracted.selectedLanguage
         }
@@ -463,32 +603,30 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         }
 
         if (extracted?.isPlaylist && Array.isArray(extracted.items) && extracted.items.length > 0) {
-          let addedCount = 0
-          for (let i = 0; i < extracted.items.length; i += 1) {
-            const ep = extracted.items[i]
-            if (!ep?.url) continue
-            const enq = enqueueJob({
-              url: ep.url,
-              title: ep.title || `${extracted.title || job.title} - ${i + 1}`,
+          // Der Auftrag für die Sammlung geht zuerst: Er zählt als Folge 1 und hielte sonst die echte auf.
+          store.setQueue(store.getQueue().filter((q) => q.id !== job.id), true)
+          const entries = extracted.items
+            .map((ep, i) => ({
+              url: ep?.url,
+              title: ep?.title || `${extracted.title || job.title} - ${i + 1}`,
               seriesId: job.seriesId || null,
               seriesTitle: job.seriesId
                 ? job.seriesTitle || extracted.seriesTitle || extracted.title || null
                 : extracted.seriesTitle || job.seriesTitle || extracted.title || null,
-              season: typeof ep.seasonNumber === 'number' ? ep.seasonNumber : job.season ?? 1,
-              episode: typeof ep.episodeNumber === 'number' ? ep.episodeNumber : i + 1,
+              season: typeof ep?.seasonNumber === 'number' ? ep.seasonNumber : job.season ?? 1,
+              episode: typeof ep?.episodeNumber === 'number' ? ep.episodeNumber : i + 1,
               language: job.language,
               mode: job.mode,
               videoPref: job.videoPref,
               manualForce: Boolean(job.manualForce),
-            })
-            if (enq.added) addedCount += 1
-          }
-          store.setQueue(store.getQueue().filter((q) => q.id !== job.id), true)
+            }))
+            .filter((ep) => ep.url && !(onSeriesSite && job.seriesId && isLoaded(job.seriesId, ep.season, ep.episode, job.language)))
+          const addedCount = enqueueJobs(entries).filter((res) => res.added).length
           store.addLog({
             category: 'download',
             level: 'info',
             title: `Sammlung aufgelöst: ${extracted.title || job.title}`,
-            message: `${addedCount} Einzeleinträge wurden in die Warteschlange eingereiht.`,
+            message: `${addedCount} ${addedCount === 1 ? 'Eintrag kam' : 'Einträge kamen'} in die Warteschlange.`,
           })
           return
         }
@@ -511,8 +649,8 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
             store.addLog({
               category: 'download',
               level: 'info',
-              title: `Wartet auf Wunschsprache: ${job.seriesTitle || job.title}`,
-              message: `${formatEpisodeTag(job.season ?? 1, job.episode ?? 1)}: ${reason} Sondra AD sieht von selbst wieder nach.`,
+              title: `Wartet auf Wunschsprache: ${nameOf(job)}`,
+              message: `${reason} Sondra AD sieht von selbst wieder nach.`,
               seriesId: job.seriesId,
               seriesTitle: job.seriesTitle,
               season: job.season,
@@ -530,10 +668,15 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         if (extracted?.blocked) {
           // Wenn unsere JS-Leser an geänderten Hoster-Seiten scheiterten, aber die Embed-Adresse
           // aufgelöst werden konnte, versuchen wir bis zu zwei Embeds über yt-dlp (ohne Schutzprüfungen zu umgehen).
-          if (Array.isArray(extracted.fallbackEmbeds) && extracted.fallbackEmbeds.length > 0) {
+          // Was ein Hoster gelöscht hat oder wo keiner antwortet, bekommt auch yt-dlp nicht; zuerst kommt, was nur wir
+          // nicht lesen können.
+          const embeds = (extracted.fallbackEmbeds ?? [])
+            .filter((embed) => embed.reason !== 'not-there' && embed.reason !== 'unreachable')
+            .sort((a, b) => Number(b.reason === 'no-stream') - Number(a.reason === 'no-stream'))
+          if (embeds.length > 0) {
             const ytdlpTool = await resolveYtdlp()
             if (ytdlpTool) {
-              for (const embed of extracted.fallbackEmbeds.slice(0, 2)) {
+              for (const embed of embeds.slice(0, 2)) {
                 if (controller.signal.aborted) throw new Error('Abgebrochen')
                 if (!embed?.embedUrl) continue
                 const providerName = embed.provider || 'Stream'
@@ -569,34 +712,19 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                   }
                   downloadedPath = null
                   if (controller.signal.aborted) throw embedErr
+                  noteYtdlp(providerName, embedErr)
                 }
               }
             }
           }
 
           if (!downloadedPath) {
-            const blockedCount = (job.blockedCount || 0) + 1
-            const waitMinutes = Math.min(6 * 60, 30 * 2 ** (blockedCount - 1))
-            const names = (extracted.blockedHosters || []).join(', ')
-            const reason = `${names ? `Von ${names}` : 'Von den Hostern dieser Folge'} kommt gerade kein Video: keine Antwort oder eine Sicherheitsprüfung, die nur ein Mensch im Browser bestehen kann.`
-            store.patchQueueItem(
-              job.id,
-              { status: 'retrying', blockedCount, nextRetryAt: Date.now() + waitMinutes * 60_000, progress: 0, activeHoster: null, error: reason },
-              true,
-            )
-            if (blockedCount === 1) {
-              store.addLog({
-                category: 'retry',
-                level: 'warn',
-                title: `Hoster gesperrt: ${job.seriesTitle || job.title}`,
-                message: `${reason} Sondra AD versucht es von selbst weiter, erst nach ${waitMinutes} Minuten, dann seltener.`,
-                seriesId: job.seriesId,
-                seriesTitle: job.seriesTitle,
-                season: job.season,
-                episode: job.episode,
-                triedHosters: extracted.blockedHosters,
-              })
-            }
+            await settleMiss(job, {
+              ...hosterMiss(extracted.hosterReasons, job.url),
+              settings,
+              tried: extracted.blockedHosters,
+              detail: ytdlpDetail(),
+            })
             return
           }
         }
@@ -709,7 +837,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
               store.addLog({
                 category: 'retry',
                 level: 'warn',
-                title: `Hoster-Wechsel bei ${job.seriesTitle || job.title}`,
+                title: `Hoster-Wechsel bei ${nameOf(job)}`,
                 message: `${providerName} fehlgeschlagen (${streamErr?.message || 'Fehler'}) — versuche nächsten Hoster.`,
                 seriesId: job.seriesId,
                 seriesTitle: job.seriesTitle,
@@ -758,12 +886,13 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
               }
               downloadedPath = null
               if (controller.signal.aborted) throw ytdlpStreamErr
+              noteYtdlp(stream.provider || 'Stream', ytdlpStreamErr)
               if (!lastStreamError) lastStreamError = ytdlpStreamErr
             }
           }
         }
 
-        if (!downloadedPath && /^https?:\/\//i.test(job.url) && !isAniworldUrl(job.url)) {
+        if (!downloadedPath && /^https?:\/\//i.test(job.url) && !onSeriesSite) {
           try {
             const templateBase = path.join(stageDir, baseTitle)
             downloadedPath = await mediaTools.downloadViaYtdlp({
@@ -780,6 +909,14 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
             usedHoster = 'yt-dlp'
             finalFileName = path.basename(downloadedPath)
           } catch (ytdlpErr) {
+            if (controller.signal.aborted) throw ytdlpErr
+            noteYtdlp(siteOf(job.url), ytdlpErr)
+            const reason = extracted ? 'no-stream' : reasonOf(report)
+            // Sperrt der Hoster, ist die Datei weg oder antwortet niemand, sagt unser Satz mehr als der englische von yt-dlp.
+            if (reason !== 'no-stream') {
+              await settleMiss(job, { reason, text: missText(reason, job.url), settings, detail: ytdlpDetail() })
+              return
+            }
             if (!lastStreamError) lastStreamError = ytdlpErr
           }
         }
@@ -1138,16 +1275,17 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         store.addLog({
           category: 'retry',
           level: 'warn',
-          title: `Fehlversuch ${attempts}${maxRetries > 0 ? `/${maxRetries}` : ''}: ${job.seriesTitle || job.title}`,
+          title: `Fehlversuch ${attempts}${maxRetries > 0 ? `/${maxRetries}` : ''}: ${nameOf(job)}`,
           message: `${errMsg} — Nächster Versuch in ${Math.max(1, Math.round(delayMs / 60_000))} Min.`,
           seriesId: job.seriesId,
           seriesTitle: job.seriesTitle,
           season: job.season,
           episode: job.episode,
           triedHosters,
-          detail: errMsg,
+          detail: ytdlpDetail(),
         })
       } else {
+        const givenUp = `Nach ${attempts} ${attempts === 1 ? 'Versuch' : 'Versuchen'} aufgegeben: ${errMsg}`
         store.patchQueueItem(
           job.id,
           {
@@ -1165,22 +1303,16 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         store.addLog({
           category: 'retry',
           level: 'error',
-          title: `Dauerhaft fehlgeschlagen: ${job.seriesTitle || job.title}`,
-          message: `Nach ${attempts} Versuchen abgebrochen: ${errMsg}`,
+          title: `Dauerhaft fehlgeschlagen: ${nameOf(job)}`,
+          message: givenUp,
           seriesId: job.seriesId,
           seriesTitle: job.seriesTitle,
           season: job.season,
           episode: job.episode,
           triedHosters,
-          detail: errMsg,
+          detail: ytdlpDetail(),
         })
-        if (settings.notifyOnFailure) {
-          await sendNotification(
-            `Download fehlgeschlagen: ${job.seriesTitle || job.title}`,
-            `${formatEpisodeTag(job.season ?? 1, job.episode ?? 1)} konnte nach ${attempts} Versuchen nicht geladen werden: ${errMsg}`,
-            'error',
-          )
-        }
+        if (settings.notifyOnFailure) await sendNotification(`Download fehlgeschlagen: ${nameOf(job)}`, givenUp, 'error')
       }
     } finally {
       try {
@@ -1300,16 +1432,34 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     }
   }
 
-  function enqueueJob(input) {
+  /** Liegt die Folge schon da – und in der gewünschten Sprache, wenn eine genannt ist? */
+  function isLoaded(seriesId, season, episode, language = null) {
+    if (!store.hasEpisode(seriesId, season, episode)) return false
+    const key = store.episodeKey(seriesId, season, episode)
+    const has = store.getEpisodeIndex().downloaded[key]?.language
+    return !language || language === 'auto' || !has || has === language
+  }
+
+  /** Viele auf einmal, etwa eine ganze Staffel. */
+  function enqueueJobs(inputs) {
+    const results = store.batchQueue(() => inputs.map((input) => enqueueJob(input, { pump: false })))
+    void pumpQueue()
+    return results
+  }
+
+  function enqueueJob(input, { pump = true } = {}) {
     const queue = store.getQueue()
+    // Ein Auftrag für eine ganze Staffel zählt nicht als deren erste Folge.
     const same = queue.filter((q) =>
       input.seriesId
-        ? q.seriesId === input.seriesId && q.season === input.season && q.episode === input.episode
+        ? q.seriesId === input.seriesId && q.season === input.season && q.episode === input.episode && !isAniworldSeasonUrl(q.url)
         : q.url === input.url,
     )
     const dup = same.find((q) => OPEN_STATUSES.includes(q.status))
     if (dup) {
-      if ((input.manualForce || input.retryFailed) && (dup.status === 'retrying' || dup.status === 'waiting_language')) {
+      // Von Hand gewollt heißt: gleich, auch wenn der Auftrag schon von selbst dastand und das Laden pausiert ist.
+      const waits = dup.status === 'retrying' || dup.status === 'waiting_language' || (input.manualForce && dup.status === 'queued' && !dup.manualForce)
+      if ((input.manualForce || input.retryFailed) && waits) {
         const woken = store.patchQueueItem(
           dup.id,
           {
@@ -1317,6 +1467,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
             ...(input.manualForce ? { manualForce: true } : {}),
             nextRetryAt: null,
             blockedCount: 0,
+            reason: null,
             error: null,
             ...(input.language ? { language: input.language } : {}),
             ...(input.mode ? { mode: input.mode } : {}),
@@ -1324,7 +1475,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           },
           true,
         )
-        void pumpQueue()
+        if (pump) void pumpQueue()
         return { added: false, woken: true, job: woken || dup }
       }
       return { added: false, job: dup }
@@ -1334,7 +1485,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     if (failed && !input.manualForce && !input.retryFailed && Date.now() - failed.updatedAt < 24 * 60 * 60_000) {
       return { added: false, job: failed }
     }
-    if (input.seriesId) store.skipEpisode(input.seriesId, input.season, input.episode, false)
+    if (input.seriesId) store.skipEpisodes([input], false)
 
     const job = {
       id: `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1361,7 +1512,9 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       speedBps: 0,
       etaSeconds: null,
       attempts: 0,
-      blockedCount: 0,
+      // Ein neuer Tag, derselbe Grund: Der steht schon im Protokoll und kam schon aufs Handy.
+      blockedCount: (!input.manualForce && failed?.blockedCount) || 0,
+      reason: (!input.manualForce && failed?.reason) || null,
       nextRetryAt: null,
       activeHoster: null,
       triedHosters: [],
@@ -1372,7 +1525,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     // Je Folge nur eine Zeile: Der neue Auftrag löst den abgebrochenen oder gescheiterten ab.
     const old = new Set(same.filter((q) => q.status === 'failed' || q.status === 'cancelled').map((q) => q.id))
     store.setQueue([...queue.filter((q) => !old.has(q.id)), job], true)
-    void pumpQueue()
+    if (pump) void pumpQueue()
     return { added: true, job }
   }
 
@@ -1380,7 +1533,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     const queue = store.getQueue()
     const target = queue.find((j) => j.id === jobId)
     if (!target) return null
-    skip(target, false)
+    skip([target], false)
     const updated = store.patchQueueItem(
       jobId,
       {
@@ -1388,6 +1541,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         manualForce: true,
         attempts: 0,
         blockedCount: 0,
+        reason: null,
         nextRetryAt: null,
         error: null,
         progress: 0,
@@ -1400,28 +1554,13 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
   }
 
   function retryAllFailed() {
-    const queue = store.getQueue()
-    let count = 0
-    const next = queue.map((j) => {
-      if (j.status === 'failed' || j.status === 'retrying' || j.status === 'cancelled' || j.status === 'waiting_language') {
-        count += 1
-        skip(j, false)
-        return {
-          ...j,
-          status: 'queued',
-          manualForce: true,
-          attempts: 0,
-          blockedCount: 0,
-          nextRetryAt: null,
-          error: null,
-          progress: 0,
-          updatedAt: Date.now(),
-        }
-      }
-      return j
-    })
+    const again = store.getQueue().filter((j) => ['failed', 'retrying', 'cancelled', 'waiting_language'].includes(j.status))
+    const count = again.length
     if (count > 0) {
-      store.setQueue(next, true)
+      skip(again, false)
+      const ids = new Set(again.map((j) => j.id))
+      const fresh = { status: 'queued', manualForce: true, attempts: 0, blockedCount: 0, reason: null, nextRetryAt: null, error: null, progress: 0, updatedAt: Date.now() }
+      store.setQueue(store.getQueue().map((j) => (ids.has(j.id) ? { ...j, ...fresh } : j)), true)
       store.addLog({
         category: 'retry',
         title: 'Wiederholung gestartet',
@@ -1433,17 +1572,18 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
   }
 
   /** Von Hand abgebrochen heißt: nicht von selbst wieder einreihen, bis sie jemand neu startet. */
-  function skip(job, on = true) {
-    if (job.seriesId && typeof job.season === 'number' && typeof job.episode === 'number' && !job.isUpgrade) {
-      store.skipEpisode(job.seriesId, job.season, job.episode, on)
-    }
+  function skip(jobs, on = true) {
+    store.skipEpisodes(
+      jobs.filter((job) => job.seriesId && typeof job.season === 'number' && typeof job.episode === 'number' && !job.isUpgrade),
+      on,
+    )
   }
 
   function cancelJob(jobId) {
     const target = store.getQueue().find((j) => j.id === jobId)
     if (!target) return false
     if (OPEN_STATUSES.includes(target.status)) {
-      skip(target)
+      skip([target])
       store.patchQueueItem(jobId, CANCELLED, true)
     }
     activeControllers.get(jobId)?.abort()
@@ -1459,10 +1599,8 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       store.getQueue().map((j) => (ids.has(j.id) ? { ...j, ...CANCELLED, updatedAt: now } : j)),
       true,
     )
-    for (const job of open) {
-      skip(job)
-      activeControllers.get(job.id)?.abort()
-    }
+    skip(open)
+    for (const job of open) activeControllers.get(job.id)?.abort()
     store.addLog({
       category: 'download',
       title: 'Alle Downloads abgebrochen',
@@ -1525,9 +1663,20 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     store.setQueue(next, true)
   }
 
+  // Was beim letzten Mal nur auf eine Seite wartete, bekommt nach dem Start gleich eine neue Gelegenheit.
+  for (const job of store.getQueue()) {
+    if (job.status === 'retrying' && isSiteTrouble(job.reason)) store.patchQueueItem(job.id, { nextRetryAt: Date.now() })
+  }
+
   return {
     pumpQueue,
     enqueueJob,
+    enqueueJobs,
+    isLoaded,
+    noteSite,
+    restingSite,
+    askSitesAgain,
+    retryWaiting,
     retryJob,
     retryAllFailed,
     cancelJob,

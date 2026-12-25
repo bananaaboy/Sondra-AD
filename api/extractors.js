@@ -353,6 +353,10 @@ function decodedStreamOf(res) {
   else if (encoding === 'br') decoder = zlib.createBrotliDecompress()
   if (!decoder) return res
   res.on('error', (err) => decoder.destroy(err))
+  // Hört der Leser früher auf, bliebe die Verbindung sonst offen.
+  decoder.once('close', () => {
+    if (!res.readableEnded) res.destroy()
+  })
   return res.pipe(decoder)
 }
 
@@ -502,6 +506,25 @@ export async function boundedFetch(url, options = {}, redirectCount = 0) {
   })
 }
 
+/**
+ * Warum eine Seite nichts hergab. Die Leser hier geben dann `null` zurück; den Grund schreiben sie in `options.report`,
+ * ein leeres Objekt des Aufrufers: `reason` ist der festgestellte Grund, `last` der Ausgang des letzten Abrufs.
+ * Die Sätze dazu stehen in `engine/reasons.mjs`.
+ *
+ * not-there · site-blocked · site-error · unreachable · no-hosters · no-episodes
+ */
+function noteMiss(options, reason) {
+  if (options?.report && !options.report.reason) options.report.reason = reason
+}
+
+/** Was der Status einer Antwort bedeutet. */
+const missOfStatus = (status) =>
+  status === 404 || status === 410
+    ? 'not-there'
+    : status === 401 || status === 403 || status === 429 || status === 451 || status === 503
+      ? 'site-blocked'
+      : 'site-error'
+
 async function fetchHtml(url, options = {}) {
   const headers = {
     'User-Agent': DEFAULT_USER_AGENT,
@@ -509,15 +532,22 @@ async function fetchHtml(url, options = {}) {
     'Accept-Language': 'de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7',
     ...options.headers,
   }
-  const res = await boundedFetch(url, {
-    method: options.method || 'GET',
-    headers,
-    redirect: options.redirect || 'follow',
-    signal: options.signal,
-    body: options.body,
-    localAddress: options.localAddress,
-    timeout: options.timeout,
-  })
+  let res
+  try {
+    res = await boundedFetch(url, {
+      method: options.method || 'GET',
+      headers,
+      redirect: options.redirect || 'follow',
+      signal: options.signal,
+      body: options.body,
+      localAddress: options.localAddress,
+      timeout: options.timeout,
+    })
+  } catch (failure) {
+    if (options.report) options.report.last = 'unreachable'
+    throw failure
+  }
+  if (options.report) options.report.last = res.ok || (res.status >= 300 && res.status < 400) ? null : missOfStatus(res.status)
   return res
 }
 
@@ -539,7 +569,7 @@ export async function extractVoe(url, options = {}) {
     if (!res.ok) return null
     if (res.url) currentUrl = res.url
     let html = await res.text()
-    if (isVerificationGateHtml(html)) return null
+    if (gated(html, options)) return null
 
     // 1. Follow client-side redirect stubs (up to two hops)
     for (let hop = 0; hop < 2; hop += 1) {
@@ -552,7 +582,7 @@ export async function extractVoe(url, options = {}) {
         if (!nextRes.ok) break
         currentUrl = nextRes.url || nextUrl
         html = await nextRes.text()
-        if (isVerificationGateHtml(html)) return null
+        if (gated(html, options)) return null
       } catch {
         break
       }
@@ -770,7 +800,7 @@ export async function extractFilemoon(url, options = {}) {
     if (!res.ok) return null
     if (res.url) currentUrl = res.url
     let html = await res.text()
-    if (isVerificationGateHtml(html)) return null
+    if (gated(html, options)) return null
 
     // 1. Follow nested player iframes (up to three deep)
     for (let hop = 0; hop < 3; hop += 1) {
@@ -786,7 +816,7 @@ export async function extractFilemoon(url, options = {}) {
         if (!iframeRes.ok) break
         html = await iframeRes.text()
         currentUrl = iframeRes.url || iframeUrl
-        if (isVerificationGateHtml(html)) return null
+        if (gated(html, options)) return null
       } catch {
         break
       }
@@ -885,7 +915,7 @@ export async function extractVidmoly(url, options = {}) {
     const res = await fetchHtml(targetUrl, { ...options, headers })
     if (!res.ok) return null
     const html = await res.text()
-    if (isVerificationGateHtml(html)) return null
+    if (gated(html, options)) return null
 
     const effectiveUrl = res.url || targetUrl
     let referer = initialReferer
@@ -934,7 +964,7 @@ export async function extractDoodstream(url, options = {}) {
     const res = await fetchHtml(normalizedUrl, options)
     if (!res.ok) return null
     const html = await res.text()
-    if (isVerificationGateHtml(html)) return null
+    if (gated(html, options)) return null
 
     const passMatch = html.match(/\/pass_md5\/[^'"<>\s]+/)
     if (!passMatch) return null
@@ -981,7 +1011,7 @@ export async function extractStreamtape(url, options = {}) {
     const res = await fetchHtml(normalizedUrl, options)
     if (!res.ok) return null
     const html = await res.text()
-    if (isVerificationGateHtml(html)) return null
+    if (gated(html, options)) return null
 
     // Streamtape constructs URL in JavaScript by concatenating substrings
     const match =
@@ -1055,7 +1085,7 @@ export async function extractVidoza(url, options = {}) {
     const res = await fetchHtml(targetUrl, options)
     if (!res.ok) return null
     const html = await res.text()
-    if (isVerificationGateHtml(html)) return null
+    if (gated(html, options)) return null
 
     const srcMatch =
       html.match(/<source\b[^>]*\bsrc=['"]([^'"]+)['"][^>]*>/i) ||
@@ -1130,6 +1160,27 @@ function parseAniworldPath(pathname) {
     rest: m[4] || '',
   }
 }
+
+/** Welche Staffel (0 = Filme) und welche Nummer eine Adresse meint; `null`, wo sie keine nennt. */
+function placeOfPath(pathname) {
+  const rest = parseAniworldPath(pathname)?.rest ?? ''
+  const film = rest.match(/^filme(?:\/film-(\d+))?(?:\/|$)/i)
+  const season = rest.match(/^staffel-(\d+)(?:\/episode-(\d+))?(?:\/|$)/i)
+  const number = film ? film[1] : season?.[2]
+  return {
+    season: film ? 0 : season ? Number(season[1]) : null,
+    episode: number === undefined ? null : Number(number),
+  }
+}
+
+/** Wo eine Antwort am Ende herkam, nach allen Weiterleitungen. */
+const placeOfAnswer = ({ res, effectiveUrl }) => placeOfPath(new URL(res.url || effectiveUrl).pathname)
+
+/** Warum eine Antwort nicht die verlangte Seite ist. Was eine Seite nicht kennt, leitet sie gern auf die Serie um. */
+const missOfAnswer = ({ res }) => (res.ok ? 'not-there' : missOfStatus(res.status))
+
+/** Der Grund aus mehreren Versuchen: „gibt es nicht“ gilt erst, wenn es alle sagen. */
+const missOfAll = (reasons) => reasons.find((reason) => reason !== 'not-there') ?? 'not-there'
 
 function extractCookieHeader(res) {
   try {
@@ -1232,6 +1283,16 @@ function isVerificationGateHtml(html) {
   if (!html) return false
   return /cf-turnstile|challenges\.cloudflare\.com|player-prepare-form|frameBridge|data-altcha|ddos-guard/i.test(html)
 }
+
+/** Steht statt des Videos die Prüfung eines Hosters da? Dann ist das der Grund. */
+function gated(html, options) {
+  if (!isVerificationGateHtml(html)) return false
+  noteMiss(options, 'site-blocked')
+  return true
+}
+
+/** Eine Seite der Serie bringt Teile der Prüfung selbst mit. Erst ohne ein Wort über Folgen ist es nur die Prüfung. */
+const isRobotPage = (html) => isVerificationGateHtml(html) && !/episode|staffel|film/i.test(stripTags(html))
 
 function resolveLangKeyFromAttrs(langIdRaw, trackKeyRaw, langLabelRaw) {
   const trackKey = String(trackKeyRaw || '').toLowerCase().trim()
@@ -1361,6 +1422,7 @@ async function resolveAniworldRedirect(redirectUrl, referer, options = {}) {
         const dest = new URL(resolved)
         const src = new URL(redirectUrl)
         if (dest.hostname === src.hostname && /^\/(?:login|register|verify|captcha)/i.test(dest.pathname)) {
+          noteMiss(options, 'site-blocked')
           return null
         }
       } catch {}
@@ -1381,7 +1443,7 @@ async function resolveAniworldRedirect(redirectUrl, referer, options = {}) {
     }
     if (res.ok) {
       const text = await res.text()
-      if (isVerificationGateHtml(text)) return null
+      if (gated(text, options)) return null
       const metaMatch = text.match(/<meta[^>]+http-equiv=['"]refresh['"][^>]+content=['"]\d+;\s*url=['"]?([^'">]+)/i)
       if (metaMatch) return new URL(metaMatch[1], redirectUrl).href
       const jsMatch = text.match(/(?:window\.)?location(?:\.href|\.replace)?\s*(?:=\s*|\()\s*['"]([^'"]+)['"]/i)
@@ -1438,6 +1500,11 @@ async function fetchAniworldWithFallback(rawUrl, options = {}) {
   if (altUrl) {
     const strippedAlt = altUrl.replace(/\/(anime|serie)\/stream\//i, '/$1/')
     if (strippedAlt !== altUrl) candidates.push(strippedAlt)
+  }
+  // Und umgekehrt: Eine ältere Seite kennt die Folge nur unter /stream/.
+  if (strippedPrimary === rawUrl && res && missOfStatus(res.status) === 'not-there') {
+    const legacy = rawUrl.replace(/^(https?:\/\/[^/]+)\/(anime|serie)\//i, '$1/$2/stream/')
+    if (legacy !== rawUrl) candidates.push(legacy)
   }
   for (const candidate of candidates) {
     try {
@@ -1658,34 +1725,48 @@ function extractAniworldRichMetadata(html, baseUrl, slugPattern) {
  */
 export async function extractAniworldSeason(url, options = {}) {
   try {
-    let { res, effectiveUrl } = await fetchAniworldWithFallback(url, options)
-    // Legacy /filme URLs on the new AniWorld site moved to /staffel-0
-    if (!res.ok && /\/filme\/?$/i.test(effectiveUrl)) {
-      const parsedIn = new URL(effectiveUrl)
-      const parsedPath = parseAniworldPath(parsedIn.pathname)
-      if (parsedPath) {
-        const retry = await fetchAniworldWithFallback(`${parsedIn.origin}${parsedPath.canonicalBasePath}/staffel-0`, options)
-        if (retry.res.ok) {
-          res = retry.res
-          effectiveUrl = retry.effectiveUrl
-        }
-      }
+    const asked = placeOfPath(new URL(url).pathname).season
+    // Nur die verlangte Staffel zählt. Eine Serie mit einer einzigen zeigt sie gleich auf ihrer ersten Seite.
+    const landed = (answer) => {
+      if (!answer.res.ok) return false
+      const there = placeOfAnswer(answer).season
+      return asked === null || there === asked || (asked === 1 && there === null)
     }
-    if (!res.ok) return null
+    let answer = await fetchAniworldWithFallback(url, options)
+    const misses = landed(answer) ? [] : [missOfAnswer(answer)]
+    // Die Filme stehen auf der neuen Seite unter /staffel-0, auf der alten unter /filme.
+    if (misses.length > 0 && asked === 0) {
+      const { origin } = new URL(answer.effectiveUrl)
+      const { canonicalBasePath } = parseAniworldPath(new URL(url).pathname)
+      const other = /\/filme\/?$/i.test(new URL(url).pathname) ? 'staffel-0' : 'filme'
+      const retry = await fetchAniworldWithFallback(`${origin}${canonicalBasePath}/${other}`, options)
+      if (landed(retry)) answer = retry
+      else misses.push(missOfAnswer(retry))
+    }
+    if (!landed(answer)) {
+      noteMiss(options, missOfAll(misses))
+      return null
+    }
+    const { res, effectiveUrl } = answer
     const html = await res.text()
 
     const pageUrl = new URL(res.url || effectiveUrl || url)
     const baseOrigin = pageUrl.origin
     const pathInfo = parseAniworldPath(pageUrl.pathname)
-    const effectiveSeriesUrl = pathInfo ? `${baseOrigin}${pathInfo.basePath}` : pageUrl.href
-    const isFilmPage = /\/filme(?:\/|$)/i.test(pageUrl.pathname) || /\/staffel-0(?:\/|$)/i.test(pageUrl.pathname)
+    if (!pathInfo) {
+      // Auf eine ganz andere Seite umgeleitet, etwa die Startseite: Deren Folgen gehören nicht hierher.
+      noteMiss(options, 'not-there')
+      return null
+    }
+    const effectiveSeriesUrl = `${baseOrigin}${pathInfo.basePath}`
 
-    const slugPattern = pathInfo ? escapeRegex(pathInfo.slug) : ''
+    const slugPattern = escapeRegex(pathInfo.slug)
     const rich = extractAniworldRichMetadata(html, effectiveSeriesUrl, slugPattern)
     const seriesTitle = rich.seriesTitle
 
-    const seasonMatch = pageUrl.pathname.match(/\/staffel-(\d+)/i)
-    const seasonNum = isFilmPage ? 0 : seasonMatch ? Number(seasonMatch[1]) : 1
+    // Die Startseite einer Serie nennt keine Staffel; dort sagt es die erste Zeile der Liste.
+    const pageSeason = placeOfPath(pageUrl.pathname).season
+    const isFilmPage = pageSeason === 0
 
     const episodes = []
     const seenEpUrls = new Set()
@@ -1726,7 +1807,7 @@ export async function extractAniworldSeason(url, options = {}) {
 
       const rowSeasonMatch = epPath.match(/\/staffel-(\d+)/i)
       const rowIsFilm = /\/filme\//i.test(epPath) || (rowSeasonMatch ? Number(rowSeasonMatch[1]) === 0 : isFilmPage)
-      const rowSeasonNum = rowIsFilm ? 0 : rowSeasonMatch ? Number(rowSeasonMatch[1]) : seasonNum
+      const rowSeasonNum = rowIsFilm ? 0 : rowSeasonMatch ? Number(rowSeasonMatch[1]) : (pageSeason ?? 1)
       const numTag = rowIsFilm
         ? `Film ${epNum}`
         : `S${String(rowSeasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`
@@ -1741,9 +1822,8 @@ export async function extractAniworldSeason(url, options = {}) {
     }
 
     if (episodes.length === 0) {
-      const slugFilter = pathInfo ? escapeRegex(pathInfo.slug) : '[^/\'"\\s]+'
       const epPattern = new RegExp(
-        `(?:href=|window\\.location(?:\\.href)?\\s*=\\s*)['"](\\/(?:anime|serie)(?:\\/stream)?\\/${slugFilter}\\/(?:staffel-\\d+\\/episode-\\d+|filme\\/film-\\d+))['"]`,
+        `(?:href=|window\\.location(?:\\.href)?\\s*=\\s*)['"](\\/(?:anime|serie)(?:\\/stream)?\\/${slugPattern}\\/(?:staffel-\\d+\\/episode-\\d+|filme\\/film-\\d+))['"]`,
         'gi',
       )
       const epLinks = [...new Set([...html.matchAll(epPattern)].map((m) => m[1]))]
@@ -1753,7 +1833,7 @@ export async function extractAniworldSeason(url, options = {}) {
         const epNum = epNumMatch ? Number(epNumMatch[1]) : i + 1
         const rowSeasonMatch = epPath.match(/\/staffel-(\d+)/i)
         const rowIsFilm = /\/filme\//i.test(epPath) || (rowSeasonMatch ? Number(rowSeasonMatch[1]) === 0 : isFilmPage)
-        const rowSeasonNum = rowIsFilm ? 0 : rowSeasonMatch ? Number(rowSeasonMatch[1]) : seasonNum
+        const rowSeasonNum = rowIsFilm ? 0 : rowSeasonMatch ? Number(rowSeasonMatch[1]) : (pageSeason ?? 1)
         const numTag = rowIsFilm
           ? `Film ${epNum}`
           : `S${String(rowSeasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`
@@ -1775,7 +1855,15 @@ export async function extractAniworldSeason(url, options = {}) {
       }
     }
 
-    if (episodes.length === 0) return null
+    // Verweise auf andere Staffeln stehen auch auf der Seite, gehören aber nicht in diese Liste.
+    const seasonNum = asked ?? pageSeason ?? episodes[0]?.seasonNumber ?? 1
+    const isFilms = seasonNum === 0
+    const items = episodes.filter((entry) => entry.seasonNumber === seasonNum)
+
+    if (items.length === 0) {
+      noteMiss(options, isRobotPage(html) ? 'site-blocked' : 'no-episodes')
+      return null
+    }
 
     // Build complete seasons list (all regular seasons + Filme) with the
     // currently loaded season already populated and others lazy-loadable.
@@ -1785,16 +1873,16 @@ export async function extractAniworldSeason(url, options = {}) {
         : [
             {
               number: seasonNum,
-              label: isFilmPage ? 'Filme' : `Staffel ${seasonNum}`,
-              isMovies: isFilmPage,
+              label: isFilms ? 'Filme' : `Staffel ${seasonNum}`,
+              isMovies: isFilms,
               url: pageUrl.href,
             },
           ]
     if (!tabsSource.some((t) => t.number === seasonNum)) {
       tabsSource.push({
         number: seasonNum,
-        label: isFilmPage ? 'Filme' : `Staffel ${seasonNum}`,
-        isMovies: isFilmPage,
+        label: isFilms ? 'Filme' : `Staffel ${seasonNum}`,
+        isMovies: isFilms,
         url: pageUrl.href,
       })
       tabsSource.sort((a, b) => {
@@ -1809,8 +1897,8 @@ export async function extractAniworldSeason(url, options = {}) {
         ? {
             ...tab,
             loaded: true,
-            count: episodes.length,
-            items: episodes,
+            count: items.length,
+            items,
           }
         : {
             ...tab,
@@ -1822,11 +1910,11 @@ export async function extractAniworldSeason(url, options = {}) {
 
     return {
       isPlaylist: true,
-      title: isFilmPage ? `${seriesTitle} - Filme` : `${seriesTitle} - Staffel ${seasonNum}`,
+      title: isFilms ? `${seriesTitle} - Filme` : `${seriesTitle} - Staffel ${seasonNum}`,
       seriesTitle,
       seasonNumber: seasonNum,
-      count: episodes.length,
-      items: episodes,
+      count: items.length,
+      items,
       canonicalUrl: effectiveSeriesUrl,
       pageUrl: pageUrl.href,
       seasons,
@@ -1843,8 +1931,24 @@ export async function extractAniworldSeason(url, options = {}) {
       ...(seasons.some((s) => s.number === 0) ? { hasMovies: true } : {}),
     }
   } catch {
+    noteMiss(options, options.report?.last ?? 'site-error')
     return null
   }
+}
+
+/** Dasselbe für viele Einträge, aber nur wenige zugleich: Eine Serie mit 20 Staffeln fragte sonst 20 Seiten auf einmal ab. */
+export async function fewAtOnce(entries, limit, work) {
+  const results = new Array(entries.length)
+  let next = 0
+  const lane = async () => {
+    while (next < entries.length) {
+      const at = next
+      next += 1
+      results[at] = await work(entries[at])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, entries.length) }, lane))
+  return results
 }
 
 /**
@@ -1860,27 +1964,30 @@ export async function checkAniworldOnlineUpdates(rawUrl, options = {}) {
     const baseUrl = `${parsed.origin}${pathInfo.basePath}`
 
     const { res, effectiveUrl } = await fetchAniworldWithFallback(baseUrl, options)
-    if (!res.ok) return null
+    if (!res.ok) {
+      noteMiss(options, missOfStatus(res.status))
+      return null
+    }
     const html = await res.text()
+    // Die Prüfseite sähe sonst aus wie eine Serie ohne eine einzige Folge – und danach gälte alles als neu.
+    if (isRobotPage(html)) {
+      noteMiss(options, 'site-blocked')
+      return null
+    }
 
     // Follow any redirect (e.g. /anime/stream/<slug> -> /anime/<slug> or s.to -> serienstream.to)
     // so subsequent season requests and link regexes use the live canonical path.
-    let effectiveBaseUrl = baseUrl
-    let effectiveSlug = pathInfo.slug
-    const resolvedTarget = res.url || effectiveUrl
-    if (resolvedTarget) {
-      try {
-        const finalParsed = new URL(resolvedTarget)
-        const finalInfo = parseAniworldPath(finalParsed.pathname)
-        if (finalInfo) {
-          effectiveBaseUrl = `${finalParsed.origin}${finalInfo.basePath}`
-          effectiveSlug = finalInfo.slug
-        }
-      } catch {}
+    const finalParsed = new URL(res.url || effectiveUrl)
+    const finalInfo = parseAniworldPath(finalParsed.pathname)
+    if (!finalInfo) {
+      // Umgeleitet auf eine Seite, die keine Serie ist: Unter diesem Namen führt die Seite sie nicht.
+      noteMiss(options, 'not-there')
+      return null
     }
+    const effectiveBaseUrl = `${finalParsed.origin}${finalInfo.basePath}`
 
     // Into a pattern below; a dot or bracket in a slug must stay itself.
-    const slugChoices = [...new Set([effectiveSlug, pathInfo.slug])].map(escapeRegex)
+    const slugChoices = [...new Set([finalInfo.slug, pathInfo.slug])].map(escapeRegex)
     const slugPattern = slugChoices.length > 1 ? `(?:${slugChoices.join('|')})` : slugChoices[0]
 
     const rich = extractAniworldRichMetadata(html, effectiveBaseUrl, slugPattern)
@@ -1906,86 +2013,70 @@ export async function checkAniworldOnlineUpdates(rawUrl, options = {}) {
 
     const maxSeason = seasonNums.length > 0 ? Math.max(...seasonNums) : hasMovies ? 0 : 1
 
-    const countForHtml = (pageHtml, sNum, isFilm) => {
-      const matches = isFilm
-        ? [
-            ...pageHtml.matchAll(
-              new RegExp(`/(?:anime|serie)(?:/stream)?/${slugPattern}/(?:filme/film|staffel-0/episode)-(\\d+)`, 'gi'),
-            ),
-            ...pageHtml.matchAll(/itemprop=['"]episodeNumber['"]\s+content=['"](\d+)['"]/gi),
-            ...pageHtml.matchAll(/<th\b[^>]*class=['"][^'"]*\bepisode-number-cell\b[^'"]*['"][^>]*>\s*(\d+)\s*<\/th>/gi),
-          ]
-        : [
-            ...pageHtml.matchAll(
-              new RegExp(`/(?:anime|serie)(?:/stream)?/${slugPattern}/staffel-${sNum}/episode-(\\d+)`, 'gi'),
-            ),
-            ...pageHtml.matchAll(/itemprop=['"]episodeNumber['"]\s+content=['"](\d+)['"]/gi),
-            ...pageHtml.matchAll(/<th\b[^>]*class=['"][^'"]*\bepisode-number-cell\b[^'"]*['"][^>]*>\s*(\d+)\s*<\/th>/gi),
-          ]
+    /** Die höchste Folge einer Staffel (0 = Filme). Zeilen ohne Link zählen nur auf der Seite, die diese Staffel zeigt. */
+    const countForHtml = (pageHtml, number, { linksOnly = false } = {}) => {
+      const own = number === 0 ? '(?:filme/film|staffel-0/episode)' : `staffel-${number}/episode`
+      const matches = [
+        ...pageHtml.matchAll(new RegExp(`/(?:anime|serie)(?:/stream)?/${slugPattern}/${own}-(\\d+)`, 'gi')),
+        ...(linksOnly
+          ? []
+          : [
+              ...pageHtml.matchAll(/itemprop=['"]episodeNumber['"]\s+content=['"](\d+)['"]/gi),
+              ...pageHtml.matchAll(/<th\b[^>]*class=['"][^'"]*\bepisode-number-cell\b[^'"]*['"][^>]*>\s*(\d+)\s*<\/th>/gi),
+            ]),
+      ]
       const nums = matches.map((m) => Number(m[1])).filter((n) => Number.isFinite(n) && n > 0)
       return nums.length > 0 ? Math.max(...nums) : null
     }
 
-    let seasonHtml = html
-    if (maxSeason > 1) {
-      try {
-        const { res: seasonRes } = await fetchAniworldWithFallback(`${effectiveBaseUrl}/staffel-${maxSeason}`, options)
-        if (seasonRes.ok) seasonHtml = await seasonRes.text()
-      } catch {}
-    } else if (maxSeason === 0 && hasMovies) {
-      try {
-        const primaryMoviesUrl = hasStaffel0 ? `${effectiveBaseUrl}/staffel-0` : `${effectiveBaseUrl}/filme`
-        let { res: fRes } = await fetchAniworldWithFallback(primaryMoviesUrl, options)
-        if (!fRes.ok && !hasStaffel0) {
-          ;({ res: fRes } = await fetchAniworldWithFallback(`${effectiveBaseUrl}/staffel-0`, options))
+    /**
+     * Wie viele Folgen eine Staffel hat, von ihrer eigenen Seite. `reason` sagt, warum das nicht zu lesen war; bei
+     * `not-there` führt die Seite sie nur dem Namen nach. Früher zählten dann die Zeilen der ersten Staffel für die
+     * neueste mit: Es wurden Folgen eingereiht, die es nicht gibt.
+     */
+    const readSeason = async (number) => {
+      const paths = number > 0 ? [`staffel-${number}`] : hasStaffel0 ? ['staffel-0', 'filme'] : ['filme', 'staffel-0']
+      const reasons = []
+      for (const path of paths) {
+        try {
+          const answer = await fetchAniworldWithFallback(`${effectiveBaseUrl}/${path}`, options)
+          if (!answer.res.ok || placeOfAnswer(answer).season !== number) {
+            reasons.push(missOfAnswer(answer))
+            continue
+          }
+          const pageHtml = await answer.res.text()
+          if (!isRobotPage(pageHtml)) return { episodes: countForHtml(pageHtml, number) }
+          reasons.push('site-blocked')
+        } catch {
+          reasons.push('unreachable')
         }
-        if (fRes.ok) seasonHtml = await fRes.text()
-      } catch {}
+      }
+      return { episodes: number === 0 ? countForHtml(html, 0, { linksOnly: true }) : null, reason: missOfAll(reasons) }
     }
 
-    const maxEpisodeCount = countForHtml(seasonHtml, maxSeason, maxSeason === 0)
-    const maxEpisode = maxEpisodeCount ?? 0
+    // Die erste Staffel steht auf der Seite der Serie; nur wo dort keine Folge zu sehen ist, wird ihre eigene gelesen.
+    const readFirst = async () => {
+      const episodes = countForHtml(html, 1)
+      return episodes === null ? readSeason(1) : { episodes }
+    }
+
+    const newest = maxSeason === 1 ? await readFirst() : await readSeason(maxSeason)
+    if (newest.episodes === null && newest.reason && newest.reason !== 'not-there') {
+      noteMiss(options, newest.reason)
+      return null
+    }
+    const maxEpisode = newest.episodes ?? 0
 
     let seasons = undefined
     if (options.fullMetadata) {
-      const uniqueSeasons = [...new Set(seasonNums.length > 0 ? seasonNums : hasMovies ? [] : [1])].sort((a, b) => a - b)
-
-      const seasonEntries = await Promise.all(
-        uniqueSeasons.map(async (sNum) => {
-          if (sNum === 1) {
-            return { number: 1, episodes: countForHtml(html, 1, false) }
-          }
-          if (sNum === maxSeason && seasonHtml !== html) {
-            return { number: maxSeason, episodes: maxEpisodeCount }
-          }
-          try {
-            const { res: sRes } = await fetchAniworldWithFallback(`${effectiveBaseUrl}/staffel-${sNum}`, options)
-            if (sRes.ok) {
-              const sHtml = await sRes.text()
-              return { number: sNum, episodes: countForHtml(sHtml, sNum, false) }
-            }
-          } catch {}
-          return { number: sNum, episodes: null }
-        }),
-      )
-      if (hasMovies) {
-        if (maxSeason === 0 && seasonHtml !== html) {
-          seasonEntries.push({ number: 0, episodes: maxEpisodeCount })
-        } else {
-          try {
-            const primaryMoviesUrl = hasStaffel0 ? `${effectiveBaseUrl}/staffel-0` : `${effectiveBaseUrl}/filme`
-            let { res: fRes } = await fetchAniworldWithFallback(primaryMoviesUrl, options)
-            if (!fRes.ok && !hasStaffel0) {
-              ;({ res: fRes } = await fetchAniworldWithFallback(`${effectiveBaseUrl}/staffel-0`, options))
-            }
-            if (fRes.ok) {
-              const fHtml = await fRes.text()
-              seasonEntries.push({ number: 0, episodes: countForHtml(fHtml, 0, true) })
-            }
-          } catch {}
-        }
-      }
-      seasons = seasonEntries
+      const numbers = [...new Set(seasonNums.length > 0 ? seasonNums : hasMovies ? [] : [1])].sort((a, b) => a - b)
+      if (hasMovies) numbers.push(0)
+      seasons = await fewAtOnce(numbers, 4, async (number) => {
+        if (number === maxSeason) return { number, episodes: newest.episodes }
+        return { number, episodes: (await (number === 1 ? readFirst() : readSeason(number))).episodes }
+      })
+      // Ein Reiter „Filme“, hinter dem keine stehen.
+      seasons = seasons.filter((entry) => entry.number !== 0 || entry.episodes !== null)
     }
 
     return {
@@ -2008,6 +2099,7 @@ export async function checkAniworldOnlineUpdates(rawUrl, options = {}) {
       checkedAt: Date.now(),
     }
   } catch {
+    noteMiss(options, options.report?.last ?? 'site-error')
     return null
   }
 }
@@ -2039,26 +2131,31 @@ export async function extractAniworld(url, options = {}) {
     return extractAniworldSeason(url, options)
   }
   try {
-    let { res, effectiveUrl } = await fetchAniworldWithFallback(url, options)
-    // Legacy /filme/film-N URLs 404 on the new AniWorld site; movies moved to /staffel-0/episode-N
-    if (!res.ok) {
-      const filmNumMatch = effectiveUrl.match(/\/filme\/film-(\d+)/i)
-      if (filmNumMatch) {
-        const parsedIn = new URL(effectiveUrl)
-        const pathInfo = parseAniworldPath(parsedIn.pathname)
-        if (pathInfo) {
-          const retry = await fetchAniworldWithFallback(
-            `${parsedIn.origin}${pathInfo.canonicalBasePath}/staffel-0/episode-${filmNumMatch[1]}`,
-            options,
-          )
-          if (retry.res.ok) {
-            res = retry.res
-            effectiveUrl = retry.effectiveUrl
-          }
-        }
-      }
+    const asked = placeOfPath(new URL(url).pathname)
+    // Nur die Seite der verlangten Folge zählt. Früher wurde nach einer Weiterleitung auf die Serie die erste Folge dort
+    // genommen: Ein Film, den es nicht gab, kam als Staffel 1 Folge 1 auf die Festplatte.
+    const landed = (answer) => {
+      if (!answer.res.ok) return false
+      if (asked.episode === null) return true
+      const there = placeOfAnswer(answer)
+      return there.season === asked.season && there.episode === asked.episode
     }
-    if (!res.ok) return null
+    let answer = await fetchAniworldWithFallback(url, options)
+    const misses = landed(answer) ? [] : [missOfAnswer(answer)]
+    // Ein Film hat zwei Adressen: /filme/film-N auf der alten Seite, /staffel-0/episode-N auf der neuen.
+    if (misses.length > 0 && asked.season === 0 && asked.episode !== null) {
+      const { origin } = new URL(answer.effectiveUrl)
+      const { canonicalBasePath } = parseAniworldPath(new URL(url).pathname)
+      const other = /\/filme\/film-/i.test(url) ? `staffel-0/episode-${asked.episode}` : `filme/film-${asked.episode}`
+      const retry = await fetchAniworldWithFallback(`${origin}${canonicalBasePath}/${other}`, options)
+      if (landed(retry)) answer = retry
+      else misses.push(missOfAnswer(retry))
+    }
+    if (!landed(answer)) {
+      noteMiss(options, missOfAll(misses))
+      return null
+    }
+    const { res, effectiveUrl } = answer
     const pageCookies = extractCookieHeader(res)
     const html = await res.text()
 
@@ -2086,18 +2183,23 @@ export async function extractAniworld(url, options = {}) {
     const hosterEntries = extractAniworldHosters(html, baseOrigin)
 
     if (hosterEntries.length === 0) {
+      if (isRobotPage(html)) {
+        noteMiss(options, 'site-blocked')
+        return null
+      }
       // If it's a season or series page with episode links, return episode discovery
       const episodeLinkMatches = [
         ...html.matchAll(
           /(?:href=|window\.location(?:\.href)?\s*=\s*)['"](\/(?:anime|serie)(?:\/stream)?\/[^/'"\s]+\/(?:staffel-\d+\/episode-\d+|filme\/film-\d+))['"]/gi,
         ),
       ]
-      if (episodeLinkMatches.length > 0) {
+      if (asked.episode === null && episodeLinkMatches.length > 0) {
         const firstEp = `${baseOrigin}${episodeLinkMatches[0][1]}`
         if (firstEp !== pageUrl.href) {
           return extractAniworld(firstEp, options)
         }
       }
+      noteMiss(options, 'no-hosters')
       return null
     }
 
@@ -2176,7 +2278,8 @@ export async function extractAniworld(url, options = {}) {
     const resolvedStreams = []
     const fallbackEmbeds = []
     const seenCombos = new Set()
-    const failedHosters = new Set()
+    /** Hoster ohne Stream und warum. „Gibt es nicht mehr“ gilt erst, wenn das für jede Fassung bei ihm stimmt. */
+    const failedHosters = new Map()
     const BATCH_SIZE = 4
 
     for (let i = 0; i < sortedEntries.length && resolvedStreams.length < maxMirrors; i += BATCH_SIZE) {
@@ -2185,18 +2288,19 @@ export async function extractAniworld(url, options = {}) {
         .filter((entry) => !seenCombos.has(`${entry.hosterName.toLowerCase()}-${entry.langKey}`))
       const batchResults = await Promise.all(
         batch.map(async (entry) => {
+          // Jeder mit eigenem Zettel: Die vier laufen gleichzeitig.
+          const report = {}
+          let embedUrl = null
+          let direct = null
           try {
-            const embedUrl = await resolveAniworldRedirect(entry.redirectUrl, pageUrl.href, redirectOptions)
-            if (!embedUrl) return { entry, embedUrl: null, direct: null }
-            const direct = await extractDirectHoster(embedUrl, { ...options, hosterHint: entry.hosterName })
-            return { entry, embedUrl, direct }
-          } catch {
-            return { entry, embedUrl: null, direct: null }
-          }
+            embedUrl = await resolveAniworldRedirect(entry.redirectUrl, pageUrl.href, { ...redirectOptions, report })
+            if (embedUrl) direct = await extractDirectHoster(embedUrl, { ...options, report, hosterHint: entry.hosterName })
+          } catch {}
+          return { entry, embedUrl, direct, why: report.reason ?? report.last ?? 'no-stream' }
         }),
       )
 
-      for (const { entry, embedUrl, direct } of batchResults) {
+      for (const { entry, embedUrl, direct, why } of batchResults) {
         if (direct && direct.url) {
           const providerName =
             entry.hosterName.toLowerCase() === 'provider' && direct.hoster ? direct.hoster : entry.hosterName
@@ -2217,7 +2321,7 @@ export async function extractAniworld(url, options = {}) {
           })
           if (resolvedStreams.length >= maxMirrors) break
         } else {
-          failedHosters.add(entry.hosterName)
+          if ((failedHosters.get(entry.hosterName) ?? 'not-there') === 'not-there') failedHosters.set(entry.hosterName, why)
           if (embedUrl && !fallbackEmbeds.some((f) => f.embedUrl === embedUrl)) {
             fallbackEmbeds.push({
               provider: entry.hosterName,
@@ -2225,6 +2329,7 @@ export async function extractAniworld(url, options = {}) {
               langKey: entry.langKey,
               embedUrl,
               referer: pageUrl.href,
+              reason: why,
             })
           }
         }
@@ -2235,7 +2340,8 @@ export async function extractAniworld(url, options = {}) {
       if (options.reportBlocked) {
         return {
           blocked: true,
-          blockedHosters: [...failedHosters],
+          blockedHosters: [...failedHosters.keys()],
+          hosterReasons: Object.fromEntries(failedHosters),
           ...(fallbackEmbeds.length > 0 ? { fallbackEmbeds } : {}),
           canonicalUrl: pageUrl.href,
           canonicalSeriesUrl,
@@ -2276,6 +2382,7 @@ export async function extractAniworld(url, options = {}) {
       allEntries: hosterEntries,
     }
   } catch {
+    noteMiss(options, options.report?.last ?? 'site-error')
     return null
   }
 }
@@ -2480,10 +2587,12 @@ export async function extractPodcast(rawUrl, options = {}) {
     }
   }
 
-  const feedRes = await boundedFetch(feedUrl, { ...options, headers: { 'User-Agent': DEFAULT_USER_AGENT } })
-  if (!feedRes.ok) return null
-  const xml = await feedRes.text()
-  return parsePodcastFeed(xml, feedUrl)
+  try {
+    const feedRes = await fetchHtml(feedUrl, { ...options, headers: { Accept: '*/*' } })
+    return feedRes.ok ? parsePodcastFeed(await feedRes.text(), feedUrl) : null
+  } catch {
+    return null
+  }
 }
 
 export async function extractBilibili(rawUrl, options = {}) {

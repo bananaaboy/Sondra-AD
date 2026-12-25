@@ -294,7 +294,7 @@ export function createStore(dataDir) {
       try {
         writeAtomic(logsFile, logs.length > 0 ? logs.map((l) => JSON.stringify(l)).join('\n') + '\n' : '')
       } catch {}
-      events.emit('change', { type: 'logs-updated' })
+      events.emit('change', { type: 'logs-updated', id: target })
       return true
     }
     return false
@@ -306,11 +306,35 @@ export function createStore(dataDir) {
     events.emit('change', { type: 'logs-cleared' })
   }
 
+  let batches = 0
+  let batchChanged = false
+  /** Zählt die Änderungen der Warteschlange. Beginnt mit der Uhrzeit, damit es nach einem Neustart weiter aufwärts geht. */
+  let queueRev = Date.now()
+
   const setQueue = (nextQueue, immediate = false) => {
     queue = nextQueue
+    if (batches > 0) {
+      batchChanged = true
+      return
+    }
     if (immediate) flushQueue()
     else scheduleSaveQueue()
-    events.emit('queue', queue)
+    queueRev += 1
+    events.emit('queue', queue, queueRev)
+  }
+
+  /** Viele Änderungen an der Warteschlange auf einmal: ein Schreibvorgang und eine Meldung für alle. */
+  const batchQueue = (work) => {
+    batches += 1
+    try {
+      return work()
+    } finally {
+      batches -= 1
+      if (batches === 0 && batchChanged) {
+        batchChanged = false
+        setQueue(queue, true)
+      }
+    }
   }
 
   const patchQueueItem = (id, patch, immediate = false) => {
@@ -320,9 +344,14 @@ export function createStore(dataDir) {
       updated = { ...item, ...patch, updatedAt: Date.now() }
       return updated
     })
+    if (batches > 0) {
+      batchChanged = true
+      return updated
+    }
     if (immediate) flushQueue()
     else scheduleSaveQueue()
-    if (updated) events.emit('job', updated)
+    queueRev += 1
+    if (updated) events.emit('job', updated, queueRev)
     if (updated && patch.status === 'completed') noteDownload(updated)
     return updated
   }
@@ -443,11 +472,13 @@ export function createStore(dataDir) {
   }
 
   /** Folgen, deren Download von Hand abgebrochen wurde: Die Automatik reiht sie nicht wieder ein. */
-  const skipEpisode = (seriesId, season, episode, on = true) => {
-    const key = episodeKey(seriesId, season, episode)
-    if (Boolean(episodeIndex.skipped[key]) === on) return
-    if (on) episodeIndex.skipped[key] = Date.now()
-    else delete episodeIndex.skipped[key]
+  const skipEpisodes = (episodes, on = true) => {
+    const keys = episodes.map(({ seriesId, season, episode }) => episodeKey(seriesId, season, episode)).filter((key) => Boolean(episodeIndex.skipped[key]) !== on)
+    if (keys.length === 0) return
+    for (const key of keys) {
+      if (on) episodeIndex.skipped[key] = Date.now()
+      else delete episodeIndex.skipped[key]
+    }
     saveEpisodeIndex()
   }
 
@@ -468,7 +499,10 @@ export function createStore(dataDir) {
     getConfig: () => ({ ...config }),
     saveConfig,
     getQueue: () => queue.map((item) => ({ ...item })),
+    /** Die Warteschlange für eine Antwort, samt ihrem Stand: Die Oberfläche erkennt daran, ob sie schon weiter ist. */
+    queueNow: () => ({ queue, queueRev }),
     setQueue,
+    batchQueue,
     patchQueueItem,
     flushQueue,
     getMerkItems: () => merkItems.map((item) => ({ ...item })),
@@ -495,7 +529,7 @@ export function createStore(dataDir) {
     unmarkEpisode,
     removeDownloadHistoryEntry,
     clearDownloadHistory,
-    skipEpisode,
+    skipEpisodes,
     clearSkipped,
     isSkipped: (seriesId, season, episode) => Boolean(episodeIndex.skipped[episodeKey(seriesId, season, episode)]),
     hasEpisode,

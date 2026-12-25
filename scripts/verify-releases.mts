@@ -197,7 +197,7 @@ export async function verifyReleases(workDir: string) {
 
     // Alle Hoster verlangen eine Prüfung von Hand: klarer Grund, später von selbst weiter, kein Fehlversuch.
     await until('Grund steht da', () => jobOf(3)?.status === 'retrying')
-    assert.match(String(jobOf(3)?.error), /Filemoon.*Sicherheitsprüfung/)
+    assert.match(String(jobOf(3)?.error), /Filemoon weist automatische Abrufe ab/)
     assert.equal(jobOf(3)?.attempts ?? 0, 0)
     assert.ok(Number(jobOf(3)?.nextRetryAt) > Date.now() + 25 * MINUTE)
     site.state.guarded = false

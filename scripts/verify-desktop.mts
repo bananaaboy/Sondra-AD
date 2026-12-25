@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
-import { createLeaving, tellAboutUpdate, workOf } from '../desktop/background.mjs'
+import { createLeaving, tellAboutUpdate, WORK_EVENTS, workOf } from '../desktop/background.mjs'
 import { renewShortcuts, shortcutFolders } from '../desktop/shortcuts.mjs'
 import { setupUpdates } from '../desktop/updater.mjs'
 import { createWindowMemory, placeWindow } from '../desktop/window.mjs'
@@ -376,10 +376,15 @@ async function verifyStop(dir: string) {
     assert.deepEqual([kept.status, kept.progress, kept.error ?? null], ['queued', 0, null])
     engine = await start()
     engine.scheduler.stop()
+    // Die Zeile neben der Uhr und der Balken in der Taskleiste gehen jeden Schritt mit, auch den letzten.
+    const lines = new Set<string>()
+    let line = ''
+    for (const event of WORK_EVENTS) engine.store.events.on(event, () => lines.add((line = workOf(engine.store.getQueue(), []).line)))
     void engine.worker.pumpQueue()
     await until('lädt nach dem Neustart weiter', () => open.size > 0)
     finishAll()
     await until('fertig', () => status() === 'completed completed')
+    assert.deepEqual([[...lines][0], line], ['Lädt: Film S01E02 · 0 %', 'Bereit'])
   } finally {
     await engine.close()
     server.closeAllConnections()
