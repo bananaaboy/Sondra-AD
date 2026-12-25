@@ -1,6 +1,6 @@
 /**
- * Was sich das Fenster von einem Mal zum nächsten merkt: Größe und Platz, und ob der Hinweis zum Weiterlaufen neben der
- * Uhr schon kam. Es steht in einer eigenen Datei, weil es zu diesem Bildschirm gehört und nicht zu den Einstellungen.
+ * Was sich das Fenster von einem Mal zum nächsten merkt: Größe und Platz, und ob die Hinweise zum Weiterlaufen neben der
+ * Uhr und zu einer neuen Fassung schon kamen. Es steht in einer eigenen Datei, weil es zu diesem Bildschirm gehört und nicht zu den Einstellungen.
  */
 import fs from 'node:fs'
 

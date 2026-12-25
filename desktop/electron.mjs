@@ -19,7 +19,7 @@ import {
 } from 'electron'
 import electronUpdater from 'electron-updater'
 import { createEngineServer } from '../engine/httpServer.mjs'
-import { createLeaving, workOf } from './background.mjs'
+import { createLeaving, tellAboutUpdate, workOf } from './background.mjs'
 import { renewShortcuts, shortcutFolders } from './shortcuts.mjs'
 import { buildTrayIconPng } from './trayIcon.mjs'
 import { setupUpdates } from './updater.mjs'
@@ -141,10 +141,14 @@ function showMainWindow() {
   mainWindow.focus()
 }
 
+/** Ohne Verweis räumt der Speicher eine Meldung weg, und ein Klick darauf täte nichts mehr. */
+let notices = []
+
 function notify(title, body) {
   try {
     if (!Notification.isSupported()) return
     const n = new Notification({ title, body })
+    notices = [...notices.slice(-4), n]
     n.on('click', () => showMainWindow())
     n.show()
   } catch {}
@@ -457,7 +461,11 @@ async function boot() {
     // Vor dem Setup, nicht erst beim Beenden: Es wartet nur einen Augenblick, dann schließt es Sondra AD selbst.
     endWork: (when) => (when === 'later' ? engine.worker.finishActive() : engine.worker.stop()),
     goOn: () => engine.worker.resume(),
-    onState: scheduleTrayRebuild,
+    onState: (state) => {
+      scheduleTrayRebuild()
+      const watching = mainWindow?.isVisible() && !mainWindow.isMinimized()
+      if (!watching && engine.store.getConfig().desktopNotifications) tellAboutUpdate(state, memory, notify)
+    },
   })
 
   setupTray()

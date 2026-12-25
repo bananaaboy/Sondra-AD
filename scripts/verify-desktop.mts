@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
-import { createLeaving, workOf } from '../desktop/background.mjs'
+import { createLeaving, tellAboutUpdate, workOf } from '../desktop/background.mjs'
 import { renewShortcuts, shortcutFolders } from '../desktop/shortcuts.mjs'
 import { setupUpdates } from '../desktop/updater.mjs'
 import { createWindowMemory, placeWindow } from '../desktop/window.mjs'
@@ -150,6 +150,24 @@ function verifyWork() {
   assert.equal(line(job('a', 'Frieren', 20), job('b', 'Geheim', 54), job('a', 'Frieren', 0, 'queued')), 'Lädt 2 Folgen · 37 %')
   assert.equal(line(job('a', 'Frieren', 0, 'queued')), 'Eine Folge wartet')
   assert.equal(line(job('a', 'Frieren', 0, 'queued'), job('a', 'Frieren', 0, 'queued')), '2 Folgen warten')
+}
+
+/** Läuft Sondra AD nur neben der Uhr, meldet sich eine neue Fassung – aber jede nur einmal, auch nach einem Neustart. */
+function verifyUpdateNews(dir: string) {
+  const file = path.join(dir, 'neue-fassung.json')
+  const told: string[] = []
+  const say = (state: { status: string; next?: string }) =>
+    tellAboutUpdate(state as never, createWindowMemory(file), (title: string, body: string) => told.push(`${title}: ${body}`))
+  for (const status of ['checking', 'current', 'downloading', 'error']) say({ status, next: '1.2.0' })
+  say({ status: 'ready' })
+  assert.deepEqual(told, [])
+  say({ status: 'ready', next: '1.2.0' })
+  say({ status: 'ready', next: '1.2.0' })
+  say({ status: 'available', next: '1.2.1' })
+  assert.deepEqual(told, [
+    'Sondra AD 1.2.0 ist da: Klicken Sie hier, um die neue Version zu installieren.',
+    'Sondra AD 1.2.1 ist da: Klicken Sie hier, um die neue Version herunterzuladen.',
+  ])
 }
 
 async function verifyLeaving() {
@@ -376,6 +394,7 @@ export async function verifyDesktop(workDir: string) {
   await verifyShortcuts(dir)
   verifyWindow(dir)
   verifyWork()
+  verifyUpdateNews(dir)
   await verifyLeaving()
   await verifyUpdates()
   await verifyKill()

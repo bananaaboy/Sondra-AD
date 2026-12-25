@@ -30,6 +30,13 @@ export function workOf(queue, items, enabled = true) {
   return { loading: jobs.length, waiting, percent, line }
 }
 
+/** Wer das Fenster nie öffnet, bliebe sonst ewig auf der alten Fassung: Eine neue meldet sich, je Fassung einmal. */
+export function tellAboutUpdate({ status, next }, memory, notify) {
+  if (!next || (status !== 'ready' && status !== 'available') || memory.get().toldAboutUpdate === next) return
+  memory.save({ toldAboutUpdate: next })
+  notify(`Sondra AD ${next} ist da`, `Klicken Sie hier, um die neue Version ${status === 'ready' ? 'zu installieren' : 'herunterzuladen'}.`)
+}
+
 /**
  * @param {object} parts
  * @param {() => ReturnType<typeof workOf>} parts.work
