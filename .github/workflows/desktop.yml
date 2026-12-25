@@ -165,15 +165,27 @@ jobs:
           $links = New-Object -ComObject WScript.Shell
           $explorer = New-Object -ComObject Shell.Application
 
+          # Ein Bild vom Desktop, und wie viele Punkte darauf das Grün des Logos haben und wie viele das Bernstein des neuen.
           function Save-Desktop($name) {
+            $seen = @{ green = 0; amber = 0 }
             try {
-              $explorer.MinimizeAll()
+              $null = $explorer.MinimizeAll()
               Start-Sleep -Seconds 4
               $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
               $shot = New-Object System.Drawing.Bitmap $area.Width, $area.Height
               [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
               $shot.Save((Join-Path $PWD "ui-shots\$name.png"))
+              $data = $shot.LockBits($area, 'ReadOnly', 'Format32bppArgb')
+              $bytes = [byte[]]::new($data.Stride * $data.Height)
+              [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+              $shot.UnlockBits($data)
+              for ($i = 0; $i -lt $bytes.Length; $i += 4) {
+                if ($bytes[$i] -eq 28 -and $bytes[$i + 1] -eq 62 -and $bytes[$i + 2] -eq 15) { $seen.green++ }
+                elseif ($bytes[$i] -eq 60 -and $bytes[$i + 1] -eq 161 -and $bytes[$i + 2] -eq 240) { $seen.amber++ }
+              }
+              Write-Host "${name}: $($area.Width) x $($area.Height), $($seen.green) Punkte Gruen, $($seen.amber) Punkte Bernstein"
             } catch { Write-Host "Kein Bild vom Desktop: $_" }
+            return $seen
           }
           function Assert-Logo($files) {
             foreach ($file in $files) {
@@ -197,7 +209,7 @@ jobs:
             New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
             Copy-Item $everyone[0] $file
           }
-          Save-Desktop '08-desktop-1.0.7'
+          $before = Save-Desktop '08-desktop-1.0.7'
 
           $setup = Get-ChildItem release -Filter 'Sondra-AD-Setup-*.exe' | Select-Object -First 1
           Start-Process $setup.FullName -ArgumentList '--updated', '/S' -Wait
@@ -212,7 +224,8 @@ jobs:
           $seen = Get-Content $report -Raw | ConvertFrom-Json
           Write-Host "Von Sondra AD umgestellt: $($seen.shortcuts.renewed)"
           Assert-Logo ($everyone + $own)
-          Save-Desktop '09-desktop-nach-dem-update'
+          $after = Save-Desktop '09-desktop-nach-dem-update'
+          if ($before.green -gt 500 -and $after.amber -lt 100) { throw 'Auf dem Desktop ist noch das alte Logo zu sehen.' }
           Remove-Item $own
 
       - name: Build, install and start the Store package (MSIX)
