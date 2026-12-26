@@ -149,6 +149,7 @@ export function pageHeaders(scripts = []) {
   }
 }
 
+/** Die Prüfsummen der Skripte in der Seite. Der Browser rechnet immer mit `\n`, unter Windows gebaut steht in der Datei `\r\n`. */
 export function inlineScripts(html) {
-  return [...String(html).matchAll(/<script>([\s\S]*?)<\/script>/g)].map(([, code]) => `sha256-${crypto.createHash('sha256').update(code).digest('base64')}`)
+  return [...String(html).replace(/\r\n?/g, '\n').matchAll(/<script>([\s\S]*?)<\/script>/g)].map(([, code]) => `sha256-${crypto.createHash('sha256').update(code).digest('base64')}`)
 }

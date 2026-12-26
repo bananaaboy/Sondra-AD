@@ -313,7 +313,9 @@ exit 1
 
 /** Die Website auf Vercel lässt genau das eine Skript zu, das in `index.html` steht. */
 function verifyWebsite() {
-  const [hash] = inlineScripts(fs.readFileSync('index.html', 'utf8'))
+  const html = fs.readFileSync('index.html', 'utf8')
+  const [hash] = inlineScripts(html)
+  assert.deepEqual(inlineScripts(html.replace(/\r?\n/g, '\r\n')), [hash], 'Windows-Zeilenenden ändern die Prüfsumme nicht')
   const [{ headers }] = JSON.parse(fs.readFileSync('vercel.json', 'utf8')).headers
   assert.ok(headers.find((entry: { key: string }) => entry.key === 'Content-Security-Policy').value.includes(`'${hash}'`), `vercel.json braucht ${hash}`)
 }
