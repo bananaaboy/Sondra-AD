@@ -1,6 +1,21 @@
 {
   "versions": [
     {
+      "version": "1.1.4",
+      "date": "2026-12-26",
+      "items": [
+        "Downloads laufen wieder: Seit 1.1.2 gab Sondra AD bei VOE und Filemoon schon auf, wenn deren Seite einen Schutzdienst nur erwähnte, auch wenn das Video offen dalag. Jetzt liest es zuerst das Video, ebenso bei Vidmoly, Streamtape, Vidoza und Doodstream. Verlangt eine Seite wirklich eine Prüfung, steht das weiterhin da.",
+        "Fehlt die Sprache, kommt die nächste: Bisher wartete Sondra AD ab Werk ohne Ende auf die gewünschte Sprache. Jetzt lädt gleich die nächste aus Ihrer Reihenfolge, auch wenn nur die Datei in der gewünschten Sprache weg ist. Was deshalb noch wartet, geht nach dem Update von selbst los.",
+        "Warten auf Wunsch: Unter Einstellungen → Downloads lässt es sich wieder einschalten, auf Wunsch nur für ein paar Tage. Wartet eine Folge, lädt „Andere Sprache laden“ in der Warteschlange sie sofort. „Auf Wunschsprache warten“ ist nach dem Update einmal bei allen aus.",
+        "Regeln für mehrere Serien: In der Merkliste kreuzen Sie unter „Mehrere anpassen“ beliebig viele Serien an und ändern Sprache, Qualität, Auto-Download, Umfang, Vorrat und Speicherbudget auf einmal. Was Sie nicht anfassen, bleibt bei jeder Serie, wie es ist.",
+        "MP4 ohne FFmpeg: Auf Rechnern ohne FFmpeg blieben viele Folgen als .ts-Datei liegen, die Google Drive und Browser meist nicht abspielen. Sondra AD packt sie jetzt selbst in ein normales MP4, ohne Verlust. Folgen mit getrennter Tonspur laden ebenfalls, und „Nur Ton“ ergibt auch dort eine Tondatei.",
+        "YouTube und andere Seiten ohne FFmpeg: Liegt die gute Auflösung nur mit getrenntem Ton vor, lädt Sondra AD beides und fügt es zusammen. Bisher blieb es oft bei einer niedrigen Auflösung.",
+        "Verlauf leeren vergisst nichts mehr: Bisher galt danach keine Folge mehr als geladen, und Sondra AD lud alles Ungesehene noch einmal. Jetzt verschwinden nur die Zeilen, auch beim Entfernen einer einzelnen.",
+        "Neue Regeln laden nichts ungefragt: Änderten Sie die Regeln einer Serie, die nicht überwacht wird, kamen ihre Folgen trotzdem in die Warteschlange. Das passiert nicht mehr.",
+        "Selbst Ausgesuchtes lädt immer: Das Speicherbudget einer Serie bremst nur noch, was von selbst kommt. Folgen, die Sie selbst einreihen, blieben sonst ohne ein Wort liegen."
+      ]
+    },
+    {
       "version": "1.1.3",
       "date": "2026-12-26",
       "items": [

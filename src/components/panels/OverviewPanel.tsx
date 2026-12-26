@@ -93,7 +93,7 @@ export function OverviewPanel() {
     }
 
     for (const [key, rec] of Object.entries(episodeIndex.downloaded || {})) {
-      if (seenKeys.has(key)) continue
+      if (rec.hidden || seenKeys.has(key)) continue
       const sTitle = titleById.get(rec.seriesId) || rec.fileName?.replace(/\s*-\s*S\d+E\d+.*$/i, '') || 'Serie'
       rows.push({
         id: `idx-${key}`,
@@ -327,7 +327,7 @@ export function OverviewPanel() {
         </Block>
 
         {recentDownloads.length > 0 ? (
-          <Block title="Download-Verlauf" links={[{ label: 'Verlauf leeren', onClick: () => void clearDownloadHistory(true) }]}>
+          <Block title="Download-Verlauf" links={[{ label: 'Verlauf leeren', onClick: () => void clearDownloadHistory() }]}>
             <ul className="flex flex-col">
               {recentDownloads.slice(0, 5).map((item) => (
                 <li key={item.id} className="flex items-baseline gap-[10px] border-t border-line py-[8px] first:border-t-0">
@@ -340,7 +340,7 @@ export function OverviewPanel() {
                     onClick={() => void removeHistoryEntry({ key: item.key, jobId: item.jobId })}
                     className="press shrink-0 text-micro text-muted hover:text-ink"
                   >
-                    Löschen
+                    Entfernen
                   </button>
                 </li>
               ))}

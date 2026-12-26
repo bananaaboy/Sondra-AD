@@ -6,7 +6,7 @@ import { isLocked, normalizeMerkItem, readSharedMerkliste, sharedSqliteBytes } f
 
 const MAX_LOGS = 3000
 /** Seit 1.1.1 kennt die Merkliste auch „Laufend“, „Hiatus“ und „Angekündigt“ (Fassung 2 der Einstellungen). */
-const CONFIG_VERSION = 2
+const CONFIG_VERSION = 3
 
 export function defaultConfig(dataDir) {
   const downloadsBase = path.join(os.homedir(), 'Downloads')
@@ -30,7 +30,7 @@ export function defaultConfig(dataDir) {
     language: 'auto',
     languagePriority: ['ger_dub', 'ger_sub', 'eng_sub'],
     autoUpgradeLanguage: false,
-    waitForPreferredLanguage: true,
+    waitForPreferredLanguage: false,
     languageWaitFallbackHours: 0,
     mode: 'video',
     videoPref: 'best',
@@ -107,15 +107,18 @@ export function defaultConfig(dataDir) {
 }
 
 /**
- * Wer bisher „Am Schauen“ überwachte, bekam auch laufende, pausierende und angekündigte Serien
- * geladen, denn die Merkliste kannte dafür nur diesen einen Status. Das soll so bleiben.
+ * 2: Wer bisher „Am Schauen“ überwachte, bekam auch laufende, pausierende und angekündigte Serien
+ *    geladen, denn die Merkliste kannte dafür nur diesen einen Status. Das soll so bleiben.
+ * 3: „Auf Wunschsprache warten“ war ab Werk an, und zwar ohne Ende: Gab es eine Folge nur in einer anderen Sprache,
+ *    lud sie nie. Jetzt kommt die nächste aus der eigenen Reihenfolge; wer warten will, schaltet es ein.
  */
 function upgradeConfig(saved) {
   if (saved.configVersion >= CONFIG_VERSION) return saved
-  const statuses = Array.isArray(saved.watchStatuses) ? saved.watchStatuses : null
+  const statuses = !(saved.configVersion >= 2) && Array.isArray(saved.watchStatuses) ? saved.watchStatuses : null
   return {
     ...saved,
     configVersion: CONFIG_VERSION,
+    waitForPreferredLanguage: false,
     ...(statuses?.includes('watching')
       ? { watchStatuses: [...new Set([...statuses, 'ongoing', 'hiatus', 'upcoming'])] }
       : {}),
@@ -466,19 +469,15 @@ export function createStore(dataDir) {
     saveEpisodeIndex()
   }
 
-  const removeDownloadHistoryEntry = (key) => {
-    const k = String(key || '')
-    if (!k || !episodeIndex.downloaded[k]) return false
-    delete episodeIndex.downloaded[k]
+  /**
+   * Nimmt Folgen nur aus der Anzeige des Verlaufs. Geladen bleiben sie: Vergäße Sondra AD das, lüde es alles noch einmal
+   * und hielte die eigenen Dateien beim Aufräumen für fremde.
+   */
+  const clearDownloadHistory = (keys = Object.keys(episodeIndex.downloaded)) => {
+    const shown = keys.filter((key) => episodeIndex.downloaded[key] && !episodeIndex.downloaded[key].hidden)
+    if (shown.length === 0) return
+    for (const key of shown) episodeIndex.downloaded[key] = { ...episodeIndex.downloaded[key], hidden: true }
     saveEpisodeIndex()
-    return true
-  }
-
-  const clearDownloadHistory = () => {
-    const count = Object.keys(episodeIndex.downloaded).length
-    episodeIndex.downloaded = {}
-    saveEpisodeIndex()
-    return count
   }
 
   const hasEpisode = (seriesId, season, episode) => {
@@ -543,7 +542,6 @@ export function createStore(dataDir) {
     dropDownloadActsBefore,
     unmarkEpisode,
     forgetCopy,
-    removeDownloadHistoryEntry,
     clearDownloadHistory,
     skipEpisodes,
     clearSkipped,

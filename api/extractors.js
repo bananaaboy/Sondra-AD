@@ -562,152 +562,76 @@ function rot13(str) {
   })
 }
 
+/** VOE legt die Adresse verschlüsselt in die Seite. */
+function decodeVoe(encoded) {
+  let text = rot13(encoded)
+  for (const junk of ['@$', '^^', '~@', '%?', '*~', '!!', '#&']) text = text.replaceAll(junk, '')
+  const shifted = Buffer.from(text, 'base64').toString('latin1')
+  const reversed = Array.from(shifted, (c) => String.fromCharCode(c.charCodeAt(0) - 3))
+    .reverse()
+    .join('')
+  return JSON.parse(Buffer.from(reversed, 'base64').toString('utf-8'))
+}
+
+/** Alles, was auf einer VOE-Seite so verschlüsselt sein kann: eine Zeichenkette, eine Liste davon oder eine Variable. */
+function* voePayloads(html) {
+  for (const [, , text] of html.matchAll(/<script\b[^>]*\btype\s*=\s*(['"])application\/json\1[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const json = JSON.parse(text.trim())
+      yield* (Array.isArray(json) ? json : [json]).filter((entry) => typeof entry === 'string')
+    } catch {
+      /* etwas anderes */
+    }
+  }
+  const variable = html.match(/(?:var|const|let)\s+(?:wc0|a168c|sourcesContent|payload)\s*=\s*['"]([A-Za-z0-9+/=@$^~%*!#&?]+)['"]/)
+  if (variable) yield variable[1]
+}
+
+function readVoePage(html, pageUrl) {
+  const pageTitle = html.match(/<title>([^<]+)<\/title>/i) || html.match(/property="og:title"\s+content="([^"]+)"/i)
+  const fallbackTitle = pageTitle ? pageTitle[1].replace(/ - VOE.*$/i, '').trim() : 'VOE Video'
+  const found = (url, isHls, title) => ({ title: title || fallbackTitle, url, isHls, referer: pageUrl, hoster: 'VOE' })
+
+  for (const encoded of voePayloads(html)) {
+    try {
+      const data = decodeVoe(encoded)
+      const url = data.source || data.direct_access_url
+      if (url) return found(url, /\.m3u8(?:$|\?)/i.test(url) || (!/\.mp4(?:$|\?)/i.test(url) && Boolean(data.source)), data.title)
+    } catch {
+      /* das nächste */
+    }
+  }
+
+  for (const kind of ['hls', 'mp4']) {
+    let url = html.match(new RegExp(`['"]${kind}['"]\\s*:\\s*['"]([^'"]+)['"]`, 'i'))?.[1]
+    if (url && !url.startsWith('http')) url = Buffer.from(url, 'base64').toString('utf-8')
+    if (url?.startsWith('http')) return found(url, kind === 'hls')
+  }
+
+  const playlist = html.match(/(https?:\/\/[^'"\s]+\.m3u8[^'"\s]*)/)
+  return playlist ? found(playlist[1], true) : null
+}
+
 export async function extractVoe(url, options = {}) {
   try {
-    let currentUrl = url
-    let res = await fetchHtml(currentUrl, options)
-    if (!res.ok) return null
-    if (res.url) currentUrl = res.url
-    let html = await res.text()
-    if (gated(html, options)) return null
-
-    // 1. Follow client-side redirect stubs (up to two hops)
-    for (let hop = 0; hop < 2; hop += 1) {
-      const redirectMatch = html.match(/(?:window\.)?location(?:\.href|\.replace)?\s*(?:=\s*|\()\s*['"]([^'"]+)['"]/i)
-      if (!redirectMatch || !redirectMatch[1]) break
-      try {
-        const nextUrl = new URL(redirectMatch[1], currentUrl).href
-        if (nextUrl === currentUrl) break
-        const nextRes = await fetchHtml(nextUrl, options)
-        if (!nextRes.ok) break
-        currentUrl = nextRes.url || nextUrl
-        html = await nextRes.text()
-        if (gated(html, options)) return null
-      } catch {
-        break
-      }
+    let next = url
+    let html = ''
+    // VOE zieht laufend um: Steht auf der Seite kein Stream, führt sie zur richtigen (bis zu zwei Schritte).
+    for (let hop = 0; hop < 3 && next; hop += 1) {
+      const res = await fetchHtml(next, options)
+      if (!res.ok) return null
+      const pageUrl = res.url || next
+      html = await res.text()
+      const stream = readVoePage(html, pageUrl)
+      if (stream) return stream
+      if (asksForProof(html)) break
+      const target =
+        html.match(/(?:window\.)?location(?:\.href|\.replace)?\s*(?:=\s*|\()\s*['"]([^'"]+)['"]/i) ||
+        html.match(/['"]\s*(https?:\/\/[^'"<>\s]+\/e\/[^'"<>\s]+)\s*['"]/i)
+      const href = target && URL.canParse(target[1], pageUrl) ? new URL(target[1], pageUrl).href : null
+      next = href !== pageUrl ? href : null
     }
-
-    const titleMatch = html.match(/<title>([^<]+)<\/title>/i) || html.match(/property="og:title"\s+content="([^"]+)"/i)
-    const fallbackTitle = titleMatch ? titleMatch[1].replace(/ - VOE.*$/i, '').trim() : 'VOE Video'
-
-    // 2. Decode modern application/json script tags
-    const scriptMatches = html.matchAll(
-      /<script\b[^>]*\btype\s*=\s*(['"])application\/json\1[^>]*>([\s\S]*?)<\/script>/gi,
-    )
-    for (const match of scriptMatches) {
-      try {
-        const rawJson = JSON.parse(match[2].trim())
-        const encodedStr = Array.isArray(rawJson) && typeof rawJson[0] === 'string' ? rawJson[0] : null
-        if (!encodedStr) continue
-
-        let step1 = rot13(encodedStr)
-        for (const pat of ['@$', '^^', '~@', '%?', '*~', '!!', '#&']) {
-          step1 = step1.replaceAll(pat, '')
-        }
-        const step2 = Buffer.from(step1, 'base64').toString('latin1')
-        const step3 = Array.from(step2)
-          .map((c) => String.fromCharCode(c.charCodeAt(0) - 3))
-          .join('')
-        const step4 = step3.split('').reverse().join('')
-        const step5 = Buffer.from(step4, 'base64').toString('utf-8')
-        const data = JSON.parse(step5)
-
-        const streamUrl = data.source || data.direct_access_url
-        if (streamUrl) {
-          return {
-            title: data.title || fallbackTitle,
-            url: streamUrl,
-            isHls: /\.m3u8(?:$|\?)/i.test(streamUrl) || (!/\.mp4(?:$|\?)/i.test(streamUrl) && Boolean(data.source)),
-            referer: currentUrl,
-            hoster: 'VOE',
-          }
-        }
-      } catch {
-        // Skip non-stream JSON payloads
-      }
-    }
-
-    // 2b. Check for wc0 / sourcesContent script variable payload
-    const wcMatch = html.match(/(?:var|const|let)\s+(?:wc0|sourcesContent|payload)\s*=\s*['"]([A-Za-z0-9+/=@$^~%*!#&]+)['"]/)
-    if (wcMatch) {
-      try {
-        let step1 = rot13(wcMatch[1])
-        for (const pat of ['@$', '^^', '~@', '%?', '*~', '!!', '#&']) {
-          step1 = step1.replaceAll(pat, '')
-        }
-        const step2 = Buffer.from(step1, 'base64').toString('latin1')
-        const step3 = Array.from(step2)
-          .map((c) => String.fromCharCode(c.charCodeAt(0) - 3))
-          .join('')
-        const step4 = step3.split('').reverse().join('')
-        const step5 = Buffer.from(step4, 'base64').toString('utf-8')
-        const data = JSON.parse(step5)
-
-        const streamUrl = data.source || data.direct_access_url
-        if (streamUrl) {
-          return {
-            title: data.title || fallbackTitle,
-            url: streamUrl,
-            isHls: /\.m3u8(?:$|\?)/i.test(streamUrl) || (!/\.mp4(?:$|\?)/i.test(streamUrl) && Boolean(data.source)),
-            referer: currentUrl,
-            hoster: 'VOE',
-          }
-        }
-      } catch {}
-    }
-
-    // 3. Fallback: Check for inline HLS/MP4 definitions or wc0 variable
-    const hlsMatch = html.match(/['"]hls['"]\s*:\s*['"]([^'"]+)['"]/i)
-    if (hlsMatch && hlsMatch[1]) {
-      let candidate = hlsMatch[1]
-      if (!candidate.startsWith('http')) {
-        try {
-          candidate = Buffer.from(candidate, 'base64').toString('utf-8')
-        } catch {}
-      }
-      if (candidate.startsWith('http')) {
-        return {
-          title: fallbackTitle,
-          url: candidate,
-          isHls: true,
-          referer: currentUrl,
-          hoster: 'VOE',
-        }
-      }
-    }
-
-    const mp4Match = html.match(/['"]mp4['"]\s*:\s*['"]([^'"]+)['"]/i)
-    if (mp4Match && mp4Match[1]) {
-      let candidate = mp4Match[1]
-      if (!candidate.startsWith('http')) {
-        try {
-          candidate = Buffer.from(candidate, 'base64').toString('utf-8')
-        } catch {}
-      }
-      if (candidate.startsWith('http')) {
-        return {
-          title: fallbackTitle,
-          url: candidate,
-          isHls: false,
-          referer: currentUrl,
-          hoster: 'VOE',
-        }
-      }
-    }
-
-    // 4. Generic m3u8 scan in script
-    const directM3u8 = html.match(/(https?:\/\/[^'"\s]+\.m3u8[^'"\s]*)/)
-    if (directM3u8) {
-      return {
-        title: fallbackTitle,
-        url: directM3u8[1],
-        isHls: true,
-        referer: currentUrl,
-        hoster: 'VOE',
-      }
-    }
-
+    gated(html, options)
     return null
   } catch {
     return null
@@ -800,10 +724,9 @@ export async function extractFilemoon(url, options = {}) {
     if (!res.ok) return null
     if (res.url) currentUrl = res.url
     let html = await res.text()
-    if (gated(html, options)) return null
 
     // 1. Follow nested player iframes (up to three deep)
-    for (let hop = 0; hop < 3; hop += 1) {
+    for (let hop = 0; hop < 3 && !asksForProof(html); hop += 1) {
       const src = html.match(/<iframe\b[^>]*\bsrc\s*=\s*['"]([^'"]+)['"]/i)?.[1]
       if (!src || src.includes('about:blank')) break
       try {
@@ -816,7 +739,6 @@ export async function extractFilemoon(url, options = {}) {
         if (!iframeRes.ok) break
         html = await iframeRes.text()
         currentUrl = iframeRes.url || iframeUrl
-        if (gated(html, options)) return null
       } catch {
         break
       }
@@ -826,7 +748,7 @@ export async function extractFilemoon(url, options = {}) {
     const code = parsed.pathname.replace(/\/$/, '').split('/').pop()
 
     // 2. Approach A: Modern /api/videos/{code} AES-256-GCM (or direct sources)
-    if (code && code !== 'e' && code !== 'd') {
+    if (code && code !== 'e' && code !== 'd' && !asksForProof(html)) {
       try {
         // Handle basePath if path has prefixes (e.g. mock server or subdirectory)
         const pathPrefix = parsed.pathname.includes('/filemoon/') ? '/filemoon' : ''
@@ -886,6 +808,7 @@ export async function extractFilemoon(url, options = {}) {
       }
     }
 
+    gated(html, options)
     return null
   } catch {
     return null
@@ -915,7 +838,6 @@ export async function extractVidmoly(url, options = {}) {
     const res = await fetchHtml(targetUrl, { ...options, headers })
     if (!res.ok) return null
     const html = await res.text()
-    if (gated(html, options)) return null
 
     const effectiveUrl = res.url || targetUrl
     let referer = initialReferer
@@ -930,7 +852,10 @@ export async function extractVidmoly(url, options = {}) {
       searchTarget.match(/sources\s*:\s*\[\s*\{[^}]*?(?:file|src)\s*:\s*['"]([^'"]+)['"]/) ||
       searchTarget.match(/file\s*:\s*['"](https?:\/\/[^'"]+\.(?:m3u8|mp4)[^'"]*)['"]/) ||
       searchTarget.match(/['"](https?:\/\/[^'"]+\.m3u8[^'"]*)['"]/)
-    if (!match) return null
+    if (!match) {
+      gated(html, options)
+      return null
+    }
 
     const streamUrl = new URL(match[1], effectiveUrl).href
     const titleMatch = html.match(/<title>([^<]+)<\/title>/i)
@@ -964,10 +889,12 @@ export async function extractDoodstream(url, options = {}) {
     const res = await fetchHtml(normalizedUrl, options)
     if (!res.ok) return null
     const html = await res.text()
-    if (gated(html, options)) return null
 
     const passMatch = html.match(/\/pass_md5\/[^'"<>\s]+/)
-    if (!passMatch) return null
+    if (!passMatch || asksForProof(html)) {
+      gated(html, options)
+      return null
+    }
 
     const baseOrigin = new URL(res.url || normalizedUrl).origin
     const passUrl = `${baseOrigin}${passMatch[0]}`
@@ -1011,7 +938,6 @@ export async function extractStreamtape(url, options = {}) {
     const res = await fetchHtml(normalizedUrl, options)
     if (!res.ok) return null
     const html = await res.text()
-    if (gated(html, options)) return null
 
     // Streamtape constructs URL in JavaScript by concatenating substrings
     const match =
@@ -1054,7 +980,10 @@ export async function extractStreamtape(url, options = {}) {
       }
     }
 
-    if (!finalLink) return null
+    if (!finalLink) {
+      gated(html, options)
+      return null
+    }
 
     const titleMatch = html.match(/<title>([^<]+)<\/title>/i) || html.match(/name="og:title"\s+content="([^"]+)"/i)
     const title = titleMatch ? titleMatch[1].replace(/ - Streamtape.*$/i, '').trim() : 'Streamtape Video'
@@ -1085,7 +1014,6 @@ export async function extractVidoza(url, options = {}) {
     const res = await fetchHtml(targetUrl, options)
     if (!res.ok) return null
     const html = await res.text()
-    if (gated(html, options)) return null
 
     const srcMatch =
       html.match(/<source\b[^>]*\bsrc=['"]([^'"]+)['"][^>]*>/i) ||
@@ -1093,7 +1021,10 @@ export async function extractVidoza(url, options = {}) {
       html.match(/file\s*:\s*['"](https?:\/\/[^'"]+\.(?:mp4|m3u8)[^'"]*)['"]/i) ||
       html.match(/file\s*:\s*['"]([^'"]+\.mp4[^'"]*)['"]/i)
 
-    if (!srcMatch) return null
+    if (!srcMatch) {
+      gated(html, options)
+      return null
+    }
 
     const effectiveUrl = res.url || targetUrl
     const streamUrl = new URL(srcMatch[1], effectiveUrl).href
@@ -1284,7 +1215,13 @@ function isVerificationGateHtml(html) {
   return /cf-turnstile|challenges\.cloudflare\.com|player-prepare-form|frameBridge|data-altcha|ddos-guard/i.test(html)
 }
 
-/** Steht statt des Videos die Prüfung eines Hosters da? Dann ist das der Grund. */
+/**
+ * Will die Seite wirklich eine Bestätigung? Ein Skript von Cloudflare laden viele Hoster auch neben dem Video; nur ein
+ * Feld dafür ist eine Prüfung, und dahinter fragt Sondra AD nicht weiter.
+ */
+const asksForProof = (html) => /<(?!script)[^>]*(?:cf-turnstile|data-sitekey|data-altcha)|<altcha-widget|player-prepare-form/i.test(html)
+
+/** Kein Stream auf der Seite, dafür eine Prüfung: Dann ist das der Grund. Erst lesen, dann fragen. */
 function gated(html, options) {
   if (!isVerificationGateHtml(html)) return false
   noteMiss(options, 'site-blocked')

@@ -16,6 +16,8 @@ import type {
 } from '../../types'
 import { PanelHead } from '../PageHead'
 import { Button, Card, Dialog, Field, SectionHead, Select, TextInput, Toggle } from '../ui/primitives'
+import { BulkRulesDialog, PickBar } from '../watchlist/BulkRules'
+import { optionTags, RULE_BACKLOG, RULE_LANGUAGES, RULE_MODES, RULE_QUALITIES } from '../watchlist/ruleOptions'
 import { SeriesRow } from '../watchlist/SeriesRow'
 
 const EMPTY_FORM = {
@@ -65,6 +67,9 @@ export function WatchlistPanel() {
   const [formItem, setFormItem] = useState<typeof EMPTY_FORM & { id?: string }>(EMPTY_FORM)
 
   const [overrideTarget, setOverrideTarget] = useState<SavedLinkItem | null>(null)
+  /** Angekreuzte Serien, solange mehrere auf einmal angepasst werden. */
+  const [picked, setPicked] = useState<Set<string> | null>(null)
+  const [bulkOpen, setBulkOpen] = useState(false)
 
   // Die Schnellsuche und der Kalender öffnen hier eine bestimmte Serie oder gleich das Formular.
   useEffect(() => {
@@ -147,6 +152,18 @@ export function WatchlistPanel() {
     return !q || item.title.toLowerCase().includes(q) || item.url.toLowerCase().includes(q)
   })
   const archivedCount = visible.filter(isArchived).length
+  // Was inzwischen gesperrt oder gelöscht ist, zählt nicht mehr mit.
+  const pickedItems = visible.filter((item) => picked?.has(item.id))
+  const allPicked = filtered.length > 0 && filtered.every((item) => picked?.has(item.id))
+  const setPickedFor = (items: SavedLinkItem[], on: boolean) =>
+    setPicked((now) => {
+      const next = new Set(now)
+      for (const { id } of items) {
+        if (on) next.add(id)
+        else next.delete(id)
+      }
+      return next
+    })
   // Nur Status, die vorkommen – acht leere Knöpfe helfen niemandem.
   const filters: { key: typeof statusFilter; label: string }[] = [
     { key: 'all', label: `Alle (${visible.length})` },
@@ -236,6 +253,11 @@ export function WatchlistPanel() {
                 {syncing ? 'Gleicht ab …' : 'Mit Drive abgleichen'}
               </Button>
             ) : null}
+            {visible.length > 1 && !picked ? (
+              <Button variant="quiet" size="sm" onClick={() => setPicked(new Set())}>
+                Mehrere anpassen
+              </Button>
+            ) : null}
             <Button variant="quiet" size="sm" onClick={() => setHistoryOpen(true)}>
               {watchHistoryEntries.length > 0 ? `Verlauf (${watchHistoryEntries.length})` : 'Verlauf'}
             </Button>
@@ -305,6 +327,8 @@ export function WatchlistPanel() {
                 unread={unread.get(item.id)}
                 checkLabel={checkingId === item.id ? 'Prüft …' : checked?.id === item.id ? checked.word : 'Prüfen'}
                 checking={checking}
+                picked={picked?.has(item.id)}
+                onPick={picked ? (on) => setPickedFor([item], on) : undefined}
                 onCheck={() => void handleCheck(item.id)}
                 onRules={() => setOverrideTarget(item)}
                 onEdit={() => openAddDialog(item)}
@@ -313,6 +337,26 @@ export function WatchlistPanel() {
           })}
         </ul>
       )}
+
+      {picked ? (
+        <PickBar
+          count={pickedItems.length}
+          allPicked={allPicked}
+          onAll={() => setPickedFor(filtered, !allPicked)}
+          onRules={() => setBulkOpen(true)}
+          onDone={() => setPicked(null)}
+        />
+      ) : null}
+      {bulkOpen && pickedItems.length > 0 ? (
+        <BulkRulesDialog
+          items={pickedItems}
+          onClose={() => setBulkOpen(false)}
+          onDone={() => {
+            setBulkOpen(false)
+            setPicked(null)
+          }}
+        />
+      ) : null}
 
       {lockedCount > 0 ? (
         <div data-locked-series className="flex flex-wrap items-baseline justify-between gap-x-[16px] gap-y-[4px] border-t border-line pt-[12px] text-small">
@@ -759,37 +803,28 @@ function SeriesOverrideDialog({
           <Field label="Wunschsprache">
             <Select value={language} onChange={(e) => setLanguage(e.target.value as AniworldLanguagePref | '')}>
               <option value="">Globale Einstellung nutzen</option>
-              <option value="auto">Automatisch</option>
-              <option value="ger_sub">Deutsch Untertitel (Ger-Sub)</option>
-              <option value="ger_dub">Deutsch Synchronisation (Ger-Dub)</option>
-              <option value="eng_sub">Englisch Untertitel (Eng-Sub)</option>
+              {optionTags(RULE_LANGUAGES)}
             </Select>
           </Field>
 
           <Field label="Modus">
             <Select value={mode} onChange={(e) => setMode(e.target.value as 'video' | 'audio' | '')}>
               <option value="">Globale Einstellung nutzen</option>
-              <option value="video">Video</option>
-              <option value="audio">Nur Ton</option>
+              {optionTags(RULE_MODES)}
             </Select>
           </Field>
 
           <Field label="Videoqualität">
             <Select value={videoPref} onChange={(e) => setVideoPref(e.target.value as VideoFilePref | '')}>
               <option value="">Globale Einstellung nutzen</option>
-              <option value="best">Beste verfügbare</option>
-              <option value="1080p">1080p (Full HD)</option>
-              <option value="720p">720p (HD)</option>
-              <option value="480p">480p (Kompakt)</option>
+              {optionTags(RULE_QUALITIES)}
             </Select>
           </Field>
 
           <Field label="Umfang beim Nachladen">
             <Select value={backlogMode} onChange={(e) => setBacklogMode(e.target.value as BacklogMode | '')}>
               <option value="">Globale Einstellung nutzen</option>
-              <option value="from_current">Ungesehene ab aktuellem Stand + neue Releases</option>
-              <option value="new_only">Nur neu erscheinende Folgen</option>
-              <option value="all_unwatched">Alle ungesehenen Folgen aller Staffeln</option>
+              {optionTags(RULE_BACKLOG)}
             </Select>
           </Field>
 

@@ -605,7 +605,11 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
             <div className="grid grid-cols-1 gap-[12px] sm:grid-cols-2">
               <Toggle
                 label="Auf Wunschsprache warten"
-                hint="Wartet bei neuen Folgen automatisch, bis die gewählte Sprache verfügbar ist."
+                hint={
+                  config.waitForPreferredLanguage
+                    ? 'Eine Folge lädt erst, wenn es sie in der gewählten Sprache gibt.'
+                    : 'Fehlt die gewählte Sprache, lädt gleich die nächste aus der Reihenfolge oben.'
+                }
                 checked={config.waitForPreferredLanguage}
                 onChange={(val) => void updateConfig({ waitForPreferredLanguage: val })}
               />
@@ -615,6 +619,22 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
                 checked={Boolean(config.autoUpgradeLanguage)}
                 onChange={(val) => void updateConfig({ autoUpgradeLanguage: val })}
               />
+              {config.waitForPreferredLanguage ? (
+                <Field
+                  label="Wie lange warten?"
+                  hint={config.languageWaitFallbackHours > 0 ? 'Danach lädt die nächste Sprache aus der Reihenfolge.' : undefined}
+                >
+                  <Select
+                    value={config.languageWaitFallbackHours}
+                    onChange={(e) => void updateConfig({ languageWaitFallbackHours: Number(e.target.value) })}
+                  >
+                    <option value={24}>1 Tag</option>
+                    <option value={72}>3 Tage</option>
+                    <option value={168}>1 Woche</option>
+                    <option value={0}>Bis es sie gibt</option>
+                  </Select>
+                </Field>
+              ) : null}
             </div>
           </div>
 

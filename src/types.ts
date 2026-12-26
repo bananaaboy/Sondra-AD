@@ -229,6 +229,8 @@ export interface QueueJob {
   reason?: string | null
   /** So oft hing er in Folge an diesem Grund – kein Fehlversuch, nur eine längere Wartezeit. */
   blockedCount?: number
+  /** Wartet nicht auf die Wunschsprache, sondern nimmt die nächste aus der eigenen Reihenfolge. */
+  anyLanguage?: boolean
   /** Ersetzt eine geladene Folge durch eine Fassung in besserer Sprache. */
   isUpgrade?: boolean
   createdAt: number
@@ -368,6 +370,8 @@ export interface EpisodeRecord {
   webdavPath?: string | null
   language?: AniworldLanguagePref | null
   hoster?: string
+  /** Steht nicht mehr im Verlauf, gilt aber weiter als geladen. */
+  hidden?: boolean
 }
 
 export interface DriveFileSummary {

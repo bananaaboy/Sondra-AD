@@ -447,7 +447,7 @@ export function createScheduler({
 
   /**
    * Repariert bereits hochgeladene, nicht abspielbare Folgen:
-   * MPEG-TS unter ".mp4" wird mit FFmpeg verlustfrei in echtes MP4 umgepackt und an
+   * MPEG-TS unter ".mp4" wird verlustfrei in echtes MP4 umgepackt und an
    * derselben Stelle ersetzt; HTML-/Text-Müll kommt in den Papierkorb und wird neu geladen.
    */
   async function repairBrokenDriveMedia() {
@@ -462,16 +462,6 @@ export function createScheduler({
       for (const f of broken) {
         const where = f.path || f.name
         if (f.kind === 'ts') {
-          if (!mediaTools.findFfmpeg()) {
-            driveService.markMediaChecked(f)
-            store.addLog({
-              category: 'download',
-              level: 'warn',
-              title: 'Folge im TS-Format — FFmpeg fehlt',
-              message: `${where} ist ein HLS-Mitschnitt mit .mp4-Endung und lässt sich in Drive/Browser nicht abspielen. Nach der Installation von FFmpeg repariert Sondra AD die Datei automatisch.`,
-            })
-            continue
-          }
           const workDir = path.join(store.getConfig().tempDir, `reparatur-${f.id}`)
           try {
             fs.mkdirSync(workDir, { recursive: true })
@@ -494,6 +484,13 @@ export function createScheduler({
               })
               continue
             }
+            driveService.markMediaChecked(f)
+            store.addLog({
+              category: 'download',
+              level: 'warn',
+              title: `Reparatur nicht möglich: ${f.name}`,
+              message: `${where} ist ein HLS-Mitschnitt, der sich nicht in ein MP4 umpacken ließ. Die Datei bleibt, wie sie ist.`,
+            })
           } catch (err) {
             store.addLog({
               category: 'download',
@@ -506,6 +503,8 @@ export function createScheduler({
               fs.rmSync(workDir, { recursive: true, force: true })
             } catch {}
           }
+          // Darin ist ein Video, also bleibt es liegen, auch wenn das Umpacken nicht ging.
+          continue
         }
         if (!f.hint) {
           driveService.markMediaChecked(f)
@@ -707,6 +706,15 @@ export function createScheduler({
       return Promise.resolve({ ok: true, deferred: true })
     }
     return runCheckCycle({ reason, seriesId }).catch(() => ({ ok: false }))
+  }
+
+  /** Nach neuen Regeln: Was davon überwacht wird, kommt gleich dran. Alles andere lädt nur auf Wunsch. */
+  function rulesChanged(seriesIds) {
+    const cfg = store.getConfig()
+    if (!cfg.enabled || !tickTimer) return
+    for (const item of store.getMerkItems()) {
+      if (seriesIds.includes(item.id) && shouldWatchSeries(item, cfg)) void requestCheck({ reason: 'auto', seriesId: item.id })
+    }
   }
 
   /** Die Serie der Merkliste, zu der eine Adresse gehört. */
@@ -1877,6 +1885,7 @@ export function createScheduler({
     remindFromCalendar,
     runCheckCycle,
     requestCheck,
+    rulesChanged,
     enqueueManualUrl,
     lookAtSeries,
     enqueuePicks,

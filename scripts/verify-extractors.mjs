@@ -1012,6 +1012,7 @@ check('Podcast: Episode 1 URL', parsedRss?.items?.[0]?.url, 'https://storage.exa
 // strictLanguage filtering + fallbackEmbeds, empty season = 0 episodes, Vidmoly post-redirect referer
 {
   let blockedVoeHits = 0
+  const filemoonAsked = []
   const extraSrv = http.createServer((req, res) => {
     const p = req.url || '/'
     if (p === '/gzip-voe/e/gz1') {
@@ -1022,6 +1023,24 @@ check('Podcast: Episode 1 URL', parsedRss?.items?.[0]?.url, 'https://storage.exa
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Encoding': 'gzip' })
       return res.end(body)
     }
+    // 1.1.4: Ein Skript von Cloudflare ist noch keine Prüfung; erst ein Feld dafür oder eine Seite ohne Stream.
+    const page = (html) => void res.writeHead(200, { 'Content-Type': 'text/html' }).end(html)
+    const script = '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>'
+    const voeScript = (payload) => page(`${script}<script type="application/json">${JSON.stringify(payload)}</script>`)
+    if (p === '/voe/e/erwaehnt') return voeScript([createVoePayload('A', 'https://cdn.example/erwaehnt.m3u8')])
+    if (p === '/voe/e/zeichenkette') return voeScript(createVoePayload('A', 'https://cdn.example/zeichenkette.m3u8'))
+    if (p === '/voe/e/zweites') return voeScript(['x', createVoePayload('A', 'https://cdn.example/zweites.m3u8')])
+    if (p === '/voe/e/variable') return page(`<script>var a168c='${createVoePayload('A', 'https://cdn.example/variable.m3u8')}'</script>`)
+    if (p === '/voe/e/umzug') return page(`${script}<script>go("${extraBase}/voe/e/erwaehnt")</script>`)
+    if (p === '/voe/e/pruefung') return page(`<div class="cf-turnstile"></div><script>window.location='/voe/e/erwaehnt'</script>`)
+    if (p === '/filemoon/e/erwaehnt' || p === '/filemoon/e/pruefung') {
+      return page(`${script}${p.endsWith('pruefung') ? '<div class="cf-turnstile"></div>' : ''}<div id="app"></div>`)
+    }
+    if (p.startsWith('/filemoon/api/videos/')) {
+      filemoonAsked.push(p.split('/').pop())
+      return void res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ sources: [{ url: 'https://cdn.example/fm.m3u8' }] }))
+    }
+    if (p === '/vidoza/embed-erwaehnt.html') return page(`${script}<source src="https://cdn.example/vidoza.mp4">`)
     if (p === '/voe/e/always-blocked') {
       blockedVoeHits += 1
       res.writeHead(403, { 'Content-Type': 'text/html' })
@@ -1050,6 +1069,18 @@ check('Podcast: Episode 1 URL', parsedRss?.items?.[0]?.url, 'https://storage.exa
     check('1.1.2 VOE: Extraktion über gzip-Antwort', gzVoe?.url, 'https://cdn.example/gzip/master.m3u8')
 
     // Known hoster domain returning 403 must only be probed once (not 6x across unrelated extractors)
+    for (const name of ['erwaehnt', 'zeichenkette', 'zweites', 'variable']) {
+      check(`1.1.4 VOE: Stream gelesen (${name})`, (await extractVoe(`${extraBase}/voe/e/${name}`))?.url, `https://cdn.example/${name}.m3u8`)
+    }
+    check('1.1.4 VOE: Umzug auf eine andere Adresse', (await extractVoe(`${extraBase}/voe/e/umzug`))?.url, 'https://cdn.example/erwaehnt.m3u8')
+    check('1.1.4 FileMoon: Skript erwähnt, Stream da', (await extractFilemoon(`${extraBase}/filemoon/e/erwaehnt`))?.url, 'https://cdn.example/fm.m3u8')
+    check('1.1.4 Vidoza: Skript erwähnt, Stream da', (await extractVidoza(`${extraBase}/vidoza/embed-erwaehnt.html`))?.url, 'https://cdn.example/vidoza.mp4')
+    for (const [name, read] of [['voe', extractVoe], ['filemoon', extractFilemoon]]) {
+      const report = {}
+      check(`1.1.4 ${name}: eine echte Prüfung bleibt eine`, `${await read(`${extraBase}/${name}/e/pruefung`, { report })} ${report.reason}`, 'null site-blocked')
+    }
+    check('1.1.4 FileMoon: hinter einer Prüfung wird nicht weitergefragt', filemoonAsked.join(), 'erwaehnt')
+
     blockedVoeHits = 0
     const blockedRes = await extractDirectHoster(`${extraBase}/voe/e/always-blocked`, { hosterHint: 'VOE' })
     check('1.1.2 Dispatcher: gesperrter bekannter Hoster gibt null zurück', blockedRes, null)

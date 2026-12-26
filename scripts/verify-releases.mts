@@ -63,6 +63,13 @@ function verifyRules(workDir: string) {
   assert.deepEqual(statuses(['watching', 'later']), ['watching', 'later', 'ongoing', 'hiatus', 'upcoming'])
   assert.deepEqual(statuses(['later']), ['later'])
   assert.deepEqual(statuses(['watching'], 2), ['watching'])
+
+  // Endlos auf die Wunschsprache zu warten war die Vorgabe und nicht jedermanns Wahl. Danach gilt, was jemand einstellt.
+  const waits = (saved: object) => {
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ tempDir: path.join(dir, 't'), waitForPreferredLanguage: true, ...saved }))
+    return createStore(dir).getConfig().waitForPreferredLanguage
+  }
+  assert.deepEqual([waits({}), waits({ configVersion: 2 }), waits({ configVersion: 3 })], [false, false, true])
 }
 
 /** Zwei Staffeln „Lyra“, dazu „Nova“ in der Pause. Die Seite kennt nur noch Adressen ohne `/stream/`. */

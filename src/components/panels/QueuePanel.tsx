@@ -73,7 +73,7 @@ export function QueuePanel() {
     }
     const list: Array<{ key: string; rec: EpisodeRecord; title: string }> = []
     for (const [key, rec] of Object.entries(episodeIndex.downloaded || {})) {
-      if (coveredKeys.has(key)) continue
+      if (rec.hidden || coveredKeys.has(key)) continue
       const sTitle = seriesTitleMap.get(rec.seriesId) || rec.fileName?.replace(/\s*-\s*S\d+E\d+.*$/i, '') || 'Serie'
       list.push({
         key,
@@ -227,7 +227,7 @@ export function QueuePanel() {
             </Button>
           ) : null}
           {historyCount > 0 ? (
-            <Button variant="ghost" size="sm" onClick={() => void clearDownloadHistory(true)}>
+            <Button variant="ghost" size="sm" onClick={() => void clearDownloadHistory()}>
               Verlauf leeren
             </Button>
           ) : null}
@@ -245,7 +245,7 @@ export function QueuePanel() {
               key={job.id}
               job={job}
               now={now}
-              onRetry={(hoster) => void retryJob(job.id, hoster)}
+              onRetry={(options) => void retryJob(job.id, options)}
               onCancel={() => void cancelJob(job.id)}
               onRemove={() => handleRemoveJob(job)}
             />
@@ -309,7 +309,7 @@ function QueueRow({
 }: {
   job: QueueJob
   now: number
-  onRetry: (hoster?: string | null) => void
+  onRetry: (options?: { preferredHoster?: string | null; anyLanguage?: boolean }) => void
   onCancel: () => void
   onRemove: () => void
 }) {
@@ -359,8 +359,13 @@ function QueueRow({
             </Select>
           </div>
         ) : null}
+        {job.status === 'waiting_language' && !job.isUpgrade ? (
+          <Button variant="ghost" size="sm" onClick={() => onRetry({ anyLanguage: true })}>
+            Andere Sprache laden
+          </Button>
+        ) : null}
         {troubled || job.status === 'waiting_language' || job.status === 'cancelled' ? (
-          <Button variant="ghost" size="sm" onClick={() => onRetry(pickHoster ? hosterChoice : null)}>
+          <Button variant="ghost" size="sm" onClick={() => onRetry(pickHoster ? { preferredHoster: hosterChoice } : undefined)}>
             Sofort wiederholen
           </Button>
         ) : null}

@@ -10,6 +10,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DEFAULT_USER_AGENT, boundedFetch } from '../api/extractors.js'
 import { sniffMediaBuffer } from './mediaCheck.mjs'
+import { packMp4 } from './mp4.mjs'
 
 export const PART_BYTES = 4 * 1024 * 1024
 export const CONNECTIONS = 4
@@ -371,9 +372,11 @@ export async function downloadHlsSegmentsNative(
       .map((line) => line.trim())
 
   const masterLines = linesOf(activeText)
-  if (masterLines.some((l) => l.startsWith('#EXT-X-MEDIA') && /TYPE=AUDIO/i.test(l) && /URI=/i.test(l))) {
-    throw new Error('HLS besitzt separate Tonspur')
-  }
+  /** Tonspuren, die in einer eigenen Liste stehen; die übliche zuerst. */
+  const sounds = masterLines
+    .filter((l) => l.startsWith('#EXT-X-MEDIA') && /TYPE=AUDIO/i.test(l) && attr(l, 'URI'))
+    .sort((a, b) => Number(/DEFAULT=YES/i.test(b)) - Number(/DEFAULT=YES/i.test(a)))
+  let sound = null
 
   const variants = []
   for (let i = 0; i < masterLines.length; i += 1) {
@@ -383,6 +386,7 @@ export async function downloadHlsSegmentsNative(
     variants.push({
       height: Number(/RESOLUTION=\d+x(\d+)/i.exec(masterLines[i])?.[1]) || 0,
       bandwidth: Number(/[:,]\s*BANDWIDTH=(\d+)/i.exec(masterLines[i])?.[1]) || 0,
+      sound: /[:,]\s*AUDIO="([^"]+)"/i.exec(masterLines[i])?.[1] ?? null,
       url: new URL(nextUri, activeBase).href,
     })
   }
@@ -412,6 +416,10 @@ export async function downloadHlsSegmentsNative(
         }
         activeText = await subRes.text()
         activeBase = subRes.url || chosen.url
+        const own = chosen.sound && sounds.find((l) => attr(l, 'GROUP-ID') === chosen.sound)
+        // Steht dort dieselbe Liste, ist es eine Fassung nur mit Ton und sonst nichts dabei.
+        sound = own ? new URL(attr(own, 'URI'), baseUrl).href : null
+        if (sound === chosen.url) sound = null
         loadedVariant = true
         break
       } catch (err) {
@@ -549,5 +557,25 @@ export async function downloadHlsSegmentsNative(
     fs.rmSync(actualDestFile, { force: true })
     throw signal?.aborted ? abortError() : err
   }
-  return actualDestFile
+  if (!sound) return actualDestFile
+
+  // Der Ton kommt getrennt: Er wird dazugeladen und beides in ein MP4 gepackt.
+  const base = destFile.replace(/\.[^./\\]+$/, '')
+  const parts = [actualDestFile]
+  const packed = `${base}.paar.mp4`
+  try {
+    const res = await boundedFetch(sound, { headers, localAddress, signal, timeout: 25_000 })
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => {})
+      throw new HttpError(res.status, 'Laden der Tonspur')
+    }
+    parts.push(await downloadHlsSegmentsNative(await res.text(), res.url || sound, `${base}.ton.ts`, { referer, localAddress, limit: pace, signal, connections }))
+    if (!(await packMp4({ inputFiles: parts, outputFile: packed, signal }))) throw new Error('Bild und Ton ließen sich nicht zusammenfügen.')
+  } catch (err) {
+    throw signal?.aborted ? abortError() : err
+  } finally {
+    for (const part of parts) fs.rmSync(part, { force: true })
+  }
+  fs.renameSync(packed, `${base}.mp4`)
+  return `${base}.mp4`
 }

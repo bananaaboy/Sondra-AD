@@ -308,9 +308,8 @@ export async function createEngineServer({
           }
           onConfigChange?.(updated)
           const shutdownState = scheduler.recomputeShutdownSchedule()
-          if (updated.enabled && !prev.enabled) {
-            void worker.pumpQueue()
-          }
+          // Auch eine andere Sprache, Reihenfolge oder Anzahl gilt sofort für das, was schon wartet.
+          void worker.pumpQueue()
           const monitoringBroadened =
             !prev.enabled ||
             updated.backlogMode !== prev.backlogMode ||
@@ -460,19 +459,20 @@ export async function createEngineServer({
         }
 
         if (route === 'merkliste/series-override' && req.method === 'POST') {
-          const seriesId = String(body.seriesId || '')
-          if (!seriesId) return sendJson(res, 400, { ok: false, error: 'seriesId fehlt' })
-          const cfg = store.getConfig()
-          const overrides = { ...(cfg.seriesOverrides || {}) }
-          if (body.reset) {
-            delete overrides[seriesId]
-          } else {
-            overrides[seriesId] = { ...(body.override || {}) }
+          // `patch` ändert an jeder dieser Serien nur, was darin steht (`null` nimmt es heraus); `override` ersetzt alles.
+          const seriesIds = (Array.isArray(body.seriesIds) ? body.seriesIds : [body.seriesId]).filter(Boolean).map(String)
+          if (seriesIds.length === 0) return sendJson(res, 400, { ok: false, error: 'seriesId fehlt' })
+          const overrides = { ...(store.getConfig().seriesOverrides || {}) }
+          for (const seriesId of seriesIds) {
+            const next = body.reset ? {} : body.patch ? { ...overrides[seriesId], ...body.patch } : { ...(body.override || {}) }
+            const kept = Object.entries(next).filter(([, value]) => value !== null)
+            if (kept.length > 0) overrides[seriesId] = Object.fromEntries(kept)
+            else delete overrides[seriesId]
           }
           const updated = store.saveConfig({ seriesOverrides: overrides })
-          if (updated.enabled && scheduler.isRunning() && (body.reset || body.override?.enabled !== false)) {
-            void scheduler.requestCheck({ reason: 'auto', seriesId })
-          }
+          // Eine andere Sprache oder ein größeres Budget gilt auch für das, was schon wartet.
+          void worker.pumpQueue()
+          scheduler.rulesChanged(seriesIds)
           return sendJson(res, 200, { ok: true, config: updated })
         }
 
@@ -491,7 +491,7 @@ export async function createEngineServer({
         }
 
         if (route === 'queue/retry' && req.method === 'POST') {
-          const job = worker.retryJob(String(body.id || ''), body.preferredHoster ?? null)
+          const job = worker.retryJob(String(body.id || ''), body.preferredHoster ?? null, body.anyLanguage === true)
           return sendJson(res, 200, { ok: true, job, ...store.queueNow() })
         }
 
@@ -522,7 +522,7 @@ export async function createEngineServer({
 
         if (route === 'history/remove' && req.method === 'POST') {
           if (body.key) {
-            store.removeDownloadHistoryEntry(String(body.key))
+            store.clearDownloadHistory([String(body.key)])
           }
           if (body.jobId) {
             worker.removeJob(String(body.jobId))
@@ -536,9 +536,7 @@ export async function createEngineServer({
 
         if (route === 'history/clear' && req.method === 'POST') {
           worker.clearCompletedJobs()
-          if (body.clearEpisodeIndex !== false) {
-            store.clearDownloadHistory()
-          }
+          store.clearDownloadHistory()
           return sendJson(res, 200, {
             ok: true,
             episodeIndex: store.getEpisodeIndex(),

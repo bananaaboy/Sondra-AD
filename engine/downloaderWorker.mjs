@@ -291,9 +291,21 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
   }
 
   /**
+   * Ob ein Auftrag nur die gewünschte Fassung nimmt und bis dahin wartet. Eine bessere Sprachfassung ersetzt die alte
+   * Datei: Da zählt immer nur genau diese.
+   */
+  function waitsForLanguage(job, settings = effectiveSettingsForJob(job)) {
+    if (settings.language === 'auto') return false
+    if (job.isUpgrade) return true
+    if (!settings.waitForPreferredLanguage || job.anyLanguage) return false
+    const hours = settings.languageWaitFallbackHours
+    return !(hours > 0) || Date.now() - (job.createdAt || Date.now()) < hours * 3600_000
+  }
+
+  /**
    * Stellt sicher, dass am Ende eine abspielbare Datei hochgeladen wird:
    * - HTML-Fehlerseiten, m3u8-Listen und leere Dateien werden abgelehnt (→ nächster Hoster),
-   * - MPEG-TS (HLS) und fragmentiertes MP4 werden mit FFmpeg verlustfrei in ein normales MP4
+   * - MPEG-TS (HLS) und fragmentiertes MP4 werden verlustfrei in ein normales MP4
    *   mit vorgezogenem Index umgepackt, das Drive, Browser und Windows-Player direkt abspielen,
    * - stimmt die Dateiendung nicht zum Inhalt, wird sie korrigiert.
    * Gibt den (ggf. neuen) Pfad zurück.
@@ -320,7 +332,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     const wantsMp4Remux =
       mode !== 'audio' && (kind === 'ts' || (kind === 'mp4' && isFragmentedMp4(filePath)))
 
-    if (wantsMp4Remux && mediaTools.findFfmpeg()) {
+    if (wantsMp4Remux) {
       const target = `${base}${ext === 'mp4' ? '.remux' : ''}.mp4`
       const ok = await mediaTools.remuxToMp4({ inputFile: filePath, outputFile: target, signal })
       if (ok && sniffMediaFile(target) === 'mp4') {
@@ -342,13 +354,6 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         level: 'warn',
         title: 'Umwandlung in MP4 fehlgeschlagen',
         message: `${path.basename(filePath)} konnte nicht in ein normales MP4 umgepackt werden und wird im Originalformat gespeichert.`,
-      })
-    } else if (kind === 'ts' && mode !== 'audio') {
-      store.addLog({
-        category: 'download',
-        level: 'warn',
-        title: 'FFmpeg fehlt — Folge bleibt im TS-Format',
-        message: `${path.basename(filePath)} ist ein HLS-Mitschnitt (MPEG-TS). Ohne FFmpeg kann Sondra AD ihn nicht in MP4 umpacken; Google Drive und Browser spielen .ts-Dateien meist nicht ab. Bitte FFmpeg installieren.`,
       })
     }
 
@@ -373,11 +378,14 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       return to
     }
     if (isSound && (audioFormat === 'original' || audioFormat === kind)) return rename(filePath, `${base}.${kind}`)
-    const ext = audioFormat === 'original' ? 'm4a' : audioFormat
-    const target = `${base}.ton.${ext}`
-    if (!(await mediaTools.extractAudio({ inputFile: filePath, outputFile: target, audioFormat, signal }))) return filePath
-    fs.rmSync(filePath, { force: true })
-    return rename(target, `${base}.${ext}`)
+    // MP3 und die anderen Formate kann nur FFmpeg. Fehlt es, bleibt wenigstens nur der Ton übrig.
+    for (const ext of new Set([audioFormat === 'original' ? 'm4a' : audioFormat, 'm4a'])) {
+      const target = `${base}.ton.${ext}`
+      if (!(await mediaTools.extractAudio({ inputFile: filePath, outputFile: target, audioFormat: ext === 'm4a' ? 'original' : audioFormat, signal }))) continue
+      fs.rmSync(filePath, { force: true })
+      return rename(target, `${base}.${ext}`)
+    }
+    return filePath
   }
 
   function isDirectSupportedUrl(target) {
@@ -650,14 +658,6 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                 ? 360
                 : 0
 
-      // Eine bessere Sprachfassung ersetzt die alte Datei: Da zählt nur genau diese Fassung.
-      const shouldStrictWaitLanguage =
-        settings.language !== 'auto' &&
-        (job.isUpgrade ||
-          (settings.waitForPreferredLanguage &&
-            (settings.languageWaitFallbackHours <= 0 ||
-              Date.now() - (job.createdAt || Date.now()) < settings.languageWaitFallbackHours * 3600_000)))
-
       const effectiveBw = resolveEffectiveBandwidthKbps(settings)
       const onProgress = (p) =>
         store.patchQueueItem(job.id, {
@@ -698,7 +698,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           languagePriority: settings.languagePriority,
           hosterPriority: effectiveHosterPriority,
           maxMirrors: 6,
-          strictLanguage: shouldStrictWaitLanguage,
+          strictLanguage: waitsForLanguage(job, settings),
           reportBlocked: true,
           signal: controller.signal,
         })
@@ -785,7 +785,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
 
         if (extracted?.blocked) {
           // Wenn unsere JS-Leser an geänderten Hoster-Seiten scheiterten, aber die Embed-Adresse
-          // aufgelöst werden konnte, versuchen wir bis zu zwei Embeds über yt-dlp (ohne Schutzprüfungen zu umgehen).
+          // aufgelöst werden konnte, versuchen wir bis zu vier Embeds über yt-dlp (ohne Schutzprüfungen zu umgehen).
           // Was ein Hoster gelöscht hat oder wo keiner antwortet, bekommt auch yt-dlp nicht; zuerst kommt, was nur wir
           // nicht lesen können.
           const embeds = (extracted.fallbackEmbeds ?? [])
@@ -794,7 +794,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           if (embeds.length > 0) {
             const ytdlpTool = await resolveYtdlp()
             if (ytdlpTool) {
-              for (const embed of embeds.slice(0, 2)) {
+              for (const embed of embeds.slice(0, 4)) {
                 if (controller.signal.aborted) throw new Error('Abgebrochen')
                 if (!embed?.embedUrl) continue
                 const providerName = embed.provider || 'Stream'
@@ -918,7 +918,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
               } catch (err) {
                 const isHls = Boolean(stream.isHls) || /\.m3u8(?:$|\?)/i.test(stream.url)
                 if (!isHls || hopeless(err) || !mediaTools.findFfmpeg()) throw err
-                // Getrennte Tonspur oder eine andere Verschlüsselung: Das kann nur FFmpeg.
+                // Eine andere Verschlüsselung oder ein seltenes Format: Das kann nur FFmpeg.
                 const ok = await mediaTools.remuxHlsWithFfmpeg({
                   m3u8Url: stream.url,
                   referer: stream.referer,
@@ -1458,11 +1458,9 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         let wokeAny = false
         const currentQueue = store.getQueue()
         for (const item of currentQueue) {
-          if (
-            (item.status === 'retrying' || item.status === 'waiting_language') &&
-            item.nextRetryAt &&
-            item.nextRetryAt <= now
-          ) {
+          const due = item.nextRetryAt && item.nextRetryAt <= now
+          // Wird nicht mehr gewartet, weil die Einstellung sich änderte oder die Frist um ist, kommt die Folge gleich dran.
+          if ((item.status === 'retrying' && due) || (item.status === 'waiting_language' && (due || !waitsForLanguage(item)))) {
             store.patchQueueItem(item.id, { status: 'queued', nextRetryAt: null })
             wokeAny = true
           }
@@ -1508,7 +1506,8 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           if ((!cfg.enabled || !bwState.allowed) && !item.manualForce) return false
           if (item.seriesId) {
             const ov = cfg.seriesOverrides?.[item.seriesId]
-            const maxGb = Number(ov?.maxStorageGb || 0)
+            // Das Budget bremst nur, was von selbst kommt. Was jemand selbst ausgesucht hat, lädt.
+            const maxGb = item.manualForce ? 0 : Number(ov?.maxStorageGb || 0)
             if (maxGb > 0) {
               const used = getSeriesUsedBytes(store, item.seriesId)
               if (used >= maxGb * 1024 * 1024 * 1024) {
@@ -1649,7 +1648,8 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     return { added: true, job }
   }
 
-  function retryJob(jobId, preferredHoster = null) {
+  /** `anyLanguage`: Diese Folge wartet nicht länger auf ihre Wunschsprache und nimmt, was es gibt. */
+  function retryJob(jobId, preferredHoster = null, anyLanguage = false) {
     const queue = store.getQueue()
     const target = queue.find((j) => j.id === jobId)
     if (!target) return null
@@ -1666,6 +1666,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         error: null,
         progress: 0,
         ...(preferredHoster !== null ? { preferredHoster } : {}),
+        ...(anyLanguage ? { anyLanguage: true } : {}),
       },
       true,
     )

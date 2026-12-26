@@ -15,6 +15,7 @@ import { createStore } from '../engine/store.mjs'
 import { downloadHlsSegmentsNative } from '../engine/transfer.mjs'
 import { verifyDesktop } from './verify-desktop.mts'
 import { verifyMerkliste } from './verify-merkliste.mts'
+import { verifyMp4 } from './verify-mp4.mts'
 import { verifyReasons } from './verify-reasons.mts'
 import { verifyReleases } from './verify-releases.mts'
 import { verifyNames } from './verify-names.mts'
@@ -1352,15 +1353,17 @@ async function main() {
       body: JSON.stringify({ key: dlKeysBefore[0] }),
     }).then((r) => r.json())
     assert.equal(histRem.ok, true)
-    assert.ok(!histRem.episodeIndex.downloaded[dlKeysBefore[0]])
+    assert.equal(histRem.episodeIndex.downloaded[dlKeysBefore[0]].hidden, true)
 
     const histClear = await fetch(`${engine.url}api/ad/history/clear`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ clearEpisodeIndex: true }),
+      body: '{}',
     }).then((r) => r.json())
     assert.equal(histClear.ok, true)
-    assert.equal(Object.keys(histClear.episodeIndex.downloaded).length, 0)
+    // Der Verlauf ist leer, geladen bleibt geladen: Sonst lüde Sondra AD danach alles noch einmal.
+    assert.deepEqual(Object.keys(histClear.episodeIndex.downloaded), dlKeysBefore)
+    assert.ok(Object.values(histClear.episodeIndex.downloaded).every((rec) => rec.hidden))
     assert.ok(!histClear.queue.some((q) => q.status === 'completed'))
 
     console.log('13. Prüfe Serienordner-Zuordnung, Zusammenführung doppelter Ordner & abspielbare MP4-Dateien …')
@@ -1956,6 +1959,31 @@ async function main() {
           await new Promise((r) => setTimeout(r, 40))
         }
         assert.ok(seriesPageHits > hitsBefore, 'series-override startet sofort eine Prüfung')
+
+        // Regeln für mehrere Serien: Nur was im `patch` steht, ändert sich; `null` nimmt es heraus. Wer nicht überwacht wird,
+        // lädt durch eine neue Regel auch nichts.
+        await waitUntil(() => !autoEngine.scheduler.isChecking())
+        autoEngine.store.setQueue([], true)
+        autoEngine.store.saveConfig({ seriesOverrides: { 'max-only': { language: 'ger_dub', seasonRules: { '0': { enabled: false } } }, zwei: { maxStorageGb: 5 } } })
+        autoEngine.store.saveMerkliste(autoEngine.store.getMerkItems().map((item: { status: string }) => ({ ...item, status: 'dropped' })))
+        const bulk = async (body: object) =>
+          (
+            (await fetch(`${autoEngine.url}/api/ad/merkliste/series-override`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+            }).then((r) => r.json())) as { config: { seriesOverrides: object } }
+          ).config.seriesOverrides
+        const hitsBulk = seriesPageHits
+        assert.deepEqual(await bulk({ seriesIds: ['max-only', 'zwei', 'drei'], patch: { videoPref: '720p', maxStorageGb: null } }), {
+          'max-only': { language: 'ger_dub', seasonRules: { '0': { enabled: false } }, videoPref: '720p' },
+          zwei: { videoPref: '720p' },
+          drei: { videoPref: '720p' },
+        })
+        assert.deepEqual(Object.keys(await bulk({ seriesIds: ['zwei', 'drei'], patch: { videoPref: null } })), ['max-only'], 'Eine leere Regel ist keine mehr')
+        await new Promise((r) => setTimeout(r, 150))
+        assert.equal(seriesPageHits, hitsBulk, 'Eine abgebrochene Serie wird durch neue Regeln nicht geladen')
+        assert.deepEqual(await bulk({ seriesIds: ['max-only'], reset: true }), {})
       } finally {
         await autoEngine.close()
         autoSrv.closeAllConnections?.()
@@ -1965,6 +1993,7 @@ async function main() {
 
     console.log('19. Prüfe Gründe statt „kein Stream“, stumme Seiten, ehrliche Prüfungen & Auswahl aus einem Serienlink …')
     await verifyReasons(workDir)
+    await verifyMp4(workDir)
 
     console.log('20. Prüfe Aufräumen auf der Festplatte (nie fremde oder ungesehene Dateien), volle Ziele & gleiche Namen …')
     await verifySpace(workDir)

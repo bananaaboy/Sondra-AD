@@ -181,6 +181,8 @@ export interface AppState {
   upsertSeries: (item: Partial<SavedLinkItem> & { checkImmediately?: boolean }) => Promise<void>
   removeSeries: (id: string) => Promise<void>
   setSeriesOverride: (seriesId: string, override: SeriesOverride | null) => Promise<void>
+  /** Ändert an mehreren Serien nur, was in `patch` steht; `null` darin gilt als Standard, `null` statt `patch` nimmt alle Regeln weg. */
+  patchSeriesOverrides: (seriesIds: string[], patch: { [K in keyof SeriesOverride]?: SeriesOverride[K] | null } | null) => Promise<void>
   setSeriesArchived: (id: string, archived: boolean) => Promise<void>
   /** Reiht eine Adresse ein. Gehört sie zu einer ganzen Serie, steht danach `seriesOffer` zum Auswählen da. */
   addQueueUrl: (url: string) => Promise<AddResult & { choose: boolean }>
@@ -189,14 +191,14 @@ export interface AppState {
   setPicked: (picked: Picked) => void
   addPicks: (picks: SeasonPick[]) => Promise<AddResult>
   closeSeriesOffer: () => void
-  retryJob: (id: string, preferredHoster?: string | null) => Promise<void>
+  retryJob: (id: string, options?: { preferredHoster?: string | null; anyLanguage?: boolean }) => Promise<void>
   retryAllFailed: () => Promise<number>
   cancelJob: (id: string) => Promise<void>
   cancelAllJobs: () => Promise<number>
   removeJob: (id: string) => Promise<void>
   clearCompletedJobs: () => Promise<void>
   removeHistoryEntry: (payload: { key?: string; jobId?: string }) => Promise<void>
-  clearDownloadHistory: (clearEpisodeIndex?: boolean) => Promise<void>
+  clearDownloadHistory: () => Promise<void>
   removeWatchHistory: (payload: {
     seriesId?: string
     entryId?: string
@@ -532,6 +534,13 @@ const initState: StateCreator<AppState> = (set, get) => ({
     set({ config: res.config })
   },
 
+  patchSeriesOverrides: async (seriesIds, patch) => {
+    const res = await apiCall<{ config: AdConfig }>('merkliste/series-override', {
+      body: patch === null ? { seriesIds, reset: true } : { seriesIds, patch },
+    })
+    set({ config: res.config })
+  },
+
   addQueueUrl: async (url) => {
     const res = await apiCall<AddResult & { series?: SeriesOffer; queue: QueueJob[] }>('queue/add', { body: { url, choose: true } })
     set({ queue: res.queue, ...(res.series ? { seriesOffer: res.series, picked: {} } : {}) })
@@ -566,8 +575,8 @@ const initState: StateCreator<AppState> = (set, get) => ({
 
   closeSeriesOffer: () => set({ seriesOffer: null, picked: {} }),
 
-  retryJob: async (id, preferredHoster = null) => {
-    const res = await apiCall<{ queue: QueueJob[] }>('queue/retry', { body: { id, preferredHoster } })
+  retryJob: async (id, options = {}) => {
+    const res = await apiCall<{ queue: QueueJob[] }>('queue/retry', { body: { id, ...options } })
     set({ queue: res.queue })
   },
 
@@ -606,11 +615,11 @@ const initState: StateCreator<AppState> = (set, get) => ({
     set({ episodeIndex: res.episodeIndex, queue: res.queue })
   },
 
-  clearDownloadHistory: async (clearEpisodeIndex = true) => {
+  clearDownloadHistory: async () => {
     const res = await apiCall<{
       episodeIndex: { downloaded: Record<string, EpisodeRecord>; archived: Record<string, EpisodeRecord> }
       queue: QueueJob[]
-    }>('history/clear', { body: { clearEpisodeIndex } })
+    }>('history/clear', { body: {} })
     set({ episodeIndex: res.episodeIndex, queue: res.queue })
   },
 

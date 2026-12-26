@@ -33,6 +33,8 @@ function startSite() {
     withoutStream: new Set<string>(),
     /** Diese Folgen gibt es auch auf Englisch, bei VOE. */
     english: new Set<string>(),
+    /** Diese auch synchronisiert, aber der Hoster hat die Datei gelöscht. */
+    dub: new Set<string>(),
     unknown: new Set<string>(),
     seasonDown: -1,
   }
@@ -46,6 +48,7 @@ function startSite() {
   const server = http.createServer((req, res) => {
     const { pathname } = new URL(String(req.url), 'http://site')
     const page = (html: string) => void res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(html)
+    if (/^\/filemoon\/.*-1$/.test(pathname)) return void res.writeHead(404).end()
     if (pathname.startsWith('/filemoon/')) return page(`<script>file: "http://${req.headers.host}/media/${pathname.split('/').pop()}.mp4"</script>`)
     if (pathname.startsWith('/media/')) return void res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': media.length }).end(media)
     if (pathname.startsWith('/zu/')) return void res.writeHead(302, { Location: `/filemoon/${pathname.slice(4)}` }).end()
@@ -68,7 +71,7 @@ function startSite() {
         const link = `/zu/${slug}-${season}-${episode}-${language}`
         return `<li class="episodeLink1" data-lang-key="${language}" data-link-target="${link}"><a href="${link}"><h4>${hoster}</h4></a></li>`
       }
-      const streams = [...(state.english.has(pathname) ? [stream(2, 'VOE')] : []), ...(state.withoutStream.has(pathname) ? [] : [stream(3, 'Filemoon')])]
+      const streams = [...(state.english.has(pathname) ? [stream(2, 'VOE')] : []), ...(state.dub.has(pathname) ? [stream(1, 'VOE')] : []), ...(state.withoutStream.has(pathname) ? [] : [stream(3, 'Filemoon')])]
       return page(`<h1 itemprop="name"><span>${slug}</span></h1><ul>${streams.join('')}</ul>`)
     }
     const tabs = Object.keys(seasons).map((nr) => `<a href="${address(slug, Number(nr))}">${nr}</a>`)
@@ -295,11 +298,43 @@ export async function verifyReasons(workDir: string) {
 
     // Fehlt die gewählte Sprache, entscheidet die eigene Reihenfolge und nicht, welcher Hoster zuerst käme.
     site.state.english.add('/anime/orion/staffel-2/episode-2')
-    store.saveConfig({ language: 'ger_dub', waitForPreferredLanguage: false })
+    store.saveConfig({ language: 'ger_dub' })
     worker.enqueueJob({ url: `${site.base}/orion/staffel-2/episode-2`, ...orion(2, 2) })
     assert.equal((await settled('orion/staffel-2/episode-2')).status, 'completed')
     assert.equal(store.getEpisodeIndex().downloaded['orion::S2E2'].language, 'ger_sub')
-    store.saveConfig({ language: 'auto' })
+
+    // Gibt kein Hoster die gewählte Fassung heraus, kommt ebenso die nächste.
+    site.state.dub.add('/anime/vega/staffel-1/episode-1')
+    worker.enqueueJob({ url: `${site.base}/vega/staffel-1/episode-1`, title: 'Vega', seriesId: 'vega', seriesTitle: 'Vega', season: 1, episode: 1 })
+    assert.equal((await settled('vega/staffel-1/episode-1')).status, 'completed')
+    assert.equal(store.getEpisodeIndex().downloaded['vega::S1E1'].language, 'ger_sub')
+
+    // Warten ist eine Wahl. Wer sie trifft, kann eine Folge trotzdem gleich nehmen; wer sie zurücknimmt, wartet auf nichts mehr.
+    store.saveConfig({ waitForPreferredLanguage: true, enabled: true })
+    const vega = (episode: number) => ({ url: `${site.base}/vega/staffel-1/episode-${episode}`, title: 'Vega', seriesId: 'vega', seriesTitle: 'Vega', season: 1, episode })
+    store.unmarkEpisode('vega', 1, 1)
+    await call('history/clear', {})
+    site.state.dub.clear()
+    worker.enqueueJobs([vega(1), vega(2)])
+    for (const nr of [1, 2]) assert.equal((await settled(`vega/staffel-1/episode-${nr}`)).status, 'waiting_language')
+    await call('queue/retry', { id: jobAt('vega/staffel-1/episode-1')!.id })
+    assert.equal((await settled('vega/staffel-1/episode-1')).status, 'waiting_language')
+    await call('queue/retry', { id: jobAt('vega/staffel-1/episode-1')!.id, anyLanguage: true })
+    assert.equal((await settled('vega/staffel-1/episode-1')).status, 'completed')
+    assert.equal(jobAt('vega/staffel-1/episode-2')!.status, 'waiting_language')
+    await call('config', { waitForPreferredLanguage: false })
+    await until('die andere wartet nicht mehr', () => store.hasEpisode('vega', 1, 2))
+    // Ein volles Speicherbudget hält auf, was von selbst kommt. Was jemand selbst ausgesucht hat, lädt.
+    store.saveConfig({ language: 'auto', seriesOverrides: { vega: { maxStorageGb: 1e-5 } } })
+    store.unmarkEpisode('vega', 1, 1)
+    await call('history/clear', {})
+    const { job: tight } = worker.enqueueJob(vega(1))
+    await worker.pumpQueue()
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(jobAt('vega/staffel-1/episode-1')!.status, 'queued')
+    await call('queue/retry', { id: tight.id })
+    assert.equal((await settled('vega/staffel-1/episode-1')).status, 'completed')
+    store.saveConfig({ seriesOverrides: {} })
 
     // Die Seite antwortet nicht: Nach dem zweiten Mal fragt niemand mehr, und im Protokoll steht es einmal für alle.
     await call('history/clear', {})
@@ -358,6 +393,7 @@ export async function verifyReasons(workDir: string) {
     // Ein Serienlink zum Auswählen: alle Staffeln und Filme, dazu, was davon schon da ist.
     await until('nichts lädt mehr', () => worker.getActiveCount() === 0 && !store.getQueue().some((job) => job.status === 'queued'))
     await call('history/clear', {})
+    for (const rec of Object.values(store.getEpisodeIndex().downloaded) as { seriesId: string; season: number; episode: number }[]) store.unmarkEpisode(rec.seriesId, rec.season, rec.episode)
     store.markEpisodeDownloaded('orion', 1, 2, { fileName: 'da.mp4' })
     store.saveConfig({ enabled: false })
     const waiting = worker.enqueueJob({ url: `${site.base}/orion/staffel-1/episode-3`, ...orion(1, 3) })

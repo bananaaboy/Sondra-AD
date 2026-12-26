@@ -327,6 +327,7 @@ const THIRD_PARTY_LICENSES: { name: string; license: string; purpose: string }[]
   { name: 'Electron & Chromium', license: 'MIT / BSD-3-Clause', purpose: 'Windows-App, System-Tray und Standby-Schutz' },
   { name: 'qrcode-generator', license: 'MIT', purpose: 'Lokale QR-Code-Zeichnung für die Server-Anmeldung' },
   { name: 'youtubei.js', license: 'MIT', purpose: 'Direkte Metadaten- und Spur-Auflösung' },
+  { name: 'Mediabunny', license: 'MPL-2.0', purpose: 'Bild und Ton ohne FFmpeg in ein MP4 packen' },
   { name: 'yt-dlp (optional)', license: 'Unlicense', purpose: 'Externer Medien-Abruf auf dem eigenen Gerät' },
   { name: 'FFmpeg (optional)', license: 'LGPL v2.1+ / GPL v2+', purpose: 'Lokale HLS-Zusammenführung und Archiv-Komprimierung' },
   { name: 'Public Sans, Courier Prime, Cormorant Garamond', license: 'SIL Open Font License 1.1', purpose: 'Selbst gehostete Schriften im Anwendungsbündel' },

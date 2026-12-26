@@ -31,6 +31,8 @@ export function SeriesRow({
   unread,
   checkLabel,
   checking,
+  picked = false,
+  onPick,
   onCheck,
   onRules,
   onEdit,
@@ -45,6 +47,9 @@ export function SeriesRow({
   unread?: string
   checkLabel: string
   checking: boolean
+  /** Beim Auswählen mehrerer Serien: angekreuzt oder nicht. Ohne `onPick` wird gerade nichts ausgewählt. */
+  picked?: boolean
+  onPick?: (on: boolean) => void
   onCheck: () => void
   onRules: () => void
   onEdit: () => void
@@ -82,6 +87,17 @@ export function SeriesRow({
     <li data-series={item.id} className="@container border-t border-line py-[16px]">
       <div className="grid items-center gap-x-[28px] gap-y-[14px] @min-[860px]:grid-cols-[minmax(0,1fr)_auto] @min-[1200px]:grid-cols-[minmax(0,430px)_minmax(0,1fr)_auto]">
         <div className={`flex min-w-0 items-center gap-[14px] ${bar ? '' : '@min-[1200px]:col-span-2'}`}>
+          {onPick ? (
+            <label className="-my-[16px] flex shrink-0 cursor-pointer items-center self-stretch py-[16px] pr-[4px]">
+              <input
+                type="checkbox"
+                aria-label={`${item.title} auswählen`}
+                checked={picked}
+                onChange={(e) => onPick(e.target.checked)}
+                className="size-[18px]"
+              />
+            </label>
+          ) : null}
           {item.cover && !item.cover.startsWith('sondra:') ? (
             <img src={item.cover} alt="" className="h-[68px] w-[48px] shrink-0 rounded-nav object-cover ring-1 ring-line" />
           ) : (
@@ -148,44 +164,46 @@ export function SeriesRow({
           </div>
         ) : null}
 
-        <div
-          className={`flex shrink-0 flex-wrap items-center gap-[10px] @min-[860px]:col-start-2 @min-[860px]:row-start-1 @min-[1200px]:col-start-3 ${
-            bar ? '@min-[860px]:row-end-3 @min-[1200px]:row-end-2' : ''
-          }`}
-        >
-          {isArchived(item) ? (
-            <Button variant="quiet" size="sm" onClick={() => void setSeriesArchived(item.id, false)}>
-              Aus dem Archiv holen
-            </Button>
-          ) : (
-            <div className="w-full sm:w-[172px]">
-              <Toggle
-                label={autoOn ? 'Auto-Download an' : 'Auto-Download aus'}
-                checked={autoOn}
-                disabled={!item.url}
-                onChange={(val) => void setSeriesOverride(item.id, { ...(own || {}), enabled: val })}
-              />
-            </div>
-          )}
+        {onPick ? null : (
+          <div
+            className={`flex shrink-0 flex-wrap items-center gap-[10px] @min-[860px]:col-start-2 @min-[860px]:row-start-1 @min-[1200px]:col-start-3 ${
+              bar ? '@min-[860px]:row-end-3 @min-[1200px]:row-end-2' : ''
+            }`}
+          >
+            {isArchived(item) ? (
+              <Button variant="quiet" size="sm" onClick={() => void setSeriesArchived(item.id, false)}>
+                Aus dem Archiv holen
+              </Button>
+            ) : (
+              <div className="w-full sm:w-[172px]">
+                <Toggle
+                  label={autoOn ? 'Auto-Download an' : 'Auto-Download aus'}
+                  checked={autoOn}
+                  disabled={!item.url}
+                  onChange={(val) => void setSeriesOverride(item.id, { ...(own || {}), enabled: val })}
+                />
+              </div>
+            )}
 
-          {item.url && !isArchived(item) ? (
-            <Button
-              variant="quiet"
-              size="sm"
-              disabled={checking}
-              title={online?.checkedAt ? `Zuletzt geprüft ${formatRelativeTime(online.checkedAt)}` : undefined}
-              onClick={onCheck}
-            >
-              {checkLabel}
+            {item.url && !isArchived(item) ? (
+              <Button
+                variant="quiet"
+                size="sm"
+                disabled={checking}
+                title={online?.checkedAt ? `Zuletzt geprüft ${formatRelativeTime(online.checkedAt)}` : undefined}
+                onClick={onCheck}
+              >
+                {checkLabel}
+              </Button>
+            ) : null}
+            <Button variant="quiet" size="sm" onClick={onRules}>
+              Regeln
             </Button>
-          ) : null}
-          <Button variant="quiet" size="sm" onClick={onRules}>
-            Regeln
-          </Button>
-          <Button variant="ghost" size="sm" onClick={onEdit}>
-            Bearbeiten
-          </Button>
-        </div>
+            <Button variant="ghost" size="sm" onClick={onEdit}>
+              Bearbeiten
+            </Button>
+          </div>
+        )}
       </div>
     </li>
   )

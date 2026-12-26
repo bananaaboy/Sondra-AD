@@ -400,6 +400,26 @@ async function runE2E() {
       await page.locator('[data-series="orion"] [data-open] span[title]').evaluateAll((parts) => parts.map((part) => part.title)),
       ['Staffel 2: 1 von 3 ungesehenen geladen', 'Filme: 0 von 1 ungesehenen geladen'],
     )
+    // Mehrere Serien auf einmal: Es ändert sich nur, was gewählt wurde.
+    const ownRules = () => engine.store.getConfig().seriesOverrides
+    const rulesBefore = ownRules()
+    engine.store.saveConfig({ seriesOverrides: { ...rulesBefore, orion: { language: 'ger_dub', enabled: false } } })
+    await page.click('button:has-text("Mehrere anpassen")')
+    assert.equal(await page.locator('main [data-series] button:text-is("Regeln")').count(), 0)
+    assert.equal(await page.locator('button:has-text("Regeln anpassen")').isDisabled(), true)
+    await page.click('[role="toolbar"] button:text-is("Alle")')
+    await page.waitForSelector('[role="toolbar"]:has-text("2 Serien gewählt")')
+    await page.click('button:has-text("Regeln anpassen")')
+    await page.selectOption('dialog label:has-text("Videoqualität") select', { label: '720p (HD)' })
+    await page.selectOption('dialog label:has-text("Auto-Download") select', { label: 'Aus' })
+    await page.click('dialog button:has-text("Für 2 Serien übernehmen")')
+    await page.waitForSelector('[role="toolbar"]', { state: 'detached' })
+    assert.deepEqual(ownRules().orion, { language: 'ger_dub', enabled: false, videoPref: '720p' })
+    assert.equal(ownRules()[listed[0].id].videoPref, '720p')
+    await page.waitForFunction(() => document.querySelectorAll('main [data-series] [role="switch"][aria-checked="false"]').length === 2)
+    engine.store.saveConfig({ seriesOverrides: rulesBefore })
+    await page.reload({ waitUntil: 'networkidle' })
+
     await page.click('[data-series="orion"] button:has-text("Folgen wählen")')
     await page.waitForSelector('[data-season-chooser]:has-text("Orion")')
     await page.click('[data-season="2"] summary')

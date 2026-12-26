@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DEFAULT_USER_AGENT, isVirtualAdapterName } from '../api/extractors.js'
 import { detectLocalSondra } from './driveAuth.mjs'
+import { hasSound, packMp4 } from './mp4.mjs'
 
 const YTDLP_RELEASES = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/'
 const YTDLP_ASSET = { win32: 'yt-dlp.exe', darwin: 'yt-dlp_macos', linux: 'yt-dlp_linux' }[process.platform] ?? 'yt-dlp'
@@ -366,7 +367,9 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     maxBandwidthKbps = null,
     onProgress = null,
     signal = undefined,
+    apart = true,
   }) {
+    const wishes = arguments[0]
     const tool = await ensureYtdlp({ autoInstall: true })
     if (!tool) throw new Error('yt-dlp ist nicht installiert oder konnte nicht geladen werden.')
     const cfg = store.getConfig()
@@ -396,6 +399,8 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
         maxHeight > 0
           ? `b[height<=${maxHeight}][ext=mp4]/b[height<=${maxHeight}]/b[ext=mp4]/b`
           : 'b[ext=mp4]/b'
+      // Gute Auflösungen gibt es oft nur mit Bild und Ton getrennt. Ohne FFmpeg fügt Sondra AD beides selbst zusammen.
+      if (apart) formatExpr = `(bv*[vcodec^=avc1][ext=mp4][acodec=none]${maxHeight > 0 ? `[height<=${maxHeight}]` : ''},ba[ext=m4a])/${formatExpr}`
     }
 
     let refererOrigin = null
@@ -546,7 +551,22 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     if (!created || !fs.existsSync(created)) {
       throw new Error('yt-dlp hat keine Ausgabedatei erzeugt.')
     }
-    return created
+    if (ffmpegBin || !apart || mode === 'audio') return created
+
+    const mine = dirFiles.filter(({ name }) => path.parse(name).name === path.parse(nameFromPage ? created : outputPathNoExt + '.x').name)
+    const picture = mine.find(({ name }) => name.endsWith('.mp4'))?.full
+    const sound = mine.find(({ name }) => name.endsWith('.m4a'))?.full
+    if (picture && !sound && (await hasSound(picture))) return picture
+    if (!picture && !sound) return created
+    const both = `${created}.paar`
+    const packed = Boolean(picture && sound) && (await packMp4({ inputFiles: [picture, sound], outputFile: both, signal }))
+    for (const file of [picture, sound]) if (file) fs.rmSync(file, { force: true })
+    if (packed) {
+      fs.renameSync(both, picture)
+      return picture
+    }
+    if (signal?.aborted) throw new Error('Abgebrochen')
+    return downloadViaYtdlp({ ...wishes, apart: false })
   }
 
   /** So entsteht das gewünschte Tonformat; „original“ kopiert die Tonspur, wenn es geht. */
@@ -562,7 +582,7 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
   /** Nimmt nur den Ton aus einer geladenen Folge. */
   async function extractAudio({ inputFile, outputFile, audioFormat = 'original', signal }) {
     const bin = findFfmpeg()
-    if (!bin) return false
+    if (!bin) return /\.m4a$/i.test(outputFile) && packMp4({ inputFiles: [inputFile], outputFile, audioOnly: true, signal })
     for (const codec of AUDIO_CODECS[audioFormat] ?? AUDIO_CODECS.m4a) {
       const args = ['-y', '-i', inputFile, '-map', '0:a:0', '-vn', ...codec, outputFile]
       const res = await runProcess(bin, args, { timeoutMs: 60 * 60_000, signal })
@@ -619,11 +639,11 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
    * Packt eine bereits geladene Datei (z. B. MPEG-TS aus HLS-Segmenten oder fragmentiertes MP4)
    * ohne Neukodierung in ein normales MP4 mit vorgezogenem Index um, damit Google Drive,
    * Browser und Windows-Player sie direkt abspielen können. Klappt das Kopieren der
-   * Tonspur nicht, wird nur der Ton nach AAC umgewandelt.
+   * Tonspur nicht, wird nur der Ton nach AAC umgewandelt. Ohne FFmpeg packt Sondra AD selbst um.
    */
   async function remuxToMp4({ inputFile, outputFile, signal }) {
     const bin = findFfmpeg()
-    if (!bin) return false
+    if (!bin) return packMp4({ inputFiles: [inputFile], outputFile, signal })
     const attempt = async (audioArgs) => {
       try {
         fs.rmSync(outputFile, { force: true })
