@@ -8,8 +8,6 @@
  * geschrieben wird.
  */
 
-import fs from 'node:fs'
-import path from 'node:path'
 import { fetchReleaseCalendar, summarizeCalendarSeries } from '../api/extractors.js'
 import { addDays, airsOn, isTime, startsAt, todayYmd } from '../shared/calendarRules.mjs'
 import {
@@ -37,15 +35,12 @@ export function reachedCheck(at, now) {
   return wait === undefined ? null : at + wait
 }
 
-export function createReleaseCalendar({ dataDir, store, calendarStore, fetchCalendar = fetchReleaseCalendar }) {
-  const file = path.join(dataDir, 'release-kalender.json')
+export function createReleaseCalendar({ store, calendarStore, fetchCalendar = fetchReleaseCalendar }) {
+  const file = 'release-kalender.json'
   let cache = {}
-  try {
-    const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
-    for (const [id, had] of Object.entries(saved ?? {})) {
-      if (Array.isArray(had?.entries)) cache[id] = { ...had, entries: had.entries.map(normalizeFeedEntry).filter(Boolean) }
-    }
-  } catch {}
+  for (const [id, had] of Object.entries(store.vault.readJson(file, null) ?? {})) {
+    if (Array.isArray(had?.entries)) cache[id] = { ...had, entries: had.entries.map(normalizeFeedEntry).filter(Boolean) }
+  }
 
   /** Eben für die Auswahl geholte Kalender: Beim Hinzufügen müssen sie nicht noch einmal geladen werden. */
   const previews = new Map()
@@ -55,9 +50,7 @@ export function createReleaseCalendar({ dataDir, store, calendarStore, fetchCale
     const known = new Set(calendarStore.feeds().map((feed) => feed.id))
     cache = Object.fromEntries(Object.entries(cache).filter(([id]) => known.has(id)))
     try {
-      const tmp = `${file}.${process.pid}.tmp`
-      fs.writeFileSync(tmp, JSON.stringify(cache))
-      fs.renameSync(tmp, file)
+      store.vault.writeJson(file, cache)
     } catch {}
   }
   const announce = () => store.events.emit('change', { type: 'releases' })

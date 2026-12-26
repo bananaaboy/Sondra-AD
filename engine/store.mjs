@@ -3,10 +3,30 @@ import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import { isLocked, normalizeMerkItem, readSharedMerkliste, sharedSqliteBytes } from '../shared/merklisteMerge.mjs'
+import { looksLikeCookies, openVault, writeAtomic } from './vault.mjs'
 
 const MAX_LOGS = 3000
-/** Seit 1.1.1 kennt die Merkliste auch „Laufend“, „Hiatus“ und „Angekündigt“ (Fassung 2 der Einstellungen). */
-const CONFIG_VERSION = 3
+/** Was sich von Fassung zu Fassung geändert hat, steht bei `upgradeConfig`. */
+const CONFIG_VERSION = 4
+
+/** Zugangsdaten: Sie werden für sich verschlossen und verlassen den Dienst nie, auch nicht zur eigenen Oberfläche. */
+export const SECRET_KEYS = [
+  'webdavPassword',
+  'googleClientSecret',
+  'discordWebhookUrl',
+  'telegramBotToken',
+  'ntfyToken',
+  'pushoverAppToken',
+  'pushoverUserKey',
+  'remoteAccessToken',
+]
+/** Steht in der Oberfläche für ein gespeichertes Geheimnis. */
+export const HIDDEN = '••••••••'
+
+/** Die Einstellungen, wie die Oberfläche sie sieht. */
+export function visibleConfig(config) {
+  return { ...config, ...Object.fromEntries(SECRET_KEYS.map((key) => [key, config[key] ? HIDDEN : ''])) }
+}
 
 export function defaultConfig(dataDir) {
   const downloadsBase = path.join(os.homedir(), 'Downloads')
@@ -29,7 +49,7 @@ export function defaultConfig(dataDir) {
 
     language: 'auto',
     languagePriority: ['ger_dub', 'ger_sub', 'eng_sub'],
-    autoUpgradeLanguage: false,
+    autoUpgradeLanguage: true,
     waitForPreferredLanguage: false,
     languageWaitFallbackHours: 0,
     mode: 'video',
@@ -106,11 +126,30 @@ export function defaultConfig(dataDir) {
   }
 }
 
+const DEFAULTS = defaultConfig('')
+/** Das legt nur Sondra AD selbst fest. */
+const OWN_KEYS = new Set(['configVersion', 'cookiesFile', 'tempDir'])
+
+/** Was von außen als Änderung kommt: nur bekannte Einstellungen in ihrer Art. Ein unverändertes Geheimnis bleibt, wie es ist. */
+export function cleanPatch(patch) {
+  const kindOf = (value) => (Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value)
+  return Object.fromEntries(
+    Object.entries(patch && typeof patch === 'object' ? patch : {}).filter(
+      ([key, value]) =>
+        Object.hasOwn(DEFAULTS, key) &&
+        !OWN_KEYS.has(key) &&
+        kindOf(value) === kindOf(DEFAULTS[key]) &&
+        !(SECRET_KEYS.includes(key) && value === HIDDEN),
+    ),
+  )
+}
+
 /**
  * 2: Wer bisher „Am Schauen“ überwachte, bekam auch laufende, pausierende und angekündigte Serien
  *    geladen, denn die Merkliste kannte dafür nur diesen einen Status. Das soll so bleiben.
  * 3: „Auf Wunschsprache warten“ war ab Werk an, und zwar ohne Ende: Gab es eine Folge nur in einer anderen Sprache,
  *    lud sie nie. Jetzt kommt die nächste aus der eigenen Reihenfolge; wer warten will, schaltet es ein.
+ * 4: Gibt es eine geladene Folge später in der bevorzugten Sprache, ersetzt diese die alte. Das war ab Werk aus.
  */
 function upgradeConfig(saved) {
   if (saved.configVersion >= CONFIG_VERSION) return saved
@@ -118,47 +157,81 @@ function upgradeConfig(saved) {
   return {
     ...saved,
     configVersion: CONFIG_VERSION,
-    waitForPreferredLanguage: false,
+    autoUpgradeLanguage: true,
+    ...(saved.configVersion >= 3 ? {} : { waitForPreferredLanguage: false }),
     ...(statuses?.includes('watching')
       ? { watchStatuses: [...new Set([...statuses, 'ongoing', 'hiatus', 'upcoming'])] }
       : {}),
   }
 }
 
-function writeAtomic(filePath, content) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmp, content)
-  fs.renameSync(tmp, filePath)
-}
-
-function readJsonSafe(filePath, fallback) {
-  try {
-    if (!fs.existsSync(filePath)) return fallback
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'))
-  } catch {
-    return fallback
-  }
-}
-
-export function createStore(dataDir) {
+export function createStore(dataDir, vaultOptions = {}) {
   fs.mkdirSync(dataDir, { recursive: true })
+  const { vault, sealer, openAuth } = openVault(dataDir, vaultOptions)
   const events = new EventEmitter()
   events.setMaxListeners(100)
 
-  const configFile = path.join(dataDir, 'config.json')
-  const queueFile = path.join(dataDir, 'queue.json')
-  const historyFile = path.join(dataDir, 'episodes-index.json')
-  const merkSqliteFile = path.join(dataDir, 'Sondra-Merkliste.sqlite')
-  const merkMetaFile = path.join(dataDir, 'merkliste-meta.json')
-  const actsFile = path.join(dataDir, 'wrapped-downloads.json')
-  const logsFile = path.join(dataDir, 'logs.jsonl')
+  const configFile = 'config.json'
+  const queueFile = 'queue.json'
+  const historyFile = 'episodes-index.json'
+  const merkSqliteFile = 'Sondra-Merkliste.sqlite'
+  const merkMetaFile = 'merkliste-meta.json'
+  const actsFile = 'wrapped-downloads.json'
+  const logsFile = 'logs.jsonl'
+  const cookiesFile = 'cookies.txt'
 
   const defaults = defaultConfig(dataDir)
-  let config = { ...defaults, ...upgradeConfig(readJsonSafe(configFile, {})) }
+  let secretsLost = false
+  const readConfig = () => {
+    const { geheim, ...saved } = vault.readJson(configFile, null) ?? {}
+    if (!geheim) return saved
+    try {
+      return { ...saved, ...JSON.parse(sealer.open(configFile, Buffer.from(geheim, 'base64')).toString('utf8')) }
+    } catch {
+      secretsLost = true
+      return saved
+    }
+  }
+  const writeConfig = () => {
+    const secrets = Object.fromEntries(SECRET_KEYS.filter((key) => config[key]).map((key) => [key, config[key]]))
+    const open = Object.fromEntries(Object.entries(config).filter(([key]) => !SECRET_KEYS.includes(key)))
+    vault.writeJson(configFile, { ...open, geheim: sealer.seal(configFile, JSON.stringify(secrets)).toString('base64') })
+  }
+  const saved = readConfig()
+  let config = { ...defaults, ...upgradeConfig(saved) }
+
+  /** Die Cookies für yt-dlp. In den Einstellungen steht nur, dass es sie gibt. */
+  const getCookies = () => {
+    try {
+      const file = path.join(dataDir, cookiesFile)
+      return config.cookiesFile && fs.existsSync(file) ? sealer.open(cookiesFile, fs.readFileSync(file)).toString('utf8') : ''
+    } catch {
+      return ''
+    }
+  }
+  const writeCookies = (text) => {
+    const file = path.join(dataDir, cookiesFile)
+    if (text) writeAtomic(file, sealer.seal(cookiesFile, text))
+    else fs.rmSync(file, { force: true })
+  }
+  // Bis 1.1.4 stand hier ein Pfad, und der konnte überallhin zeigen.
+  if (config.cookiesFile && config.cookiesFile !== cookiesFile) {
+    const before = config.cookiesFile
+    config.cookiesFile = cookiesFile
+    if (!getCookies()) {
+      let text = ''
+      try {
+        text = fs.readFileSync(before, 'utf8')
+      } catch {}
+      if (looksLikeCookies(text)) writeCookies(text)
+      else config.cookiesFile = ''
+    }
+  }
+  if (Object.keys(saved).length > 0) writeConfig()
   fs.mkdirSync(config.tempDir, { recursive: true })
 
-  let queue = Array.isArray(readJsonSafe(queueFile, [])) ? readJsonSafe(queueFile, []) : []
+  let queue = vault.readJson(queueFile, [])
+  if (!Array.isArray(queue)) queue = []
   for (const job of queue) {
     if (job.status === 'downloading' || job.status === 'uploading' || job.status === 'processing') {
       job.status = 'queued'
@@ -169,7 +242,7 @@ export function createStore(dataDir) {
     }
   }
 
-  let episodeIndex = readJsonSafe(historyFile, { downloaded: {}, archived: {} })
+  let episodeIndex = vault.readJson(historyFile, null) ?? {}
   if (!episodeIndex.downloaded || typeof episodeIndex.downloaded !== 'object') episodeIndex.downloaded = {}
   if (!episodeIndex.archived || typeof episodeIndex.archived !== 'object') episodeIndex.archived = {}
   if (!episodeIndex.skipped || typeof episodeIndex.skipped !== 'object') episodeIndex.skipped = {}
@@ -177,33 +250,33 @@ export function createStore(dataDir) {
   let merkItems = []
   let merkRemoved = {}
   let merkAppState = {}
-  if (fs.existsSync(merkSqliteFile)) {
-    const parsed = readSharedMerkliste(new Uint8Array(fs.readFileSync(merkSqliteFile)))
+  const merkBytes = vault.read(merkSqliteFile)
+  if (merkBytes?.length > 0) {
+    const parsed = readSharedMerkliste(new Uint8Array(merkBytes))
     if (parsed) {
       merkItems = parsed.items
       merkRemoved = parsed.removed
       merkAppState = parsed.appState
+    } else {
+      vault.setAside(merkSqliteFile)
     }
   }
-  const merkMeta = readJsonSafe(merkMetaFile, { lastSyncAt: 0, lastCheckAt: 0, nextCheckAt: 0 })
+  const merkMeta = vault.readJson(merkMetaFile, null) ?? { lastSyncAt: 0, lastCheckAt: 0, nextCheckAt: 0 }
 
-  let logs = []
-  if (fs.existsSync(logsFile)) {
+  let logs = vault
+    .readLines(logsFile)
+    .slice(-MAX_LOGS)
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line)]
+      } catch {
+        return []
+      }
+    })
+  const writeLogs = () => {
     try {
-      const lines = fs.readFileSync(logsFile, 'utf8').split('\n').filter(Boolean)
-      logs = lines
-        .slice(-MAX_LOGS)
-        .map((line) => {
-          try {
-            return JSON.parse(line)
-          } catch {
-            return null
-          }
-        })
-        .filter(Boolean)
-    } catch {
-      logs = []
-    }
+      vault.writeLines(logsFile, logs.map((entry) => JSON.stringify(entry)))
+    } catch {}
   }
 
   let saveQueueTimer = null
@@ -212,7 +285,7 @@ export function createStore(dataDir) {
       clearTimeout(saveQueueTimer)
       saveQueueTimer = null
     }
-    writeAtomic(queueFile, JSON.stringify(queue, null, 2))
+    vault.writeJson(queueFile, queue)
   }
   const scheduleSaveQueue = () => {
     if (saveQueueTimer) return
@@ -227,8 +300,8 @@ export function createStore(dataDir) {
         fs.mkdirSync(config.tempDir, { recursive: true })
       } catch {}
     }
-    writeAtomic(configFile, JSON.stringify(config, null, 2))
-    events.emit('change', { type: 'config', config })
+    writeConfig()
+    events.emit('change', { type: 'config' })
     return config
   }
 
@@ -240,7 +313,7 @@ export function createStore(dataDir) {
     merkRemoved = { ...removed }
     merkAppState = { ...appState }
     const bytes = sharedSqliteBytes(merkItems, merkRemoved, merkAppState)
-    writeAtomic(merkSqliteFile, Buffer.from(bytes))
+    vault.write(merkSqliteFile, Buffer.from(bytes))
     events.emit('change', { type: 'merkliste', count: merkItems.length })
     // Sendetage stehen auf den Serien: der Kalender zeigt sie an.
     if (airingKey(merkItems) !== calendarBefore) events.emit('change', { type: 'calendar' })
@@ -249,12 +322,12 @@ export function createStore(dataDir) {
 
   const updateMerkMeta = (patch) => {
     Object.assign(merkMeta, patch)
-    writeAtomic(merkMetaFile, JSON.stringify(merkMeta, null, 2))
+    vault.writeJson(merkMetaFile, merkMeta)
     events.emit('change', { type: 'meta', meta: { ...merkMeta } })
   }
 
   const saveEpisodeIndex = () => {
-    writeAtomic(historyFile, JSON.stringify(episodeIndex, null, 2))
+    vault.writeJson(historyFile, episodeIndex)
     events.emit('change', { type: 'episodes' })
   }
 
@@ -277,12 +350,10 @@ export function createStore(dataDir) {
     logs.push(record)
     if (logs.length > MAX_LOGS) {
       logs = logs.slice(-MAX_LOGS)
-      try {
-        writeAtomic(logsFile, logs.map((l) => JSON.stringify(l)).join('\n') + '\n')
-      } catch {}
+      writeLogs()
     } else {
       try {
-        fs.appendFileSync(logsFile, JSON.stringify(record) + '\n')
+        vault.appendLine(logsFile, JSON.stringify(record))
       } catch {}
     }
     events.emit('log', record)
@@ -294,9 +365,7 @@ export function createStore(dataDir) {
     const before = logs.length
     logs = logs.filter((l) => l.id !== target)
     if (logs.length !== before) {
-      try {
-        writeAtomic(logsFile, logs.length > 0 ? logs.map((l) => JSON.stringify(l)).join('\n') + '\n' : '')
-      } catch {}
+      writeLogs()
       events.emit('change', { type: 'logs-updated', id: target })
       return true
     }
@@ -305,7 +374,7 @@ export function createStore(dataDir) {
 
   const clearLogs = () => {
     logs = []
-    writeAtomic(logsFile, '')
+    writeLogs()
     events.emit('change', { type: 'logs-cleared' })
   }
 
@@ -413,23 +482,23 @@ export function createStore(dataDir) {
     ...(job.totalBytes > 0 ? { n: job.totalBytes } : {}),
   })
   const countable = (job) => job.status === 'completed' && !job.isUpgrade && typeof job.completedAt === 'number'
-  const savedActs = readJsonSafe(actsFile, null)
+  const savedActs = vault.readJson(actsFile, null)
   // Beim ersten Start mit dieser Funktion zählen die noch in der Warteschlange stehenden fertigen Folgen mit.
   let downloadActs = Array.isArray(savedActs) ? savedActs : queue.filter(countable).map(actOf)
-  if (!Array.isArray(savedActs) && downloadActs.length > 0) writeAtomic(actsFile, JSON.stringify(downloadActs))
+  if (!Array.isArray(savedActs) && downloadActs.length > 0) vault.writeJson(actsFile, downloadActs)
 
   const noteDownload = (job) => {
     if (!countable(job) || downloadActs.some((act) => act.id === `dl:ad:${job.id}`)) return
     const oldest = new Date(new Date().getFullYear() - 2, 0, 1).getTime()
     downloadActs = [...downloadActs.filter((act) => act.t >= oldest), actOf(job)]
-    writeAtomic(actsFile, JSON.stringify(downloadActs))
+    vault.writeJson(actsFile, downloadActs)
     events.emit('change', { type: 'download-act' })
   }
 
   const dropDownloadActsBefore = (at) => {
     if (!at || !downloadActs.some((act) => act.t <= at)) return
     downloadActs = downloadActs.filter((act) => act.t > at)
-    writeAtomic(actsFile, JSON.stringify(downloadActs))
+    vault.writeJson(actsFile, downloadActs)
   }
 
   const markEpisodeArchived = (seriesId, season, episode, info) => {
@@ -506,10 +575,36 @@ export function createStore(dataDir) {
   }
 
   flushQueue()
+  vault.onLost((name) =>
+    addLog({
+      category: 'system',
+      level: 'warn',
+      title: 'Datei beschädigt',
+      message: `${name} ließ sich nicht lesen und liegt jetzt im Ordner „Unlesbar“ bei den Daten. Sondra AD hat an dieser Stelle neu angefangen.`,
+    }),
+  )
+  if (secretsLost) {
+    addLog({
+      category: 'system',
+      level: 'warn',
+      title: 'Zugangsdaten bitte neu eingeben',
+      message: 'Passwörter und Schlüssel sind an den PC gebunden, an dem Sie sie eingegeben haben. Hier lassen sie sich nicht öffnen.',
+    })
+  }
 
   return {
     dataDir,
+    vault,
+    sealer,
+    openAuth,
     events,
+    getCookies,
+    renewCookies: writeCookies,
+    /** Leerer Text nimmt die Cookies weg. */
+    setCookies: (text) => {
+      writeCookies(text)
+      return saveConfig({ cookiesFile: text ? cookiesFile : '' })
+    },
     getConfig: () => ({ ...config }),
     saveConfig,
     getQueue: () => queue.map((item) => ({ ...item })),

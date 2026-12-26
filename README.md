@@ -39,8 +39,8 @@ Windows merkt sich Symbole nach ihrem Pfad und zeigt sonst auch nach einem Updat
 Sondra AD unterstützt drei Wege zur Anmeldung, damit sowohl lokale Windows-Rechner als auch entfernte Server ohne Bildschirm unkompliziert eingerichtet werden können:
 
 1. **Übernahme aus einer lokalen Sondra-App:** Erkennt eine bestehende Installation unter `%APPDATA%\Sondra` automatisch und übernimmt Google-Drive-Anmeldung, Merkliste (`Sondra.sqlite`), Cookie-Quelle, Netzwerkadapter sowie vorhandene `yt-dlp`- und `ffmpeg`-Werkzeuge mit einem Klick. Ist in Sondra eine PIN gesetzt, ist die Merkliste verschlüsselt; Sondra AD sagt das und nennt den Weg über Google Drive.
-2. **Direkte Anmeldung im Browser:** Öffnet den OAuth-PKCE-Ablauf lokal und speichert den Schlüssel verschlüsselt über die Betriebssystem-Schlüsselverwaltung.
-3. **Mit anderem Gerät koppeln (`SONDRA-AD-PAIR-1.`):** Exportiert Anmeldung, Cookies und Grundeinstellungen auf dem Hauptrechner mit Passwort (PBKDF2-SHA256 + AES-256-GCM) zur direkten Übernahme auf einem Server oder zweiten Laptop — ganz ohne Browser auf dem Zielgerät.
+2. **Direkte Anmeldung im Browser:** Öffnet den OAuth-PKCE-Ablauf lokal und speichert die Anmeldung verschlüsselt, siehe [Sicherheit](#sicherheit).
+3. **Mit anderem Gerät koppeln (`SONDRA-AD-PAIR-2.`):** Exportiert Anmeldung, Cookies und Grundeinstellungen auf dem Hauptrechner, geschützt mit einem Kopplungscode ab 12 Zeichen (scrypt + AES-256-GCM), zur direkten Übernahme auf einem Server oder zweiten Laptop — ganz ohne Browser auf dem Zielgerät.
 
 Zusätzlich trägt sich Sondra AD mit einem ECDSA-P-256-signierten Geräteeintrag unter `Sondra/Geräte/` ein.
 
@@ -52,6 +52,7 @@ Zusätzlich trägt sich Sondra AD mit einem ECDSA-P-256-signierten Geräteeintra
 - **Hoster-Reihenfolge:** Prüft bei AniWorld- und SerienStream-Episoden nacheinander `VOE`, `FileMoon`, `Vidmoly`, `Streamtape`, `Vidoza` und `Doodstream` (Reihenfolge frei anpassbar) sowie `yt-dlp` für weitere Quellen. Antwortet ein Hoster mit einem Fehler oder abgebrochenem Stream, wechselt Sondra AD sofort zum nächsten Spiegelserver. Gibt keiner das Video heraus, steht bei jedem, woran es lag.
 - **Gründe statt Fehlversuche:** Kennt die Seite eine Folge nicht, führt sie dort noch keinen Stream, lehnt sie automatische Abrufe ab oder antwortet sie gar nicht, steht genau das in der Warteschlange, der Merkliste und dem Protokoll (`engine/reasons.mjs`). Nichts davon zählt als Fehlversuch: Sondra AD sieht erst bald und dann seltener wieder nach und fragt eine stumme Seite nur einmal für alle. Nie kommt eine andere Folge an die Stelle der verlangten.
 - **Sprache:** Fehlt die gewählte Sprache oder gibt kein Hoster sie heraus, lädt gleich die nächste aus der eigenen Reihenfolge, auch beim Auto-Upgrade. Wer lieber wartet, schaltet **Auf Wunschsprache warten** ein, mit oder ohne Frist; `Andere Sprache laden` in der Warteschlange nimmt eine wartende Folge trotzdem sofort.
+- **Tausch gegen die Wunschsprache:** Gibt es eine geladene Folge später in einer Sprache, die weiter vorn steht, lädt Sondra AD sie neu. Erst wenn die neue Datei liegt, geht die alte: von der Festplatte und von WebDAV ganz, in Google Drive in den Papierkorb. Gefragt wird jede Folge höchstens einmal am Tag. Gesehenes, selbst in dieser Sprache Ausgesuchtes und von Hand Gelöschtes bleibt, wie es ist.
 - **Regeln je Serie:** Sprache, Qualität, Umfang, Vorrat und Speicherbudget lassen sich für jede Serie eigens festlegen, über `Mehrere anpassen` in der Merkliste auch für viele auf einmal.
 - **Normales MP4 ohne FFmpeg:** HLS-Mitschnitte (MPEG-TS) und Streams mit getrennter Tonspur packt Sondra AD selbst ohne Neukodierung in ein MP4 (`engine/mp4.mjs`). FFmpeg braucht es nur zum Verkleinern fürs Archiv, für MP3 und andere Tonformate und für seltene Verschlüsselungen.
 - **Exponentielle Wiederholung:** Abgebrochene und fehlgeschlagene Downloads werden automatisch mit wachsendem Abstand erneut versucht und bei zurückkehrender Internetverbindung sofort wieder aufgenommen.
@@ -101,9 +102,20 @@ Optionale Umgebungsvariablen für den Server-Betrieb:
 | `SONDRA_AD_PORT` | HTTP-Port der Oberfläche und API (Standard: `47210`) |
 | `SONDRA_AD_HOST` | Bind-Adresse, z. B. `127.0.0.1` oder `0.0.0.0` im Heimnetz |
 | `SONDRA_AD_DATA_DIR` | Pfad für Konfiguration, SQLite-Merkliste und Protokolle |
-| `SONDRA_AD_ACCESS_TOKEN` | Zugriffsschlüssel für den geschützten Fernzugriff im Browser |
+| `SONDRA_AD_ACCESS_TOKEN` | Eigener Zugangsschlüssel. Ohne ihn legt der Server beim ersten Start einen an |
+| `SONDRA_AD_KEY_FILE` | Ort des Schlüssels für die Daten, etwa ein eingehängtes Geheimnis statt `.vault-key` im Datenordner |
 | `SONDRA_GOOGLE_CLIENT_ID` | Eigene Google-OAuth-Client-ID (Typ „Desktop-App“) |
 | `SONDRA_GOOGLE_CLIENT_SECRET` | Zugehöriger Google-OAuth-Client-Schlüssel |
+
+Der Server verlangt immer einen Zugangsschlüssel. Beim ersten Start steht im Terminal ein Link, der den Browser einmal anmeldet; später zeigt `npm start -- --show-key` den Schlüssel. Über das Internet gehört ein Proxy mit HTTPS davor. Er muss `Host` oder `X-Forwarded-Host` und `X-Forwarded-Proto` weitergeben.
+
+## Sicherheit
+
+- **Daten:** Einstellungen, Merkliste, Warteschlange, Verlauf, Protokoll, Kalender, Cookies und Google-Anmeldung liegen verschlüsselt im Datenordner (AES-256-GCM, `engine/vault.mjs`). Beim ersten Start nach einem Update werden die offenen Dateien älterer Versionen umgestellt; ältere Versionen können sie danach nicht mehr lesen.
+- **Schlüssel:** In der installierten App verschließt ihn Windows für das eigene Benutzerkonto. Kopiert man nur den Ordner auf einen anderen PC, geht er dort nicht auf; dafür gibt es die Kopplung. Auf dem Server liegt er in `.vault-key`, lesbar nur für das Konto des Dienstes. Die portable Fassung hat ihn bei den Daten; wer den Stick findet, kann also die Merkliste lesen. Zugangsdaten verschließt dort Windows, an einem anderen PC sind sie neu einzugeben.
+- **Was offen bleibt:** die geladenen Videos, das Startprotokoll `sondra-ad.log`, die Fensterposition und, solange yt-dlp läuft, dessen Cookie-Datei.
+- **Der lokale Dienst** beantwortet nur das eigene Fenster und angemeldete Browser, keine fremden Webseiten. Gespeicherte Geheimnisse gibt er nicht wieder heraus.
+- **Verbindungen:** Zertifikate werden überall geprüft. Links aus dem Internet führen nicht ins Heimnetz, und nur Video- und Tondateien werden abgelegt.
 
 ## Entwicklung & Prüfung
 
@@ -112,7 +124,7 @@ Optionale Umgebungsvariablen für den Server-Betrieb:
 | `npm run dev` | Vite-Entwicklungsserver |
 | `npm run typecheck` | TypeScript-Typprüfung ohne Dateiausgabe |
 | `npm run build` | Produktionsbündel nach `dist/` bauen |
-| `npm run verify` | Vollständige Funktionsprüfung (Symbole und Verknüpfungen, SQLite-Merkliste, Kalender und Release-Kalender, Kopplungspaket, Geräte-Signatur, Hoster-Fallback, Gründe und Auswahl aus einem Serienlink, Laden in Teilen, Resumable-Upload, WebDAV, Staffel-Erkennung, Speicherbereinigung, volle Ziele und gleiche Namen, Archiv, Updates und Beenden der Windows-App) |
+| `npm run verify` | Vollständige Funktionsprüfung (Symbole und Verknüpfungen, SQLite-Merkliste, Kalender und Release-Kalender, Kopplungspaket, Verschlüsselung und Umstellung alter Daten, Zugriffsschutz, Geräte-Signatur, Hoster-Fallback, Gründe und Auswahl aus einem Serienlink, Laden in Teilen, Resumable-Upload, WebDAV, Staffel-Erkennung, Speicherbereinigung, volle Ziele und gleiche Namen, Archiv, Updates und Beenden der Windows-App) |
 | `npm run verify:e2e` | Browser-End-to-End-Prüfung (App-Modus und statische Download-/Datenschutz-/Lizenz-Website) |
 | `npm run build:desktop` | Windows-Installer (`NSIS`) und portable Fassung bauen |
 | `node scripts/build-desktop.mjs --store` | MSIX-Paket für den Microsoft Store bauen |

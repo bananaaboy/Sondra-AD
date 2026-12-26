@@ -113,21 +113,21 @@ export function computeDirectoryBytes(dirPath) {
   return { bytes, files }
 }
 
-export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetch }) {
+export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
   const apiBase = () => process.env.SONDRA_DRIVE_API_BASE || 'https://www.googleapis.com/drive/v3'
   const uploadBase = () => process.env.SONDRA_DRIVE_UPLOAD_BASE || 'https://www.googleapis.com/upload/drive/v3'
 
   const folderCache = new Map()
-  const deviceKeyFile = path.join(dataDir, 'device-identity.json')
+  const deviceKeyFile = 'device-identity.json'
   let deviceKeys = null
   let deviceCreated = Date.now()
   let deviceRecordFileId = null
 
   async function ensureDeviceKeys() {
     if (deviceKeys) return deviceKeys
-    if (fs.existsSync(deviceKeyFile)) {
+    const saved = store.vault.readJson(deviceKeyFile, null)
+    if (saved) {
       try {
-        const saved = JSON.parse(fs.readFileSync(deviceKeyFile, 'utf8'))
         if (saved?.privateJwk && saved?.publicJwk) {
           deviceKeys = await importStoredKeys(saved.privateJwk, saved.publicJwk)
           deviceCreated = Number(saved.created) || Date.now()
@@ -138,20 +138,11 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     }
     const generated = await makeExportableKeys()
     deviceCreated = Date.now()
-    fs.mkdirSync(dataDir, { recursive: true })
-    fs.writeFileSync(
-      deviceKeyFile,
-      JSON.stringify(
-        {
-          privateJwk: generated.privateJwk,
-          publicJwk: generated.publicJwk,
-          created: deviceCreated,
-        },
-        null,
-        2,
-      ),
-      { mode: 0o600 },
-    )
+    store.vault.writeJson(deviceKeyFile, {
+      privateJwk: generated.privateJwk,
+      publicJwk: generated.publicJwk,
+      created: deviceCreated,
+    })
     deviceKeys = generated
     return deviceKeys
   }
@@ -578,12 +569,9 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
    * ".mp4" wirklich ein MP4 steckt. Liefert die defekten Dateien zurück (z. B. MPEG-TS
    * unter .mp4-Namen, HTML-Fehlerseiten), damit sie repariert oder neu geladen werden.
    */
-  const mediaCheckFile = path.join(dataDir, 'drive-media-checks.json')
+  const mediaCheckFile = 'drive-media-checks.json'
   async function findBrokenDriveMedia(tree, { limit = 60 } = {}) {
-    let checked = {}
-    try {
-      checked = JSON.parse(fs.readFileSync(mediaCheckFile, 'utf8')) || {}
-    } catch {}
+    const checked = store.vault.readJson(mediaCheckFile, null) ?? {}
     const candidates = tree.files.filter(
       (f) =>
         f.path.startsWith('Serien/') &&
@@ -607,20 +595,17 @@ export function createDriveService({ dataDir, store, driveAuth, fetchImpl = fetc
     }
     if (changed) {
       try {
-        fs.writeFileSync(mediaCheckFile, JSON.stringify(checked))
+        store.vault.writeJson(mediaCheckFile, checked)
       } catch {}
     }
     return broken
   }
 
   function markMediaChecked(file) {
-    let checked = {}
-    try {
-      checked = JSON.parse(fs.readFileSync(mediaCheckFile, 'utf8')) || {}
-    } catch {}
+    const checked = store.vault.readJson(mediaCheckFile, null) ?? {}
     checked[file.id] = file.modifiedTime
     try {
-      fs.writeFileSync(mediaCheckFile, JSON.stringify(checked))
+      store.vault.writeJson(mediaCheckFile, checked)
     } catch {}
   }
 

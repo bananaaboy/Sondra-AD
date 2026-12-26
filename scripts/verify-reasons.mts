@@ -227,7 +227,7 @@ export async function verifyReasons(workDir: string) {
   const { store, scheduler, worker } = engine
   const screen = follow(engine.url)
   const call = async (route: string, body: unknown) => {
-    const res = await fetch(`${engine.url}api/ad/${route}`, { method: 'POST', body: JSON.stringify(body) })
+    const res = await fetch(`${engine.url}api/ad/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
     return { status: res.status, ...((await res.json()) as Record<string, any>) }
   }
   const jobAt = (address: string) => store.getQueue().find((job) => job.url === `${site.base}/${address}`)

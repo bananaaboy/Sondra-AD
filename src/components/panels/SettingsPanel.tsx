@@ -22,7 +22,7 @@ import { PanelHead } from '../PageHead'
 import { LookPart } from '../settings/LookPart'
 import { Group, PartArt, PartMark, PARTS, partOf } from '../settings/parts'
 import { APP_VERSION, openWhatsNew } from '../WhatsNew'
-import { Button, Card, Dialog, Field, ManyChoice, Notice, Reveal, Select, TextInput, Toggle } from '../ui/primitives'
+import { Button, Card, Dialog, Field, ManyChoice, Notice, Reveal, SecretInput, Select, TextInput, Toggle } from '../ui/primitives'
 
 type PushServiceTab = 'discord' | 'telegram' | 'ntfy' | 'pushover'
 
@@ -34,6 +34,25 @@ const LANG_LABELS: Record<string, string> = {
 
 const LINK_BUTTON =
   'press inline-flex items-center justify-center rounded-nav bg-raised px-[12px] py-[8px] text-small font-medium text-ink ring-1 ring-inset ring-rule hover:bg-panel-soft'
+
+/** So lang muss ein Kopplungscode sein, siehe `engine/driveAuth.mjs`. */
+const PAIRING_MIN = 12
+
+/** Ein Code zum Abtippen: 16 Zeichen, ohne solche, die man verwechselt. */
+function suggestCode(): string {
+  const letters = 'abcdefghjkmnpqrstuvwxyz23456789'
+  const code: string[] = []
+  while (code.length < 16) {
+    const [byte] = crypto.getRandomValues(new Uint8Array(1))
+    // Der Rest würde die ersten Buchstaben bevorzugen.
+    if (byte < 248) code.push(letters[byte % letters.length])
+  }
+  return code.join('').replace(/(.{4})(?=.)/g, '$1-')
+}
+
+/** Über `http://` liest jeder im selben Netz Zugangsdaten mit. */
+const plainHint = (address?: string) =>
+  /^http:\/\//i.test(address?.trim() ?? '') ? 'Ohne https gehen die Zugangsdaten unverschlüsselt durchs Netz.' : undefined
 
 /** Neben der Spalte ist ab hier Platz für den Teil; darunter ist die Seite eine Liste, und ein Teil öffnet an ihrer Stelle. */
 const WIDE = '(min-width: 860px)'
@@ -242,7 +261,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
       await apiCall('cookies/upload', { body: { content: cookiesText } })
       setCookiesText('')
       await bootstrap()
-      setInfoMsg('cookies.txt wurde hinterlegt.')
+      setInfoMsg(cookiesText.trim() ? 'cookies.txt ist verschlüsselt gespeichert.' : 'Die Cookies sind weg.')
     } catch (err) {
       setInfoMsg(err instanceof Error ? err.message : String(err))
     } finally {
@@ -473,11 +492,11 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
                 />
               </Field>
               <Field label="Client-Secret">
-                <TextInput
-                  type="password"
+                <SecretInput
+                  label="Client-Secret"
+                  stored={Boolean(config.googleClientSecret)}
                   placeholder="GOCSPX-…"
-                  value={config.googleClientSecret}
-                  onChange={(e) => void updateConfig({ googleClientSecret: e.target.value })}
+                  onSave={(value) => updateConfig({ googleClientSecret: value })}
                 />
               </Field>
             </div>
@@ -566,7 +585,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
           </div>
 
           <div className="flex flex-col gap-[12px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0">
-            <h4 className="m-0 text-body font-semibold text-ink">Sprach-Priorität & Auto-Upgrade</h4>
+            <h4 className="m-0 text-body font-semibold text-ink">Reihenfolge der Sprachen</h4>
             <p className="m-0 max-w-[32em] text-small leading-[1.5] text-muted">
               Gilt bei „Automatisch“ und wenn die bevorzugte Sprache fehlt.
             </p>
@@ -614,8 +633,8 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
                 onChange={(val) => void updateConfig({ waitForPreferredLanguage: val })}
               />
               <Toggle
-                label="Auto-Upgrade auf bessere Sprache"
-                hint="Lädt zunächst eine verfügbare Sprache und ersetzt die Datei später automatisch durch eine höher priorisierte."
+                label="Später gegen die Wunschsprache tauschen"
+                hint="Gibt es eine geladene Folge später in Ihrer Sprache, lädt Sondra AD sie neu und löscht die alte."
                 checked={Boolean(config.autoUpgradeLanguage)}
                 onChange={(val) => void updateConfig({ autoUpgradeLanguage: val })}
               />
@@ -740,7 +759,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
                 </Button>
               </div>
               <div className="grid grid-cols-1 gap-[14px] sm:grid-cols-2">
-                <Field label="WebDAV-URL">
+                <Field label="WebDAV-URL" hint={plainHint(config.webdavUrl)}>
                   <TextInput
                     placeholder="https://nas.local/remote.php/dav/files/name"
                     value={config.webdavUrl || ''}
@@ -761,10 +780,10 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
                   />
                 </Field>
                 <Field label="Passwort / App-Passwort">
-                  <TextInput
-                    type="password"
-                    value={config.webdavPassword || ''}
-                    onChange={(e) => void updateConfig({ webdavPassword: e.target.value })}
+                  <SecretInput
+                    label="WebDAV-Passwort"
+                    stored={Boolean(config.webdavPassword)}
+                    onSave={(value) => updateConfig({ webdavPassword: value })}
                   />
                 </Field>
               </div>
@@ -1024,10 +1043,11 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
 
             {pushTab === 'discord' ? (
               <Field label="Discord-Webhook (optional)">
-                <TextInput
+                <SecretInput
+                  label="Discord-Webhook"
+                  stored={Boolean(config.discordWebhookUrl)}
                   placeholder="https://discord.com/api/webhooks/…"
-                  value={config.discordWebhookUrl}
-                  onChange={(e) => void updateConfig({ discordWebhookUrl: e.target.value })}
+                  onSave={(value) => updateConfig({ discordWebhookUrl: value })}
                 />
               </Field>
             ) : null}
@@ -1035,11 +1055,11 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
             {pushTab === 'telegram' ? (
               <div className="grid grid-cols-1 gap-[14px] sm:grid-cols-2">
                 <Field label="Telegram Bot-Token">
-                  <TextInput
-                    type="password"
+                  <SecretInput
+                    label="Telegram Bot-Token"
+                    stored={Boolean(config.telegramBotToken)}
                     placeholder="123456:ABC-DEF…"
-                    value={config.telegramBotToken || ''}
-                    onChange={(e) => void updateConfig({ telegramBotToken: e.target.value })}
+                    onSave={(value) => updateConfig({ telegramBotToken: value })}
                   />
                 </Field>
                 <Field label="Telegram Chat-ID">
@@ -1054,7 +1074,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
 
             {pushTab === 'ntfy' ? (
               <div className="grid grid-cols-1 gap-[14px] sm:grid-cols-2">
-                <Field label="ntfy-Themen-URL">
+                <Field label="ntfy-Themen-URL" hint={plainHint(config.ntfyUrl)}>
                   <TextInput
                     placeholder="https://ntfy.sh/mein-sondra-thema"
                     value={config.ntfyUrl || ''}
@@ -1062,11 +1082,11 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
                   />
                 </Field>
                 <Field label="Zugriffs-Token (optional)">
-                  <TextInput
-                    type="password"
+                  <SecretInput
+                    label="ntfy-Token"
+                    stored={Boolean(config.ntfyToken)}
                     placeholder="tk_…"
-                    value={config.ntfyToken || ''}
-                    onChange={(e) => void updateConfig({ ntfyToken: e.target.value })}
+                    onSave={(value) => updateConfig({ ntfyToken: value })}
                   />
                 </Field>
               </div>
@@ -1075,17 +1095,17 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
             {pushTab === 'pushover' ? (
               <div className="grid grid-cols-1 gap-[14px] sm:grid-cols-2">
                 <Field label="Pushover App-Token">
-                  <TextInput
-                    type="password"
-                    value={config.pushoverAppToken || ''}
-                    onChange={(e) => void updateConfig({ pushoverAppToken: e.target.value })}
+                  <SecretInput
+                    label="Pushover App-Token"
+                    stored={Boolean(config.pushoverAppToken)}
+                    onSave={(value) => updateConfig({ pushoverAppToken: value })}
                   />
                 </Field>
                 <Field label="Pushover User-Key">
-                  <TextInput
-                    type="password"
-                    value={config.pushoverUserKey || ''}
-                    onChange={(e) => void updateConfig({ pushoverUserKey: e.target.value })}
+                  <SecretInput
+                    label="Pushover User-Key"
+                    stored={Boolean(config.pushoverUserKey)}
+                    onSave={(value) => updateConfig({ pushoverUserKey: value })}
                   />
                 </Field>
               </div>
@@ -1196,11 +1216,10 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
             </Field>
 
             <Field label="Server-Zugangsschlüssel">
-              <TextInput
-                type="password"
-                placeholder="Leer = lokal ohne Passwort"
-                value={config.remoteAccessToken}
-                onChange={(e) => void updateConfig({ remoteAccessToken: e.target.value })}
+              <SecretInput
+                label="Server-Zugangsschlüssel"
+                stored={Boolean(config.remoteAccessToken)}
+                onSave={(value) => updateConfig({ remoteAccessToken: value })}
               />
             </Field>
           </div>
@@ -1208,7 +1227,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
           <Reveal label="cookies.txt für kopflose Server hinterlegen">
             <div className="flex flex-col gap-[10px] pt-[8px]">
               <p className="text-small text-muted">
-                {config.cookiesFile ? `Aktiv: ${config.cookiesFile}` : 'Noch keine cookies.txt gespeichert.'}
+                {config.cookiesFile ? 'Cookies sind verschlüsselt gespeichert. Leer speichern nimmt sie weg.' : 'Noch keine cookies.txt gespeichert.'}
               </p>
               <textarea
                 rows={4}
@@ -1341,20 +1360,20 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
             {pairDialogMode === 'import' ? (
               <div className="flex flex-col gap-[14px]">
                 <p className="text-small text-prose">
-                  Überträgt eine bestehende Google-Drive-Anmeldung samt Einstellungen verschlüsselt von deinem Hauptrechner — ganz ohne Browser-Anmeldung auf diesem Gerät.
+                  Überträgt eine bestehende Google-Drive-Anmeldung samt Einstellungen verschlüsselt von Ihrem Hauptrechner, ganz ohne Browser-Anmeldung auf diesem Gerät.
                 </p>
                 <Field label="Kopplungspaket">
                   <TextInput
-                    placeholder="SONDRA-AD-PAIR-1.…"
+                    placeholder="SONDRA-AD-PAIR-2.…"
                     value={importBundleText}
                     onChange={(e) => setImportBundleText(e.target.value)}
                     autoFocus
                   />
                 </Field>
-                <Field label="Passwort (mind. 4 Zeichen)">
+                <Field label="Kopplungscode">
                   <TextInput
                     type="password"
-                    placeholder="Dasselbe Passwort wie beim Erstellen"
+                    placeholder="Derselbe wie beim Erstellen"
                     value={pairPin}
                     onChange={(e) => setPairPin(e.target.value)}
                   />
@@ -1376,21 +1395,22 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
             ) : (
               <div className="flex flex-col gap-[14px]">
                 <p className="text-small text-prose">
-                  Verpackt deine aktuelle Google-Drive-Anmeldung, Cookies und Grundeinstellungen AES-256-verschlüsselt für einen Server oder zweiten Laptop.
+                  Verpackt Ihre aktuelle Google-Drive-Anmeldung, Cookies und Grundeinstellungen AES-256-verschlüsselt für einen Server oder zweiten Laptop.
                 </p>
-                <Field label="Eigenes Passwort zum Schützen (mind. 4 Zeichen)">
+                <Field label={`Kopplungscode (mindestens ${PAIRING_MIN} Zeichen)`} hint="Schicken Sie ihn getrennt vom Paket.">
                   <TextInput
-                    type="password"
-                    placeholder="Passwort wählen"
                     value={pairPin}
                     onChange={(e) => setPairPin(e.target.value)}
                     autoFocus
                   />
                 </Field>
-                <div>
+                <div className="flex flex-wrap gap-[8px]">
+                  <Button variant="quiet" size="sm" onClick={() => setPairPin(suggestCode())}>
+                    Code vorschlagen
+                  </Button>
                   <Button
                     size="sm"
-                    disabled={pairPin.length < 4 || busy !== null}
+                    disabled={pairPin.trim().length < PAIRING_MIN || busy !== null}
                     onClick={() => void handleExportPairing()}
                   >
                     {busy === 'pair-export' ? 'Erzeugt …' : 'Kopplungspaket erzeugen'}

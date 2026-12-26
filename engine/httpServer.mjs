@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
-import { createStore } from './store.mjs'
+import { createAccess, inlineScripts, newKey, pageHeaders } from './access.mjs'
+import { cleanPatch, createStore, visibleConfig } from './store.mjs'
 import { createDriveAuth } from './driveAuth.mjs'
 import { createDriveService } from './driveService.mjs'
 import { createMediaTools } from './mediaTools.mjs'
@@ -12,6 +13,7 @@ import { createReleaseCalendar } from './releaseCalendar.mjs'
 import { createSharedFiles } from './sharedFiles.mjs'
 import { dispatchPushNotifications } from './pushNotify.mjs'
 import { testWebdavConnection } from './webdavClient.mjs'
+import { looksLikeCookies } from './vault.mjs'
 import { normalizeMerkItem } from '../shared/merklisteMerge.mjs'
 
 const MIME_TYPES = {
@@ -51,6 +53,8 @@ async function readBodyJson(req) {
   }
   if (chunks.length === 0) return {}
   const raw = Buffer.concat(chunks).toString('utf8')
+  // Formulare fremder Seiten können nur andere Arten schicken.
+  if (raw && !/^application\/json\b/i.test(req.headers['content-type'] || '')) throw new Error('Erwartet wird application/json.')
   return raw ? JSON.parse(raw) : {}
 }
 
@@ -62,10 +66,8 @@ function sendJson(res, statusCode, payload) {
   res.end(JSON.stringify(payload))
 }
 
-function isLoopbackAddress(remoteAddress) {
-  const addr = String(remoteAddress || '')
-  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'
-}
+/** Kürzer lässt sich ein selbst gewählter Zugangsschlüssel durchprobieren. */
+const KEY_MIN = 12
 
 export async function createEngineServer({
   rootDir,
@@ -73,7 +75,14 @@ export async function createEngineServer({
   host = '127.0.0.1',
   port = 47210,
   runtimeMode = 'server',
+  /** Verschließt mit Windows, siehe `openVault`. */
   vault = null,
+  portable = false,
+  resetVault = false,
+  /** Der Schlüssel des App-Fensters, bei jedem Start ein neuer. */
+  windowKey = null,
+  /** Der Server verlangt immer einen Zugangsschlüssel und legt beim ersten Start einen an. */
+  requireKey = false,
   openExternal = null,
   builtClientId = '',
   builtClientSecret = '',
@@ -84,13 +93,14 @@ export async function createEngineServer({
   onPowerAction = undefined,
   fetchImpl = fetch,
 }) {
-  const store = createStore(dataDir)
+  const store = createStore(dataDir, { wrap: vault, portable, reset: resetVault })
+  const settleTimer = setInterval(() => store.vault.settle() && clearInterval(settleTimer), 15_000)
+  settleTimer.unref?.()
   let driveService = null
   let scheduler = null
   const driveAuth = createDriveAuth({
     dataDir,
     store,
-    vault,
     openExternal,
     onConnected: () => {
       onFocus?.()
@@ -117,7 +127,6 @@ export async function createEngineServer({
     fetchImpl,
   })
   driveService = createDriveService({
-    dataDir,
     store,
     driveAuth,
     fetchImpl,
@@ -134,8 +143,8 @@ export async function createEngineServer({
     mediaTools,
     onNotify,
   })
-  const calendarStore = createCalendarStore({ dataDir, store })
-  const releases = createReleaseCalendar({ dataDir, store, calendarStore })
+  const calendarStore = createCalendarStore({ store })
+  const releases = createReleaseCalendar({ store, calendarStore })
   const sharedFiles = createSharedFiles({ store, driveAuth, driveService, calendarStore })
   // Nach jedem Abgleich ist bekannt, welche Sendetage Sondra schon hat – dann ziehen alte Einträge um.
   driveService.onMerklisteSynced((result) => {
@@ -194,25 +203,31 @@ export async function createEngineServer({
   }, 20_000)
   sseHeartbeat.unref?.()
 
-  const checkAccess = (req, urlObj) => {
-    const cfg = store.getConfig()
-    if (!cfg.remoteAccessToken || isLoopbackAddress(req.socket?.remoteAddress)) return true
-    if (urlObj.pathname === '/api/ad/drive/callback') return true
-    const headerToken = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim()
-    const queryToken = urlObj.searchParams.get('token') || ''
-    return headerToken === cfg.remoteAccessToken || queryToken === cfg.remoteAccessToken
+  const access = createAccess({ store, windowKey, port: () => server.address()?.port ?? port })
+  let createdKey = ''
+  if (requireKey && !access.keyOf()) {
+    createdKey = newKey()
+    store.saveConfig({ remoteAccessToken: createdKey })
   }
 
+  const indexFile = rootDir ? path.join(rootDir, 'index.html') : null
+  const headers = pageHeaders(indexFile && fs.existsSync(indexFile) ? inlineScripts(fs.readFileSync(indexFile, 'utf8')) : [])
+  const config = () => visibleConfig(store.getConfig())
+
   const server = http.createServer(async (req, res) => {
+    for (const [name, value] of Object.entries(headers)) res.setHeader(name, value)
     const safeUrl = (req.url ?? '/').replace(/^\/{2,}/, '/')
-    const urlObj = new URL(safeUrl, `http://${req.headers.host || 'localhost'}`)
-    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
-    res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless')
+    if (!URL.canParse(safeUrl, 'http://localhost')) return sendJson(res, 400, { ok: false, error: 'Unbekannte Adresse.' })
+    const urlObj = new URL(safeUrl, 'http://localhost')
 
     if (urlObj.pathname.startsWith('/api/ad/')) {
-      if (!checkAccess(req, urlObj)) {
-        return sendJson(res, 401, { ok: false, error: 'Zugangsschlüssel erforderlich.' })
+      if (urlObj.pathname === '/api/ad/login' && req.method === 'POST') {
+        const body = await readBodyJson(req).catch(() => ({}))
+        const refusal = access.signIn(req, res, body?.key)
+        return refusal ? sendJson(res, refusal.status, { ok: false, error: refusal.error }) : sendJson(res, 200, { ok: true })
       }
+      const refusal = access.check(req)
+      if (refusal) return sendJson(res, refusal.status, { ok: false, error: refusal.error })
 
       if (urlObj.pathname === '/api/ad/events' && req.method === 'GET') {
         res.writeHead(200, {
@@ -238,7 +253,7 @@ export async function createEngineServer({
             platform: process.platform,
             checking: scheduler.isChecking(),
             shutdownState: scheduler.getShutdownState(),
-            config: store.getConfig(),
+            config: config(),
             drive: driveAuth.getStatus(),
             tools,
             merkItems: store.getMerkItems(),
@@ -302,7 +317,13 @@ export async function createEngineServer({
 
         if (route === 'config' && req.method === 'POST') {
           const prev = store.getConfig()
-          const updated = store.saveConfig(body || {})
+          const patch = cleanPatch(body)
+          const key = patch.remoteAccessToken?.trim()
+          if (key === '' && requireKey) return sendJson(res, 400, { ok: false, error: 'Der Server braucht einen Zugangsschlüssel.' })
+          if (key && key.length < KEY_MIN) return sendJson(res, 400, { ok: false, error: `Der Zugangsschlüssel braucht mindestens ${KEY_MIN} Zeichen.` })
+          const updated = store.saveConfig(patch)
+          // Wer den Schlüssel ändert, bleibt selbst angemeldet.
+          if (key && !windowKey) access.setSession(req, res)
           if (typeof body.autostartWindows === 'boolean' && body.autostartWindows !== prev.autostartWindows) {
             await onAutostartChange?.(body.autostartWindows)
           }
@@ -319,7 +340,7 @@ export async function createEngineServer({
           }
           return sendJson(res, 200, {
             ok: true,
-            config: updated,
+            config: config(),
             drive: driveAuth.getStatus(),
             shutdownState,
           })
@@ -327,16 +348,16 @@ export async function createEngineServer({
 
         if (route === 'power/cancel-shutdown' && req.method === 'POST') {
           const shutdownState = scheduler.cancelPendingShutdown()
-          return sendJson(res, 200, { ok: true, shutdownState, config: store.getConfig() })
+          return sendJson(res, 200, { ok: true, shutdownState, config: config() })
         }
 
         if (route === 'power/after-queue' && req.method === 'POST') {
           const shutdownState = scheduler.setShutdownAfterQueue(Boolean(body.enabled))
-          return sendJson(res, 200, { ok: true, shutdownState, config: store.getConfig() })
+          return sendJson(res, 200, { ok: true, shutdownState, config: config() })
         }
 
         if (route === 'notifications/test' && req.method === 'POST') {
-          const cfg = { ...store.getConfig(), ...(body || {}) }
+          const cfg = { ...store.getConfig(), ...cleanPatch(body) }
           const results = await dispatchPushNotifications(cfg, {
             title: 'Sondra AD · Test-Meldung',
             body: 'Push-Benachrichtigungen sind korrekt eingerichtet.',
@@ -346,7 +367,7 @@ export async function createEngineServer({
         }
 
         if (route === 'storage/test-webdav' && req.method === 'POST') {
-          const cfg = { ...store.getConfig(), ...(body || {}) }
+          const cfg = { ...store.getConfig(), ...cleanPatch(body) }
           const result = await testWebdavConnection({
             url: cfg.webdavUrl,
             username: cfg.webdavUsername,
@@ -374,7 +395,7 @@ export async function createEngineServer({
               void scheduler.requestCheck({ reason: 'auto' })
             }
           }
-          return sendJson(res, 200, { ok: true, enabled: updated.enabled, config: updated })
+          return sendJson(res, 200, { ok: true, enabled: updated.enabled, config: config() })
         }
 
         if (route === 'check-now' && req.method === 'POST') {
@@ -469,11 +490,11 @@ export async function createEngineServer({
             if (kept.length > 0) overrides[seriesId] = Object.fromEntries(kept)
             else delete overrides[seriesId]
           }
-          const updated = store.saveConfig({ seriesOverrides: overrides })
+          store.saveConfig({ seriesOverrides: overrides })
           // Eine andere Sprache oder ein größeres Budget gilt auch für das, was schon wartet.
           void worker.pumpQueue()
           scheduler.rulesChanged(seriesIds)
-          return sendJson(res, 200, { ok: true, config: updated })
+          return sendJson(res, 200, { ok: true, config: config() })
         }
 
         if (route === 'queue/add' && req.method === 'POST') {
@@ -621,9 +642,7 @@ export async function createEngineServer({
         }
 
         if (route === 'drive/start' && req.method === 'POST') {
-          const origin = body.origin || `${urlObj.protocol}//${urlObj.host}`
           const flow = await driveAuth.startAuthFlow({
-            origin,
             openBrowser: Boolean(body.openBrowser),
           })
           return sendJson(res, 200, { ok: true, ...flow, drive: driveAuth.getStatus() })
@@ -674,7 +693,7 @@ export async function createEngineServer({
           return sendJson(res, 200, {
             ok: true,
             imported,
-            config: store.getConfig(),
+            config: config(),
             drive: driveAuth.getStatus(),
             merkItems: store.getMerkItems(),
           })
@@ -703,26 +722,24 @@ export async function createEngineServer({
           return sendJson(res, 200, {
             ok: true,
             drive: status,
-            config: store.getConfig(),
+            config: config(),
             merkItems: store.getMerkItems(),
           })
         }
 
         if (route === 'cookies/upload' && req.method === 'POST') {
           const content = String(body.content || '')
-          if (!content.trim()) {
-            store.saveConfig({ cookiesFile: '' })
-            return sendJson(res, 200, { ok: true, config: store.getConfig() })
+          if (content.trim() && !looksLikeCookies(content)) {
+            return sendJson(res, 400, { ok: false, error: 'Das ist keine cookies.txt. Erwartet wird das Netscape-Format, wie es Browser-Erweiterungen speichern.' })
           }
-          const target = path.join(dataDir, 'cookies.txt')
-          fs.writeFileSync(target, content, { mode: 0o600 })
-          const updated = store.saveConfig({ cookiesFile: target })
+          store.setCookies(content.trim() ? content : '')
+          if (!content.trim()) return sendJson(res, 200, { ok: true, config: config() })
           store.addLog({
             category: 'system',
             title: 'Portal-Cookies hinterlegt',
-            message: `cookies.txt (${content.split('\n').length} Zeilen) gespeichert.`,
+            message: `cookies.txt (${content.split('\n').length} Zeilen) verschlüsselt gespeichert.`,
           })
-          return sendJson(res, 200, { ok: true, config: updated })
+          return sendJson(res, 200, { ok: true, config: config() })
         }
 
         if (route === 'tools/install-ytdlp' && req.method === 'POST') {
@@ -814,6 +831,8 @@ export async function createEngineServer({
     await worker.stop()
     mediaTools.stop()
     clearInterval(sseHeartbeat)
+    clearInterval(settleTimer)
+    store.vault.settle()
     for (const c of sseClients) {
       try {
         c.end()
@@ -830,6 +849,9 @@ export async function createEngineServer({
   return {
     server,
     url,
+    access,
+    /** Nur beim ersten Start des Servers: der eben angelegte Zugangsschlüssel. */
+    createdKey,
     port: boundPort,
     store,
     driveAuth,

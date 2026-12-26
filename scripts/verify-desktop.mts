@@ -373,7 +373,7 @@ async function verifyStop(dir: string) {
     // Beenden: hört sofort auf, bleibt aber in der Warteschlange und gilt nicht als abgebrochen.
     await engine.close()
     assert.equal(open.size, 0)
-    const kept = JSON.parse(fs.readFileSync(path.join(dataDir, 'queue.json'), 'utf8')).find((job: { episode: number }) => job.episode === 2)
+    const kept = engine.store.vault.readJson('queue.json', []).find((job: { episode: number }) => job.episode === 2)
     assert.deepEqual([kept.status, kept.progress, kept.error ?? null], ['queued', 0, null])
     engine = await start()
     engine.scheduler.stop()

@@ -14,6 +14,7 @@ import {
   isMvflixUrl,
   isPodcastOrRssUrl,
   isSpotifyUrl,
+  leadsHome,
 } from '../api/extractors.js'
 import {
   aniworldSeriesPath,
@@ -25,7 +26,7 @@ import {
   seasonFolderName,
   seasonNumberFromFolderName,
 } from '../shared/merklisteMerge.mjs'
-import { extensionForKind, isFragmentedMp4, isNonMediaKind, sniffMediaFile } from './mediaCheck.mjs'
+import { extensionForKind, isFragmentedMp4, isNonMediaKind, mediaExt, sniffMediaFile } from './mediaCheck.mjs'
 import { resolveBindIpv4 } from './mediaTools.mjs'
 import { dispatchPushNotifications } from './pushNotify.mjs'
 import { hosterMiss, isNoRoom, isSiteTrouble, MISS_TITLES, missText, noRoomReason, reasonOf, siteOf, waitFor } from './reasons.mjs'
@@ -323,7 +324,9 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
             ? 'nur eine Wiedergabeliste'
             : kind === 'empty'
               ? 'eine leere Datei'
-              : 'Text'
+              : kind === 'program'
+                ? 'ein Programm oder Archiv'
+                : 'Text'
       throw new Error(`Hoster lieferte ${what} statt einer Videodatei.`)
     }
 
@@ -357,7 +360,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       })
     }
 
-    const wantedExt = extensionForKind(kind)
+    const wantedExt = extensionForKind(kind) ?? (mediaExt(ext, '') ? null : mediaExt(kind, mode === 'audio' ? 'm4a' : 'mp4'))
     const audioContainer = ['mp3', 'aac', 'flac', 'ogg', 'wav'].includes(kind)
     if (wantedExt && wantedExt !== ext && !(audioContainer && mode === 'audio' && ext)) {
       const renamed = `${base}.${wantedExt}`
@@ -482,6 +485,44 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
   /** Von Hand gestartet oder wieder online: Jede Seite wird noch einmal gefragt. Ob sie zuletzt schwieg, bleibt gemerkt. */
   const askSitesAgain = () => {
     for (const trouble of troubledSites.values()) trouble.at = 0
+  }
+
+  /** Löscht die Folge in der alten Sprache überall, wo sie lag. Zurück kommt, was sich nicht löschen ließ. */
+  async function removeOldCopies(job, { driveFile, savedLocalPath, webdavRelPath, webdav, isOurs }) {
+    const left = []
+    const attempt = async (place, run) => {
+      try {
+        await run()
+      } catch {
+        left.push(place)
+      }
+    }
+    if (job.upgradeFromDriveFileId && job.upgradeFromDriveFileId !== driveFile?.id) {
+      await attempt('Google Drive', async () => {
+        if (!driveAuth.isConnected()) throw new Error('nicht verbunden')
+        await driveService.setTrashed(job.upgradeFromDriveFileId, true).catch((err) => {
+          if (err?.code !== 'missing') throw err
+        })
+      })
+    }
+    const oldLocal = job.upgradeFromLocalPath
+    if (oldLocal && oldLocal !== savedLocalPath && fs.existsSync(oldLocal)) {
+      await attempt(oldLocal, async () => {
+        if (!isOurs(oldLocal, sizeOnDisk(oldLocal))) throw new Error('inzwischen eine andere Datei')
+        fs.rmSync(oldLocal, { maxRetries: 5, retryDelay: 200 })
+      })
+    }
+    const oldDav = job.upgradeFromWebdavPath
+    if (oldDav && oldDav !== webdavRelPath) {
+      await attempt(`WebDAV/${oldDav}`, async () => {
+        if (!webdav.url) throw new Error('nicht eingerichtet')
+        const size = await webdavFileSize({ ...webdav, relPath: oldDav })
+        if (size === null) return
+        if (!isOurs(oldDav, size)) throw new Error('inzwischen eine andere Datei')
+        if (!(await deleteWebdavFile({ ...webdav, relPath: oldDav }))) throw new Error('abgelehnt')
+      })
+    }
+    return left
   }
 
   /** Die Verbindung ist wieder da: Alles, was auf einen neuen Versuch wartet, sofort noch einmal. */
@@ -911,8 +952,9 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
                   ? settings.audioFormat === 'original'
                     ? 'm4a'
                     : settings.audioFormat
-                  : stream.ext || 'mp4'
+                  : mediaExt(stream.ext)
               const candidateFile = path.join(stageDir, `${baseTitle}.${outExt}`)
+              if (leadsHome(job.url, stream.url)) throw new Error('Der Link führt ins eigene Netz')
               try {
                 downloadedPath = await loadFile(stream.url, candidateFile, stream.referer)
               } catch (err) {
@@ -1091,7 +1133,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           }
           finalFileName = path.basename(downloadedPath)
         } else if (/\.(?:mp4|m4v|webm|mkv|ts|mp3|m4a|flac|ogg|opus|wav)(?:$|\?)/i.test(job.url)) {
-          const urlExt = new URL(job.url).pathname.split('.').pop() || 'mp4'
+          const urlExt = mediaExt(new URL(job.url).pathname.split('.').pop())
           const directDest = path.join(stageDir, `${baseTitle}.${urlExt}`)
           downloadedPath = await loadFile(job.url, directDest)
           if (settings.mode === 'audio') {
@@ -1268,23 +1310,6 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         webdavRelPath = uploaded.relPath
       }
 
-      if (job.isUpgrade) {
-        if (job.upgradeFromDriveFileId && driveFile?.id && job.upgradeFromDriveFileId !== driveFile.id && driveAuth.isConnected()) {
-          await driveService.setTrashed(job.upgradeFromDriveFileId, true).catch(() => {})
-        }
-        const oldLocal = job.upgradeFromLocalPath
-        if (oldLocal && oldLocal !== savedLocalPath && isOurs(oldLocal, sizeOnDisk(oldLocal))) {
-          try {
-            fs.rmSync(oldLocal, { force: true })
-          } catch {}
-        }
-        const oldDav = job.upgradeFromWebdavPath
-        if (oldDav && oldDav !== webdavRelPath && settings.webdavUrl) {
-          const size = await webdavFileSize({ ...webdav, relPath: oldDav }).catch(() => null)
-          if (isOurs(oldDav, size)) await deleteWebdavFile({ ...webdav, relPath: oldDav }).catch(() => {})
-        }
-      }
-
       try {
         fs.rmSync(stageDir, { recursive: true, force: true })
       } catch {}
@@ -1298,8 +1323,27 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           localPath: savedLocalPath,
           webdavPath: webdavRelPath,
           language: resolvedLanguage,
+          // Wer eine Fassung selbst aussucht, behält sie auch, wenn es später die übliche Wunschsprache gibt.
+          ...(job.manualForce && job.language && job.language !== 'auto' && !job.isUpgrade ? { languageChosen: true } : {}),
           hoster: usedHoster,
         })
+      }
+
+      // Erst jetzt, wo die neue Fassung liegt und vermerkt ist, geht die alte.
+      if (job.isUpgrade) {
+        const left = await removeOldCopies(job, { driveFile, savedLocalPath, webdavRelPath, webdav, isOurs })
+        if (left.length > 0) {
+          store.addLog({
+            category: 'storage',
+            level: 'warn',
+            title: `Alte Fassung noch da: ${finalFileName}`,
+            message: `Die neue Fassung ist geladen, die alte ließ sich nicht löschen: ${left.join(', ')}.`,
+            seriesId: job.seriesId,
+            seriesTitle: job.seriesTitle,
+            season: job.season,
+            episode: job.episode,
+          })
+        }
       }
 
       store.patchQueueItem(
@@ -1333,7 +1377,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       store.addLog({
         category: 'download',
         level: 'info',
-        title: job.isUpgrade ? `Sprach-Upgrade: ${finalFileName}` : `Geladen: ${finalFileName}`,
+        title: job.isUpgrade ? `Sprache getauscht: ${finalFileName}` : `Geladen: ${finalFileName}`,
         message: `Gespeichert unter ${locationLabel} (${(fileSize / (1024 * 1024)).toFixed(1)} MB via ${usedHoster})${to.fellBack ? ' · Google Drive nicht verbunden, lokal gesichert' : ''}.`,
         seriesId: job.seriesId,
         seriesTitle: job.seriesTitle,
@@ -1506,8 +1550,8 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           if ((!cfg.enabled || !bwState.allowed) && !item.manualForce) return false
           if (item.seriesId) {
             const ov = cfg.seriesOverrides?.[item.seriesId]
-            // Das Budget bremst nur, was von selbst kommt. Was jemand selbst ausgesucht hat, lädt.
-            const maxGb = item.manualForce ? 0 : Number(ov?.maxStorageGb || 0)
+            // Das Budget bremst nur, was von selbst dazukommt. Was jemand selbst ausgesucht hat, lädt; ein Tausch belegt nicht mehr.
+            const maxGb = item.manualForce || item.isUpgrade ? 0 : Number(ov?.maxStorageGb || 0)
             if (maxGb > 0) {
               const used = getSeriesUsedBytes(store, item.seriesId)
               if (used >= maxGb * 1024 * 1024 * 1024) {

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { useTheme } from './hooks/useTheme'
-import { connectLiveEvents, setStoredToken, useAppStore } from './state/appStore'
+import { connectLiveEvents, signIn, useAppStore } from './state/appStore'
 import { Footer, Header } from './components/AppShell'
 import { WhatsNewDialog, WhatsNewLine } from './components/WhatsNew'
 import { WebsiteView } from './components/WebsiteView'
@@ -80,6 +80,7 @@ export function App() {
   const bootstrap = useAppStore((s) => s.bootstrap)
 
   const [tokenInput, setTokenInput] = useState('')
+  const [signInError, setSignInError] = useState<string | null>(null)
 
   useEffect(() => {
     void bootstrap()
@@ -92,8 +93,13 @@ export function App() {
 
   const submitAccessToken = (e: React.FormEvent) => {
     e.preventDefault()
-    setStoredToken(tokenInput.trim())
-    void bootstrap()
+    setSignInError(null)
+    signIn(tokenInput.trim())
+      .then(() => {
+        setTokenInput('')
+        return bootstrap()
+      })
+      .catch((err: Error) => setSignInError(err.message))
   }
 
   if (surfaceMode === 'website') {
@@ -122,7 +128,7 @@ export function App() {
               <h2 className="display-sm">Server-Zugangsschlüssel</h2>
               <Field
                 label="Zugangsschlüssel eingeben"
-                hint="Dieser Sondra-AD-Server ist für den Netzwerkzugriff geschützt."
+                hint="Der Server nennt ihn beim ersten Start und später mit --show-key."
               >
                 <TextInput
                   type="password"
@@ -131,7 +137,12 @@ export function App() {
                   autoFocus
                 />
               </Field>
-              <Button type="submit" size="sm">
+              {signInError ? (
+                <p role="alert" className="text-small text-ink">
+                  ! {signInError}
+                </p>
+              ) : null}
+              <Button type="submit" size="sm" disabled={!tokenInput.trim()}>
                 Verbinden
               </Button>
             </form>

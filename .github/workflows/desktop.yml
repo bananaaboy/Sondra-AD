@@ -29,8 +29,8 @@ jobs:
             suffix: '-arm64'
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
           cache: npm
@@ -205,6 +205,21 @@ jobs:
           $old = Join-Path $env:RUNNER_TEMP 'alt.exe'
           Invoke-WebRequest "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v1.0.7/Sondra-AD-Setup${{ matrix.suffix }}-1.0.7.exe" -OutFile $old
           Start-Process $old -ArgumentList '/S' -Wait
+
+          # Daten, wie die alte Version sie wirklich hinterlaesst: offen, mit einem Passwort darin.
+          $data = Join-Path $env:APPDATA 'Sondra AD'
+          Get-Process 'Sondra AD' -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Seconds 2
+          Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $data | Out-Null
+          $secret = 'GEHEIM-ci-4711'
+          Set-Content (Join-Path $data 'config.json') "{`"webdavPassword`":`"$secret`",`"deviceName`":`"$secret`"}" -NoNewline -Encoding utf8NoBOM
+          $env:SONDRA_SMOKE = Join-Path $env:RUNNER_TEMP 'alt.json'
+          $process = Start-Process -FilePath $app -PassThru
+          if (-not $process.WaitForExit(90000)) { $process.Kill(); throw '1.0.7 hat sich nicht wieder beendet.' }
+          function Find-Secret { @(Get-ChildItem $data -Recurse -File | Where-Object { Select-String -LiteralPath $_.FullName -Pattern $secret -SimpleMatch -Quiet }).FullName }
+          if (-not (Find-Secret)) { throw '1.0.7 hat das Passwort nicht uebernommen; so prueft der Test nichts.' }
+
           foreach ($file in $own) {
             New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
             Copy-Item $everyone[0] $file
@@ -222,9 +237,26 @@ jobs:
           $process = Start-Process -FilePath $app -PassThru
           if (-not $process.WaitForExit(90000)) { $process.Kill(); throw 'Nach dem Update hat sich Sondra AD nicht wieder beendet.' }
           $seen = Get-Content $report -Raw | ConvertFrom-Json
+          if ($seen.error) { throw "Nach dem Update: $($seen.error)" }
           Write-Host "Von Sondra AD umgestellt: $($seen.shortcuts.renewed)"
           Assert-Logo ($everyone + $own)
           $after = Save-Desktop '09-desktop-nach-dem-update'
+
+          # Nach dem Update steht nichts mehr offen da. Der offene Schluessel ist spaetestens nach dem zweiten Start weg.
+          $process = Start-Process -FilePath $app -PassThru
+          if (-not $process.WaitForExit(90000)) { $process.Kill(); throw 'Zweiter Start nach dem Update: nicht beendet.' }
+          $seen = Get-Content $report -Raw | ConvertFrom-Json
+          if ($seen.error) { throw "Zweiter Start nach dem Update: $($seen.error)" }
+          $found = Find-Secret
+          if ($found) { throw "Das Passwort steht noch offen in: $found" }
+          if ($seen.deviceName -ne $secret) { throw "Die Einstellungen sind verloren: '$($seen.deviceName)'" }
+          if (-not (Test-Path (Join-Path $data 'schluessel.bin'))) { throw 'Kein von Windows verschlossener Schluessel.' }
+          if (Test-Path (Join-Path $data '.vault-key')) { throw 'Der offene Schluessel liegt noch da.' }
+          foreach ($file in Get-ChildItem $data -File | Where-Object { $_.Extension -in '.json', '.jsonl' -and $_.Name -ne 'fenster.json' }) {
+            $first = [char][System.IO.File]::ReadAllBytes($file.FullName)[0]
+            if ($first -in '{', '[') { throw "$($file.Name) ist nicht verschluesselt." }
+          }
+          Write-Host 'Daten von 1.0.7 uebernommen und verschluesselt.'
           if ($before.green -gt 500 -and $after.amber -lt 100) { throw 'Auf dem Desktop ist noch das alte Logo zu sehen.' }
           Remove-Item $own
 
@@ -291,7 +323,7 @@ jobs:
           Remove-AppxPackage -Package $installed.PackageFullName
           Write-Host 'Store-Paket gebaut, installiert, gestartet.'
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: Sondra-AD-Store-MSIX${{ matrix.suffix }}
           path: release/Sondra-AD-Store-*.appx
@@ -302,14 +334,14 @@ jobs:
         shell: pwsh
         run: Get-Content (Join-Path $env:APPDATA 'Sondra AD\sondra-ad.log') -ErrorAction SilentlyContinue
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         if: always()
         with:
           name: Bildschirmfotos${{ matrix.suffix }}
           path: ui-shots
           retention-days: 14
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: Sondra-AD-Setup${{ matrix.suffix }}
           path: |
@@ -326,12 +358,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: Sondra-AD-Setup
           path: release
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: Sondra-AD-Setup-arm64
           path: release-arm64

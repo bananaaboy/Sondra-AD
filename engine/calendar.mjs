@@ -14,8 +14,6 @@
  * geschlossenem Fenster und auf einem Server.
  */
 
-import fs from 'node:fs'
-import path from 'node:path'
 import { addDays, isTime, itemsOn, parseYmd, startsAt, todayYmd } from '../shared/calendarRules.mjs'
 import { LOCKED_NAME, isLocked, normalizeAiring } from '../shared/merklisteMerge.mjs'
 import {
@@ -163,13 +161,13 @@ export function mergeCalendars(a, b) {
   })
 }
 
-export function createCalendarStore({ dataDir, store }) {
-  const file = path.join(dataDir, 'kalender.json')
+export function createCalendarStore({ store }) {
+  const file = 'kalender.json'
   // `airing` hält nur noch Sendetage aus Versionen vor 1.1.0, bis sie auf den Serien stehen.
   let state = { events: [], removed: {}, goal: null, feeds: [], feedsRemoved: {}, other: {}, airing: {}, told: {}, migrated: false }
 
-  try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const parsed = store.vault.readJson(file, null)
+  if (parsed) {
     state = {
       events: Array.isArray(parsed?.events)
         ? parsed.events.map(normalizeEvent).filter(Boolean).slice(0, EVENTS_MAX)
@@ -187,14 +185,11 @@ export function createCalendarStore({ dataDir, store }) {
       told: parsed?.told && typeof parsed.told === 'object' ? parsed.told : {},
       migrated: Boolean(parsed?.migrated),
     }
-  } catch {}
+  }
 
   const save = () => {
     try {
-      fs.mkdirSync(dataDir, { recursive: true })
-      const tmp = `${file}.${process.pid}.tmp`
-      fs.writeFileSync(tmp, JSON.stringify(state, null, 2))
-      fs.renameSync(tmp, file)
+      store.vault.writeJson(file, state)
     } catch {}
   }
   /** `own`: hier geändert (nicht aus Drive übernommen) – das geht anschließend nach Drive. */

@@ -13,7 +13,7 @@ import { reachedCheck } from '../engine/releaseCalendar.mjs'
 import { restAfterCheck } from '../engine/scheduler.mjs'
 import { createStore } from '../engine/store.mjs'
 import { todayYmd } from '../shared/calendarRules.mjs'
-import { mergeOnlineSeasons, normalizeMerkItem } from '../shared/merklisteMerge.mjs'
+import { isEpisodeWatched, mergeOnlineSeasons, normalizeMerkItem } from '../shared/merklisteMerge.mjs'
 
 const MINUTE = 60_000
 const until = async (what: string, done: () => unknown, ms = 8000) => {
@@ -137,7 +137,7 @@ export async function verifyReleases(workDir: string) {
   engine.scheduler.stop()
   const { store, scheduler, worker } = engine
   const call = async (route: string, body?: unknown) => {
-    const res = await fetch(`${engine.url}api/ad/${route}`, body ? { method: 'POST', body: JSON.stringify(body) } : {})
+    const res = await fetch(`${engine.url}api/ad/${route}`, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {})
     return { status: res.status, ...((await res.json()) as Record<string, any>) }
   }
   const jobOf = (episode: number) => store.getQueue().find((j) => j.seriesId === 'lyra' && j.season === 2 && j.episode === episode)
@@ -222,11 +222,12 @@ export async function verifyReleases(workDir: string) {
     store.saveConfig({ autoUpgradeLanguage: true, languagePriority: ['ger_dub', 'ger_sub'] })
     site.asked.length = 0
     assert.deepEqual(await scheduler.runLanguageUpgradeCheck(), { upgraded: 0 })
-    assert.equal(site.asked.length, loaded().length)
+    const unseen = loaded().filter((rec) => !isEpisodeWatched(lyra(), rec.season, rec.episode)).length
+    assert.equal(site.asked.length, unseen)
     assert.ok(site.asked.every((page) => /\/episode-\d+$/.test(page)))
     site.state.dub = true
     assert.deepEqual(await scheduler.runLanguageUpgradeCheck(), { upgraded: 0 })
-    assert.equal(site.asked.length, loaded().length)
+    assert.equal(site.asked.length, unseen)
     // Nennt der Kalender den Termin der Fassung, kommt genau diese Folge sofort dran.
     site.state.calendar = { [todayYmd(release)]: [{ ...entry('Lyra', 'lyra', 3), language_id: 1 }] }
     await call('releases/refresh', {})
@@ -249,7 +250,21 @@ export async function verifyReleases(workDir: string) {
     }
     assert.equal(await upgradeOf(3), 'ger_sub')
     wish('auto', 'auto')
+    // Nicht getauscht wird, was gesehen ist, was jemand so ausgesucht hat, und was auf der Festplatte fehlt.
+    const key2 = store.episodeKey('lyra', 2, 2)
+    const { localPath } = store.getEpisodeIndex().downloaded[key2]
+    const seasons = lyra().seasons
+    store.saveMerkliste(store.getMerkItems().map((item) => (item.id === 'lyra' ? { ...item, seasons: [{ number: 2, watched: [2] }] } : item)))
+    assert.equal(await upgradeOf(2), null)
+    store.saveMerkliste(store.getMerkItems().map((item) => (item.id === 'lyra' ? { ...item, seasons } : item)))
+    for (const [more, back] of [[{ languageChosen: true }, { languageChosen: false }], [{ localPath: `${localPath}.weg` }, { localPath }]]) {
+      Object.assign(store.getEpisodeIndex().downloaded[key2], more)
+      assert.equal(await upgradeOf(2), null)
+      Object.assign(store.getEpisodeIndex().downloaded[key2], back)
+    }
     assert.equal(await upgradeOf(2), 'ger_dub')
+    // Wer am längsten nicht gefragt wurde, ist zuerst dran, auch nach einem Neustart.
+    assert.ok(store.vault.readJson('sprachen.json', {})[key2] > 0)
     await call('queue/cancel-all', {})
     store.saveConfig({ enabled: true })
 
@@ -267,7 +282,7 @@ export async function verifyReleases(workDir: string) {
     assert.equal(broken.releases.entries.length, 1)
     const gone = await call('releases/delete', { id: saved.feed.id })
     assert.deepEqual([gone.releases.feeds, gone.releases.entries], [[], []])
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dataDir, 'release-kalender.json'), 'utf8')), {})
+    assert.deepEqual(store.vault.readJson('release-kalender.json', null), {})
   } finally {
     await engine.close()
     await site.close()

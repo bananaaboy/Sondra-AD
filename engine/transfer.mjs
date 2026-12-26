@@ -8,7 +8,7 @@ import crypto from 'node:crypto'
 import { setMaxListeners } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
-import { DEFAULT_USER_AGENT, boundedFetch } from '../api/extractors.js'
+import { DEFAULT_USER_AGENT, boundedFetch, leadsHome } from '../api/extractors.js'
 import { sniffMediaBuffer } from './mediaCheck.mjs'
 import { packMp4 } from './mp4.mjs'
 
@@ -39,6 +39,12 @@ class HttpError extends Error {
     super(`HTTP ${status} beim ${what}`)
     this.status = status
   }
+}
+
+/** Eine Adresse aus einer Wiedergabeliste. Eine Liste aus dem Internet darf nicht ins Heimnetz zeigen. */
+function linkIn(uri, base) {
+  if (leadsHome(base, uri)) throw new Error('Der Stream führt ins eigene Netz.')
+  return new URL(uri, base).href
 }
 
 /** Ob ein zweiter Versuch Sinn hat: Störung ja, abgelaufener oder gesperrter Link nein. */
@@ -387,7 +393,7 @@ export async function downloadHlsSegmentsNative(
       height: Number(/RESOLUTION=\d+x(\d+)/i.exec(masterLines[i])?.[1]) || 0,
       bandwidth: Number(/[:,]\s*BANDWIDTH=(\d+)/i.exec(masterLines[i])?.[1]) || 0,
       sound: /[:,]\s*AUDIO="([^"]+)"/i.exec(masterLines[i])?.[1] ?? null,
-      url: new URL(nextUri, activeBase).href,
+      url: linkIn(nextUri, activeBase),
     })
   }
 
@@ -418,7 +424,7 @@ export async function downloadHlsSegmentsNative(
         activeBase = subRes.url || chosen.url
         const own = chosen.sound && sounds.find((l) => attr(l, 'GROUP-ID') === chosen.sound)
         // Steht dort dieselbe Liste, ist es eine Fassung nur mit Ton und sonst nichts dabei.
-        sound = own ? new URL(attr(own, 'URI'), baseUrl).href : null
+        sound = own ? linkIn(attr(own, 'URI'), baseUrl) : null
         if (sound === chosen.url) sound = null
         loadedVariant = true
         break
@@ -443,7 +449,7 @@ export async function downloadHlsSegmentsNative(
     } else if (line.startsWith('#EXT-X-MAP:')) {
       const uri = attr(line, 'URI')
       if (uri) {
-        const url = new URL(uri, activeBase).href
+        const url = linkIn(uri, activeBase)
         currentMap = { url, range: byteRange(attr(line, 'BYTERANGE'), url) }
       }
     } else if (line.startsWith('#EXT-X-KEY:')) {
@@ -452,11 +458,11 @@ export async function downloadHlsSegmentsNative(
       if (method === 'NONE') currentKey = null
       else if (method !== 'AES-128') throw new Error(`Nicht unterstützte HLS-Verschlüsselung: ${method}`)
       else if (!uri) throw new Error('HLS-Schlüsseladresse fehlt.')
-      else currentKey = { uri: new URL(uri, activeBase).href, ivHex: /IV=0x([0-9a-fA-F]+)/i.exec(line)?.[1] ?? null }
+      else currentKey = { uri: linkIn(uri, activeBase), ivHex: /IV=0x([0-9a-fA-F]+)/i.exec(line)?.[1] ?? null }
     } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
       nextRange = line.slice('#EXT-X-BYTERANGE:'.length)
     } else if (!line.startsWith('#')) {
-      const url = new URL(line, activeBase).href
+      const url = linkIn(line, activeBase)
       segments.push({
         url,
         range: nextRange ? byteRange(nextRange, url, segments.at(-1)) : null,

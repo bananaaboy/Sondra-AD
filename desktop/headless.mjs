@@ -4,6 +4,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createEngineServer } from '../engine/httpServer.mjs'
+import { windowsTool } from '../engine/programs.mjs'
+import { createStore } from '../engine/store.mjs'
+import { windowsWrap } from '../engine/vault.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, '..')
@@ -12,7 +15,8 @@ function parseArgs(argv) {
   const out = {
     port: Number(process.env.PORT || process.env.SONDRA_AD_PORT || 47210),
     host: process.env.HOST || process.env.SONDRA_AD_HOST || '127.0.0.1',
-    dataDir: process.env.SONDRA_AD_DATA || '',
+    dataDir: process.env.SONDRA_AD_DATA_DIR || process.env.SONDRA_AD_DATA || '',
+    showKey: false,
     printSystemd: false,
     installWindowsAutostart: false,
     removeWindowsAutostart: false,
@@ -22,6 +26,7 @@ function parseArgs(argv) {
     if (arg === '--port' && argv[i + 1]) out.port = Number(argv[++i])
     else if (arg === '--host' && argv[i + 1]) out.host = String(argv[++i])
     else if (arg === '--data-dir' && argv[i + 1]) out.dataDir = path.resolve(argv[++i])
+    else if (arg === '--show-key') out.showKey = true
     else if (arg === '--print-systemd') out.printSystemd = true
     else if (arg === '--install-windows-autostart') out.installWindowsAutostart = true
     else if (arg === '--remove-windows-autostart') out.removeWindowsAutostart = true
@@ -46,11 +51,11 @@ function setWindowsRegistryAutostart(enable, scriptPath, dataDir, port, host) {
   try {
     if (enable) {
       const cmd = `"${process.execPath}" "${scriptPath}" --host ${host} --port ${port} --data-dir "${dataDir}"`
-      execFileSync('reg.exe', ['add', regKey, '/v', 'SondraADServer', '/t', 'REG_SZ', '/d', cmd, '/f'], {
+      execFileSync(windowsTool('reg.exe'), ['add', regKey, '/v', 'SondraADServer', '/t', 'REG_SZ', '/d', cmd, '/f'], {
         windowsHide: true,
       })
     } else {
-      execFileSync('reg.exe', ['delete', regKey, '/v', 'SondraADServer', '/f'], { windowsHide: true })
+      execFileSync(windowsTool('reg.exe'), ['delete', regKey, '/v', 'SondraADServer', '/f'], { windowsHide: true })
     }
     return true
   } catch {
@@ -72,6 +77,7 @@ if (args.printSystemd) {
     '[Service]',
     'Type=simple',
     `WorkingDirectory=${repoRoot}`,
+    'UMask=0077',
     `ExecStart=${process.execPath} ${selfScript} --host ${args.host} --port ${args.port} --data-dir ${dataDir}`,
     'Restart=always',
     'RestartSec=5',
@@ -100,14 +106,35 @@ if (!fs.existsSync(path.join(rootDir, 'index.html'))) {
   process.stderr.write('Hinweis: dist/index.html fehlt noch. Führen Sie einmal `npm run build` für die Web-Oberfläche aus.\n')
 }
 
+// Die Windows-App auf diesem PC hat ihre Daten mit Windows verschlossen. Derselbe Ordner geht auch hier auf.
+const vault = fs.existsSync(path.join(dataDir, 'schluessel.bin')) ? windowsWrap(dataDir) : null
+
+const leave = (err) => {
+  if (err?.code !== 'VAULT_LOCKED') throw err
+  process.stderr.write(`${err.message}\nBrauchen Sie die alten Daten nicht mehr, geben Sie mit --data-dir einen leeren Ordner an.\n`)
+  process.exit(1)
+}
+
+if (args.showKey) {
+  try {
+    const key = process.env.SONDRA_AD_ACCESS_TOKEN || createStore(dataDir, { wrap: vault }).getConfig().remoteAccessToken
+    process.stdout.write(key ? `${key}\n` : 'Es gibt noch keinen Zugangsschlüssel. Der Server legt ihn beim ersten Start an.\n')
+    process.exit(0)
+  } catch (err) {
+    leave(err)
+  }
+}
+
 const instance = await createEngineServer({
   rootDir,
   dataDir,
+  vault,
+  requireKey: true,
   host: args.host,
   port: args.port,
   runtimeMode: 'server',
   onAutostartChange: (enabled) => setWindowsRegistryAutostart(enabled, selfScript, dataDir, args.port, args.host),
-})
+}).catch(leave)
 
 process.on('uncaughtException', (err) => {
   instance.store.addLog({
@@ -128,6 +155,11 @@ process.on('unhandledRejection', (err) => {
 })
 
 process.stdout.write(`Sondra AD Server läuft unter ${instance.url} (Daten: ${dataDir})\n`)
+if (instance.createdKey) {
+  process.stdout.write(
+    `Neu: Der Server verlangt einen Zugangsschlüssel. Öffnen Sie einmal\n  ${instance.url}#schluessel=${instance.createdKey}\nund danach reicht die Adresse. Den Schlüssel zeigt später --show-key.\n`,
+  )
+}
 
 const shutdown = async () => {
   await instance.close()

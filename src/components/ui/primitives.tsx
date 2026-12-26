@@ -173,6 +173,65 @@ export function TextInput({ className = '', ...props }: InputHTMLAttributes<HTML
   return <input className={`${FIELD} value ${className}`} {...props} />
 }
 
+/**
+ * Ein gespeichertes Geheimnis zeigt Sondra AD nicht mehr an, auch hier nicht: Das Feld ist leer und nimmt nur einen neuen
+ * Wert. Gespeichert wird beim Verlassen des Feldes oder mit der Eingabetaste.
+ */
+export function SecretInput({
+  stored,
+  onSave,
+  placeholder,
+  label,
+}: {
+  stored: boolean
+  onSave: (value: string) => Promise<void>
+  placeholder?: string
+  label: string
+}) {
+  const [draft, setDraft] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const save = async (value: string) => {
+    setError(null)
+    try {
+      await onSave(value)
+      setDraft('')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+  const commit = () => {
+    if (draft.trim()) void save(draft.trim())
+  }
+  return (
+    <div className="flex flex-col gap-[6px]">
+      <div className="flex items-center gap-[8px]">
+        <TextInput
+          type="password"
+          autoComplete="off"
+          aria-label={label}
+          placeholder={stored ? 'Gespeichert' : placeholder}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') commit()
+          }}
+        />
+        {stored && !draft ? (
+          <Button type="button" variant="quiet" size="sm" aria-label={`${label} entfernen`} onClick={() => void save('')}>
+            Entfernen
+          </Button>
+        ) : null}
+      </div>
+      {error ? (
+        <p role="alert" className="text-small text-ink">
+          ! {error}
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
 export function Slider({
   label,
   value,

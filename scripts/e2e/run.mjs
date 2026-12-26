@@ -526,7 +526,7 @@ async function runE2E() {
     await page.click('[data-festtage-all="off"]')
     await page.waitForSelector('.fest-sky', { state: 'detached' })
     await page.click('[data-settings-tab="downloads"]')
-    await page.waitForSelector('text=Sprach-Priorität & Auto-Upgrade')
+    await page.waitForSelector('text=Reihenfolge der Sprachen')
     await page.click('[data-settings-tab="betrieb"]')
     await page.waitForSelector('text=Mit Windows automatisch starten')
     await page.click('[data-settings-tab="zeitplan"]')

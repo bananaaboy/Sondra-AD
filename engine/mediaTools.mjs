@@ -1,11 +1,12 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DEFAULT_USER_AGENT, isVirtualAdapterName } from '../api/extractors.js'
 import { detectLocalSondra } from './driveAuth.mjs'
 import { hasSound, packMp4 } from './mp4.mjs'
+import { childEnv, findInPath, windowsTool } from './programs.mjs'
 
 const YTDLP_RELEASES = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/'
 const YTDLP_ASSET = { win32: 'yt-dlp.exe', darwin: 'yt-dlp_macos', linux: 'yt-dlp_linux' }[process.platform] ?? 'yt-dlp'
@@ -47,7 +48,7 @@ export function killTree(child) {
     return
   }
   try {
-    spawn('taskkill.exe', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill())
+    spawn(windowsTool('taskkill.exe'), ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill())
   } catch {
     child.kill()
   }
@@ -67,7 +68,7 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     return new Promise((resolve) => {
       let child
       try {
-        child = spawn(bin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+        child = spawn(bin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: childEnv() })
       } catch (err) {
         return resolve({ code: -1, stdout: '', stderr: String(err?.message ?? err), missing: true })
       }
@@ -133,11 +134,11 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
         path.join(local, 'Microsoft', 'WindowsApps', 'yt-dlp.exe'),
       )
     }
-    return [...list.filter((p) => p && fs.existsSync(p)), 'yt-dlp']
+    return [...list, findInPath(YTDLP_OWN_NAME)].filter((p) => p && fs.existsSync(p))
   }
 
   async function locateYtdlp() {
-    if (cachedYtdlp && (cachedYtdlp.bin === 'yt-dlp' || fs.existsSync(cachedYtdlp.bin))) {
+    if (cachedYtdlp && fs.existsSync(cachedYtdlp.bin)) {
       return cachedYtdlp
     }
     for (const candidate of ytdlpCandidates()) {
@@ -261,12 +262,12 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
       path.join(dataDir, 'bin', exe),
       localSondra?.dataDir ? path.join(localSondra.dataDir, 'bin', exe) : null,
       ...winExtra,
-      exe,
+      findInPath(exe),
     ].filter(Boolean)
 
     for (const bin of candidates) {
       try {
-        const res = spawnSync(bin, ['-version'], { stdio: 'ignore', timeout: 4000, windowsHide: true })
+        const res = spawnSync(bin, ['-version'], { stdio: 'ignore', timeout: 4000, windowsHide: true, env: childEnv() })
         if (res.status === 0) {
           cachedFfmpeg = bin
           cachedFfmpegMissAt = 0
@@ -303,39 +304,78 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     return null
   }
 
-  function buildCookieArgs(cfg) {
-    if (cfg.cookiesFile && fs.existsSync(cfg.cookiesFile)) {
-      return ['--cookies', cfg.cookiesFile]
+  /**
+   * Die Cookies für einen Aufruf von yt-dlp. Das Programm braucht sie als offene Datei: Die gibt es nur, solange es läuft.
+   * Was es darin erneuert hat, kommt wieder verschlüsselt zurück.
+   */
+  function lendCookies(cfg) {
+    const before = store.getCookies()
+    if (!before) return { args: cfg.browserCookies ? ['--cookies-from-browser', String(cfg.browserCookies)] : [], done: () => {} }
+    const file = path.join(dataDir, `.cookies-${randomBytes(6).toString('hex')}`)
+    fs.writeFileSync(file, before, { mode: 0o600 })
+    return {
+      args: ['--cookies', file],
+      done: () => {
+        try {
+          const after = fs.readFileSync(file, 'utf8')
+          if (after.trim() && after !== before && store.getCookies() === before) store.renewCookies(after)
+        } catch {}
+        fs.rmSync(file, { force: true })
+      },
     }
-    if (cfg.browserCookies) {
-      return ['--cookies-from-browser', String(cfg.browserCookies)]
-    }
-    return []
   }
 
   const COOKIE_ERROR_RE =
     /could not copy|failed to decrypt|dpapi|could not find|permission denied|unable to open|locked|no such file/i
+  const CERTIFICATE_ERROR_RE = /certificate[_ ]verify[_ ]failed|unable to get local issuer|self[- ]signed certificate|certificate has expired|hostname mismatch/i
+
+  /**
+   * Startet yt-dlp. Es prüft Zertifikate immer: zuerst gegen die eigene Liste, danach gegen die von Windows. Die braucht es
+   * in Schul- und Firmennetzen, die HTTPS mit einem eigenen Zertifikat öffnen. Kommt es nicht an die Cookies des
+   * Browsers, geht es ohne weiter.
+   */
+  let trustSystem = false
+  async function runYtdlp(bin, buildArgs, options) {
+    const cookies = lendCookies(store.getConfig())
+    try {
+      const attempt = (withCookies) =>
+        runProcess(
+          bin,
+          buildArgs([...(trustSystem ? ['--compat-options', 'no-certifi'] : []), ...(withCookies ? cookies.args : [])]),
+          options,
+        )
+      let res = await attempt(true)
+      if (res.code !== 0 && !options.signal?.aborted && !trustSystem && CERTIFICATE_ERROR_RE.test(res.stderr)) {
+        trustSystem = true
+        res = await attempt(true)
+        if (res.code !== 0 && CERTIFICATE_ERROR_RE.test(res.stderr)) trustSystem = false
+      }
+      if (res.code !== 0 && !options.signal?.aborted && cookies.args.length > 0 && /cookie/i.test(res.stderr) && COOKIE_ERROR_RE.test(res.stderr)) {
+        res = await attempt(false)
+      }
+      return res
+    } finally {
+      cookies.done()
+    }
+  }
 
   async function listPlaylistEntries(url) {
     const tool = await ensureYtdlp({ autoInstall: true })
     if (!tool) return null
     const cfg = store.getConfig()
     const bind = resolveBindIpv4(cfg.bindAddress)
-    const buildArgs = (includeCookies) => [
+    const buildArgs = (extra) => [
       '--flat-playlist',
       '-J',
       '--no-warnings',
       ...(bind ? ['--source-address', bind, '--force-ipv4'] : []),
       '--user-agent',
       DEFAULT_USER_AGENT,
-      ...(includeCookies ? buildCookieArgs(cfg) : []),
+      ...extra,
       '--',
       url,
     ]
-    let res = await runProcess(tool.bin, buildArgs(true), { timeoutMs: 90_000 })
-    if (res.code !== 0 && buildCookieArgs(cfg).length > 0 && /cookie/i.test(res.stderr) && COOKIE_ERROR_RE.test(res.stderr)) {
-      res = await runProcess(tool.bin, buildArgs(false), { timeoutMs: 90_000 })
-    }
+    const res = await runYtdlp(tool.bin, buildArgs, { timeoutMs: 90_000 })
     if (res.code !== 0 || !res.stdout) return null
     try {
       const parsed = JSON.parse(res.stdout)
@@ -414,12 +454,14 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     // Prozentzeichen in Serien- oder Episodentiteln (z. B. „Mob Psycho 100%“) dürfen nicht als yt-dlp-Platzhalter gelten.
     const safeTemplateBase = outputPathNoExt.replaceAll('%', '%%')
 
-    const buildArgs = (includeCookies) => {
+    const buildArgs = (extra) => {
       const args = [
         '--newline',
         '--no-playlist',
         '--no-warnings',
-        '--no-check-certificates',
+        // Der eigene Lader von yt-dlp prüft die Zertifikate auch bei Streams; FFmpeg täte es nicht.
+        '--downloader',
+        'm3u8:native',
         ...(bind ? ['--source-address', bind, '--force-ipv4'] : []),
         '--user-agent',
         DEFAULT_USER_AGENT,
@@ -432,8 +474,8 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
         ...(referer ? ['--referer', referer] : []),
         ...(refererOrigin ? ['--add-header', `Origin:${refererOrigin}`] : []),
         ...(rateLimit > 0 ? ['--limit-rate', `${rateLimit}K`] : []),
-        ...(ffmpegBin && ffmpegBin !== 'ffmpeg' && ffmpegBin !== 'ffmpeg.exe' ? ['--ffmpeg-location', ffmpegBin] : []),
-        ...(includeCookies ? buildCookieArgs(cfg) : []),
+        ...(ffmpegBin ? ['--ffmpeg-location', ffmpegBin] : []),
+        ...extra,
         '-f',
         formatExpr,
       ]
@@ -477,28 +519,8 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
       onProgress({ pct, loaded, total, speedBps, etaSeconds })
     }
 
-    let usedCookies = true
-    let res = await runProcess(tool.bin, buildArgs(true), {
-      timeoutMs: 4 * 60 * 60_000,
-      signal,
-      onStdoutLine: parseLine,
-      onStderrLine: parseLine,
-    })
-
-    if (
-      res.code !== 0 &&
-      buildCookieArgs(cfg).length > 0 &&
-      /cookie/i.test(res.stderr) &&
-      COOKIE_ERROR_RE.test(res.stderr)
-    ) {
-      usedCookies = false
-      res = await runProcess(tool.bin, buildArgs(false), {
-        timeoutMs: 4 * 60 * 60_000,
-        signal,
-        onStdoutLine: parseLine,
-        onStderrLine: parseLine,
-      })
-    }
+    const options = { timeoutMs: 4 * 60 * 60_000, signal, onStdoutLine: parseLine, onStderrLine: parseLine }
+    let res = await runYtdlp(tool.bin, buildArgs, options)
 
     if (
       res.code !== 0 &&
@@ -513,16 +535,14 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
       const upd = await runProcess(ownYtdlp, ['-U'], { timeoutMs: 120_000, signal })
       if (upd.code === 0 && !signal?.aborted) {
         cachedYtdlp = null
-        res = await runProcess(tool.bin, buildArgs(usedCookies), {
-          timeoutMs: 4 * 60 * 60_000,
-          signal,
-          onStdoutLine: parseLine,
-          onStderrLine: parseLine,
-        })
+        res = await runYtdlp(tool.bin, buildArgs, options)
       }
     }
 
     if (res.code !== 0) {
+      if (CERTIFICATE_ERROR_RE.test(res.stderr)) {
+        throw new Error('Das Zertifikat des Servers ist ungültig. Sondra AD lädt von dort nichts, weil jemand mitlesen könnte.')
+      }
       const lines = res.stderr.trim().split('\n')
       const errLine =
         lines.filter((l) => /error/i.test(l) && !/Traceback|File "|DownloadError:/i.test(l)).pop() ||
@@ -593,9 +613,12 @@ export function createMediaTools({ dataDir, store, fetchImpl = fetch }) {
     return false
   }
 
-  /** Streams, die Sondra AD nicht selbst zusammensetzen kann (getrennte Tonspur, andere Verschlüsselung). */
+  /**
+   * Streams, die Sondra AD nicht selbst zusammensetzen kann (seltene Formate, andere Verschlüsselung). FFmpeg prüft bei den
+   * Teilen eines Streams keine Zertifikate. Bei https übernimmt deshalb yt-dlp.
+   */
   async function remuxHlsWithFfmpeg({ m3u8Url, referer, outputFile, mode = 'video', audioFormat = 'mp3', signal }) {
-    const bin = findFfmpeg()
+    const bin = /^http:/i.test(m3u8Url) && findFfmpeg()
     if (!bin) return false
     let originHeader = null
     if (referer) {

@@ -619,8 +619,10 @@ export function WebsiteView({
                   die Download-Warteschlange sowie das Ereignisprotokoll (<span className="value">logs.jsonl</span>)
                   ausschließlich lokal auf Ihrem Rechner gespeichert (unter <span className="value">%APPDATA%\Sondra AD</span>{' '}
                   bzw. bei der portablen Fassung im Ordner <span className="value">Sondra-AD-Daten</span>).
-                  Anmeldeschlüssel werden über die Betriebssystem-Schlüsselverwaltung (Windows DPAPI) verschlüsselt
-                  hinterlegt.
+                  Diese Dateien sind verschlüsselt (AES-256-GCM); den Schlüssel verschließt Windows für Ihr Benutzerkonto
+                  (DPAPI). Bei der portablen Fassung liegt er bei den Daten, nur Zugangsdaten verschließt dort Windows. Offen
+                  bleiben das technische Startprotokoll <span className="value">sondra-ad.log</span> und die geladenen Videos,
+                  damit Ihr Player sie abspielen kann.
                 </p>
               </div>
 

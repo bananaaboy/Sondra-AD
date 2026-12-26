@@ -15,6 +15,7 @@ import {
   isGoogleDriveUrl,
   isPodcastOrRssUrl,
 } from '../api/extractors.js'
+import { windowsTool } from './programs.mjs'
 import {
   archiveSeasonPath,
   buildAniworldEpisodeUrl,
@@ -68,18 +69,18 @@ export function computeNextShutdownAt(timeStr, nowMs = Date.now()) {
 function defaultExecuteSystemPowerAction(action) {
   if (process.platform === 'win32') {
     if (action === 'hibernate') {
-      spawn('shutdown.exe', ['/h'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+      spawn(windowsTool('shutdown.exe'), ['/h'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
       return
     }
     if (action === 'sleep') {
-      spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], {
+      spawn(windowsTool('rundll32.exe'), ['powrprof.dll,SetSuspendState', '0,1,0'], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
       }).unref()
       return
     }
-    spawn('shutdown.exe', ['/s', '/t', '0'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+    spawn(windowsTool('shutdown.exe'), ['/s', '/t', '0'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
     return
   }
   if (process.platform === 'darwin') {
@@ -121,7 +122,11 @@ export function restAfterCheck(item, now = Date.now()) {
 }
 
 /** So viele geladene Folgen fragt eine Runde höchstens nach einer besseren Sprachfassung. */
-const UPGRADE_ASKS = 6
+const UPGRADE_ASKS = 8
+/** So heißen die Fassungen in Meldungen. */
+const LANGUAGE_NAMES = { ger_dub: 'Deutsch', ger_sub: 'Deutsch mit Untertiteln', eng_sub: 'Englisch mit Untertiteln' }
+/** Wann welche Folge zuletzt nach ihrer Sprache gefragt wurde. */
+const ASKED_FILE = 'sprachen.json'
 
 const MEDIA_FILE = /([^/]+)\.(?:mp4|m4v|mkv|webm|mov|avi|mp3|m4a|flac|ogg|opus|wav)$/i
 
@@ -162,7 +167,7 @@ export function createScheduler({
   /** Wann eine Serie hier zuletzt geprüft wurde, und wann zuletzt versucht (auch ohne Antwort). */
   const checkedAt = new Map()
   const triedAt = new Map()
-  const askedUpgradeAt = new Map()
+  const askedUpgradeAt = new Map(Object.entries(store.vault.readJson(ASKED_FILE, null) ?? {}))
   /** Die letzte vollständige Staffelliste je Serie, siehe `readOnline`. */
   const lastOnline = new Map()
 
@@ -1327,7 +1332,7 @@ export function createScheduler({
     // Name und Ablageort weiß der Dienst selbst: Bei einer gesperrten Serie schickt die Oberfläche beides nicht mit.
     const seriesTitle = store.getMerkItems().find((item) => item.id === seriesId)?.title || sent.seriesTitle || 'Serie'
     const archived = store.getEpisodeIndex().archived[store.episodeKey(seriesId, season, episode)]
-    const localArchivePath = sent.localArchivePath || archived?.localArchivePath || null
+    const localArchivePath = archived?.localArchivePath || null
     let targetSegs = seasonPath(seriesTitle, season)
     let targetFolderId = null
     if (driveAuth.isConnected() && (driveFileId || localArchivePath)) {
@@ -1621,6 +1626,9 @@ export function createScheduler({
    * Gibt es eine geladene Folge inzwischen in einer Sprache, die weiter vorn steht? Gefragt wird nur
    * die Seite der Folge, kein Hoster: jede Folge einmal am Tag, die neuesten zuerst. Nennt ein
    * Kalender den Termin der Fassung, kommen genau diese Folgen (`only`) sofort dran.
+   *
+   * Nicht getauscht wird, was schon gesehen ist, was jemand selbst in dieser Sprache ausgesucht hat, und was nicht mehr
+   * an seinem Platz liegt: Das hat jemand gelöscht, und es käme sonst zurück.
    */
   async function runLanguageUpgradeCheck({ only = null } = {}) {
     const cfg = store.getConfig()
@@ -1633,10 +1641,14 @@ export function createScheduler({
     const candidates = Object.values(store.getEpisodeIndex().downloaded)
       .filter((rec) => {
         const item = itemsById.get(rec?.seriesId)
-        return item && !isArchivedInSondra(item) && isAniworldUrl(item.url) && languageOrderOf(item).indexOf(rec.language) > 0
+        if (!item || isArchivedInSondra(item) || item.status === 'dropped' || !isAniworldUrl(item.url)) return false
+        if (cfg.seriesOverrides?.[item.id]?.enabled === false || rec.languageChosen || isEpisodeWatched(item, rec.season, rec.episode)) return false
+        if (!rec.driveFileId && !rec.webdavPath && !(rec.localPath && fs.existsSync(rec.localPath))) return false
+        return languageOrderOf(item).indexOf(rec.language) > 0
       })
       .filter((rec) => (only ? only.has(keyOf(rec)) : now - (askedUpgradeAt.get(keyOf(rec)) ?? 0) >= 24 * HOUR))
-      .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
+      // Wer am längsten nicht gefragt wurde, ist zuerst dran: So kommt auch eine große Sammlung einmal ganz durch.
+      .sort((a, b) => (askedUpgradeAt.get(keyOf(a)) ?? 0) - (askedUpgradeAt.get(keyOf(b)) ?? 0) || (b.at ?? 0) - (a.at ?? 0))
       .slice(0, UPGRADE_ASKS)
 
     let upgraded = 0
@@ -1665,6 +1677,7 @@ export function createScheduler({
         season: rec.season,
         episode: rec.episode,
         language: better,
+        mode: item.mode === 'audio' ? 'audio' : undefined,
         isUpgrade: true,
         upgradeFromDriveFileId: rec.driveFileId || null,
         upgradeFromLocalPath: rec.localPath || null,
@@ -1674,13 +1687,17 @@ export function createScheduler({
       upgraded += 1
       store.addLog({
         category: 'download',
-        title: `Bessere Sprachfassung: ${item.title} ${tag}`,
-        message: `${better} ist jetzt verfügbar — alte Version (${rec.language}) wird automatisch ersetzt.`,
+        title: `Jetzt auf ${LANGUAGE_NAMES[better] ?? better}: ${item.title} ${tag}`,
+        message: `Sondra AD lädt die Folge neu. Danach wird die alte Datei (${LANGUAGE_NAMES[rec.language] ?? rec.language}) gelöscht.`,
         seriesId: item.id,
         seriesTitle: item.title,
         season: rec.season,
         episode: rec.episode,
       })
+    }
+    if (candidates.length > 0) {
+      const kept = [...askedUpgradeAt].filter(([key]) => store.getEpisodeIndex().downloaded[key])
+      store.vault.writeJson(ASKED_FILE, Object.fromEntries(kept))
     }
     return { upgraded }
   }

@@ -1,18 +1,31 @@
 {
   "name": "sondra-ad-desktop",
   "private": true,
-  "version": "1.1.4",
+  "version": "1.1.5",
   "description": "Sondra AD als Windows-App: Hintergrund-Betrieb im System-Tray, Autostart und lokaler Dienst.",
   "author": "Lizge",
   "devDependencies": {
-    "electron": "44.4.4",
-    "electron-builder": "26.15.3",
-    "electron-updater": "6.8.9"
+    "electron": "44.13.3",
+    "electron-builder": "26.18.0",
+    "electron-updater": "6.8.11"
+  },
+  "overrides": {
+    "minimatch@9 || 10": "11.0.27",
+    "semver@^7": "7.8.6",
+    "tar": "8.2.1"
   },
   "build": {
     "appId": "ch.lizge.sondra.ad",
     "productName": "Sondra AD",
     "copyright": "© 2026 Lizge Navajeetharan",
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": false
+    },
     "directories": {
       "app": ".stage",
       "buildResources": ".build",

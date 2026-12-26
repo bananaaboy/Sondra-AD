@@ -1,6 +1,22 @@
 {
   "versions": [
     {
+      "version": "1.1.5",
+      "date": "2026-12-26",
+      "items": [
+        "Dieses Update ist wichtig: Es schließt Sicherheitslücken, die alle früheren Versionen haben. Installieren Sie es bitte bald. Nach dem ersten Start ist alles umgestellt, Sie müssen nichts tun.",
+        "Alles verschlüsselt: Einstellungen, Passwörter, Merkliste, Warteschlange, Verlauf, Protokoll und Cookies liegen nicht mehr offen auf der Festplatte. Den Schlüssel verwahrt Windows für Ihr Benutzerkonto. Eine ältere Version kann die Daten danach nicht mehr lesen.",
+        "Später in Ihrer Sprache: Gibt es eine geladene Folge irgendwann in der bevorzugten Sprache, lädt Sondra AD sie neu und löscht danach die alte Datei. Das ist jetzt bei allen eingeschaltet. Gesehene Folgen und solche, die Sie selbst in einer Sprache ausgesucht haben, bleiben. Abschalten lässt es sich unter Einstellungen → Downloads.",
+        "Fremde Webseiten bleiben draußen: Bisher konnte jede offene Webseite Sondra AD im Hintergrund steuern. Jetzt antwortet es nur noch dem eigenen Fenster und Browsern, die Sie angemeldet haben.",
+        "Gespeichertes bleibt verborgen: Passwörter und Schlüssel zeigen die Einstellungen nicht mehr an, sie lassen sich nur ersetzen oder entfernen.",
+        "Sichere Verbindungen: Auch Downloads über yt-dlp prüfen jetzt, ob der Server echt ist. Links aus dem Internet führen nicht mehr in Ihr Heimnetz, und Programme werden nie als Folge abgelegt.",
+        "Koppeln mit längerem Code: Ein Kopplungspaket braucht jetzt mindestens 12 Zeichen, „Code vorschlagen“ gibt Ihnen einen. Pakete aus älteren Versionen lassen sich noch einspielen.",
+        "Portable Fassung: Der Ordner läuft weiter an jedem PC. Passwörter und die Google-Anmeldung sind an einem anderen PC neu einzugeben.",
+        "Server: Der Server verlangt jetzt immer einen Zugangsschlüssel. Er steht nach dem Update einmal im Terminal oder Dienstprotokoll, später zeigt ihn „npm start -- --show-key“.",
+        "Neuer Unterbau: Electron und alle Bau-Werkzeuge sind auf dem neusten Stand, bekannte Lücken darin sind behoben."
+      ]
+    },
+    {
       "version": "1.1.4",
       "date": "2026-12-26",
       "items": [

@@ -7,13 +7,14 @@
  */
 
 import { createDecipheriv } from 'node:crypto'
+import dns from 'node:dns'
 import http from 'node:http'
 import https from 'node:https'
 import os from 'node:os'
 import { Readable } from 'node:stream'
 import tls from 'node:tls'
 import zlib from 'node:zlib'
-import { resolveYoutube } from './_shared.js'
+import { isPrivateHost, isPrivateIp, resolveYoutube } from './_shared.js'
 
 /* -------------------------------------------------------------------------- */
 /* Constants & URL matchers                                                   */
@@ -360,6 +361,28 @@ function decodedStreamOf(res) {
   return res.pipe(decoder)
 }
 
+/* 198.18.0.0/15 vergeben manche VPN-Programme an ganz normale Namen im Netz. */
+const isHomeIp = (address) => isPrivateIp(address) && !/^198\.1[89]\./.test(address)
+
+/** Ob ein Link von einer Seite im Internet auf dieses Gerät oder ins Heimnetz zeigt. Dort hat er nichts verloren. */
+export function leadsHome(from, to) {
+  try {
+    const target = new URL(to, from).hostname
+    return !isPrivateHost(new URL(from).hostname) && isPrivateHost(target) && !/^198\.1[89]\./.test(target)
+  } catch {
+    return false
+  }
+}
+
+const HOME_ERROR = 'Die Adresse führt ins eigene Netz.'
+/** Löst einen Namen auf, aber nur, wenn er nach draußen führt. */
+function lookupOutside(name, options, callback) {
+  dns.lookup(name, options, (err, address, family) => {
+    if (!err && [address].flat().some((entry) => isHomeIp(entry?.address ?? entry))) return callback(new Error(HOME_ERROR))
+    callback(err, address, family)
+  })
+}
+
 export async function boundedFetch(url, options = {}, redirectCount = 0) {
   // Honour unit-test mocks that replace globalThis.fetch temporarily.
   if (typeof globalThis.fetch === 'function' && globalThis.fetch !== nativeFetch) {
@@ -415,6 +438,7 @@ export async function boundedFetch(url, options = {}, redirectCount = 0) {
       // Certificates are always checked: a network that inspects HTTPS is handled by trusting
       // what the system trusts (`authorities`), never by switching the check off.
       ...(authorities ? { ca: authorities } : {}),
+      ...(options._outside ? { lookup: lookupOutside } : {}),
       timeout: options.timeout ?? 25_000,
       signal: options.signal,
     }, (res) => {
@@ -422,9 +446,12 @@ export async function boundedFetch(url, options = {}, redirectCount = 0) {
       const isRedirect = [301, 302, 303, 307, 308].includes(res.statusCode)
       if (options.redirect !== 'manual' && isRedirect && res.headers.location && redirectCount < 10) {
         res.resume()
-        const nextUrl = new URL(res.headers.location, parsed.href).href
+        const next = new URL(res.headers.location, parsed.href)
+        const nextUrl = next.href
+        if (leadsHome(parsed.href, nextUrl)) return doneReject(new Error(HOME_ERROR))
+        const outside = options._outside || (next.hostname !== parsed.hostname && !isPrivateHost(parsed.hostname))
         const nextMethod = (res.statusCode === 303 || ((res.statusCode === 301 || res.statusCode === 302) && method === 'POST')) ? 'GET' : method
-        const nextOptions = { ...options, method: nextMethod }
+        const nextOptions = { ...options, method: nextMethod, _outside: outside }
         if (nextMethod === 'GET') delete nextOptions.body
         return doneResolve(boundedFetch(nextUrl, nextOptions, redirectCount + 1))
       }

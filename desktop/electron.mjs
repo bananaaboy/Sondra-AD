@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
@@ -14,11 +15,13 @@ import {
   powerSaveBlocker,
   safeStorage,
   screen,
+  session,
   shell,
   Tray,
 } from 'electron'
 import electronUpdater from 'electron-updater'
 import { createEngineServer } from '../engine/httpServer.mjs'
+import { windowsTool } from '../engine/programs.mjs'
 import { createLeaving, tellAboutUpdate, WORK_EVENTS, workOf } from './background.mjs'
 import { renewShortcuts, shortcutFolders } from './shortcuts.mjs'
 import { buildTrayIconPng } from './trayIcon.mjs'
@@ -93,12 +96,12 @@ function applyWindowsAutostart(enable) {
       const regKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
       if (enable) {
         execFileSync(
-          'reg.exe',
+          windowsTool('reg.exe'),
           ['add', regKey, '/v', 'SondraAD', '/t', 'REG_SZ', '/d', `"${PORTABLE_EXE_FILE}" --minimized`, '/f'],
           { windowsHide: true },
         )
       } else {
-        execFileSync('reg.exe', ['delete', regKey, '/v', 'SondraAD', '/f'], { windowsHide: true })
+        execFileSync(windowsTool('reg.exe'), ['delete', regKey, '/v', 'SondraAD', '/f'], { windowsHide: true })
       }
       return true
     }
@@ -119,7 +122,7 @@ function readWindowsAutostart() {
   if (process.platform !== 'win32') return false
   try {
     if (PORTABLE_EXE_FILE) {
-      execFileSync('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'SondraAD'], {
+      execFileSync(windowsTool('reg.exe'), ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'SondraAD'], {
         windowsHide: true,
         stdio: 'ignore',
       })
@@ -337,9 +340,11 @@ ipcMain.handle('sondra-ad:pick-folder', async (_event, title) => {
 })
 
 ipcMain.handle('sondra-ad:open-folder', async (_event, dirPath) => {
-  if (!dirPath) return false
+  if (typeof dirPath !== 'string' || !path.isAbsolute(dirPath)) return false
   try {
     fs.mkdirSync(dirPath, { recursive: true })
+    // Eine Datei würde Windows hier starten statt anzeigen.
+    if (!fs.statSync(dirPath).isDirectory()) return false
     await shell.openPath(dirPath)
     return true
   } catch {
@@ -395,6 +400,53 @@ const BUILT_GOOGLE = {
   clientSecret: process.env.SONDRA_GOOGLE_CLIENT_SECRET_INLINED || '',
 }
 
+/** Verschließt mit Windows. Sicher ist das erst, wenn Chromium seinen eigenen Schlüssel auf der Platte hat. */
+const WINDOWS_VAULT = {
+  canEncrypt: () => safeStorage.isEncryptionAvailable(),
+  encrypt: (text) => safeStorage.encryptString(text),
+  decrypt: (buf) => safeStorage.decryptString(buf),
+  settled: () => {
+    try {
+      return Boolean(JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'Local State'), 'utf8')).os_crypt?.encrypted_key)
+    } catch {
+      return false
+    }
+  },
+}
+
+/** Lassen sich die eigenen Daten nicht öffnen, entscheidet der Mensch davor. Von selbst fängt Sondra AD nie neu an. */
+async function startEngine(options) {
+  try {
+    return await createEngineServer(options)
+  } catch (err) {
+    if (err?.code !== 'VAULT_LOCKED' || SMOKE) throw err
+    writeLog(err.message)
+    const { response } = await dialog.showMessageBox({
+      type: 'warning',
+      title: 'Sondra AD',
+      message: 'Die gespeicherten Daten lassen sich nicht öffnen.',
+      detail: `${err.message}\n\nMelden Sie sich mit dem Windows-Konto an, mit dem Sondra AD eingerichtet wurde. Oder fangen Sie neu an: Die alten Dateien bleiben im Ordner „Unlesbar“ liegen, geladene Folgen bleiben, wo sie sind.`,
+      buttons: ['Beenden', 'Neu anfangen'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    })
+    if (response !== 1) {
+      app.exit(0)
+      return new Promise(() => {})
+    }
+    return createEngineServer({ ...options, resetVault: true })
+  }
+}
+
+const isOwnPage = (url) => {
+  try {
+    return new URL(url).origin === new URL(engine.url).origin
+  } catch {
+    return false
+  }
+}
+
 async function boot() {
   writeLog(
     `Start ${app.getVersion()} · ${process.platform} ${process.arch} · Electron ${process.versions.electron}${IN_STORE ? ' · Microsoft Store' : ''}${PORTABLE_DATA ? ` · portabel, Daten in ${PORTABLE_DATA}` : ''}`,
@@ -402,17 +454,16 @@ async function boot() {
   Menu.setApplicationMenu(null)
 
   const siteRoot = process.env.SONDRA_APP_DIR ?? path.join(process.resourcesPath, 'site')
-  engine = await createEngineServer({
+  const windowKey = crypto.randomBytes(32).toString('base64url')
+  engine = await startEngine({
     rootDir: siteRoot,
     dataDir: app.getPath('userData'),
     host: '127.0.0.1',
     port: PORT,
     runtimeMode: 'desktop',
-    vault: {
-      canEncrypt: () => safeStorage.isEncryptionAvailable(),
-      encrypt: (text) => safeStorage.encryptString(text),
-      decrypt: (buf) => safeStorage.decryptString(buf),
-    },
+    vault: process.platform === 'win32' ? WINDOWS_VAULT : null,
+    portable: Boolean(PORTABLE_DATA),
+    windowKey,
     openExternal: (url) => shell.openExternal(url),
     onFocus: () => showMainWindow(),
     builtClientId: BUILT_GOOGLE.clientId,
@@ -505,12 +556,33 @@ async function boot() {
 
   mainWindow.on('page-title-updated', (e) => e.preventDefault())
 
+  // Nur das eigene Fenster kennt diesen Schlüssel. Andere Programme und Webseiten kommen so nicht an den Dienst.
+  await session.defaultSession.cookies.set({
+    url: engine.url,
+    name: engine.access.cookieName(),
+    value: windowKey,
+    httpOnly: true,
+    sameSite: 'strict',
+  })
+  session.defaultSession.setPermissionRequestHandler((_contents, permission, answer) => answer(permission === 'clipboard-sanitized-write'))
+  session.defaultSession.setPermissionCheckHandler((_contents, permission) => permission === 'clipboard-sanitized-write')
+
+  const openOutside = (url) => {
+    if (/^https?:/i.test(url) && !isOwnPage(url)) void shell.openExternal(url)
+  }
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/i.test(url) && !url.startsWith(engine.url.replace(/\/$/, ''))) {
-      void shell.openExternal(url)
-    }
+    openOutside(url)
     return { action: 'deny' }
   })
+  // Das Fenster zeigt immer nur Sondra AD. Alles andere öffnet der Browser.
+  for (const event of ['will-navigate', 'will-redirect']) {
+    mainWindow.webContents.on(event, (details) => {
+      if (isOwnPage(details.url)) return
+      details.preventDefault()
+      openOutside(details.url)
+    })
+  }
+  mainWindow.webContents.on('will-attach-webview', (details) => details.preventDefault())
 
   mainWindow.on('close', (event) => {
     if (!SMOKE) leaving.onClose(event)
@@ -532,7 +604,7 @@ async function boot() {
         `({ isolated: crossOriginIsolated, heading: document.querySelector('h1,h2')?.textContent ?? null, tabs: document.querySelectorAll('[data-tab]').length })`,
       )
       const shortcuts = await renewOwnShortcuts()
-      fs.writeFileSync(SMOKE, JSON.stringify({ url: engine.url, ...seen, userData: app.getPath('userData'), logo: LOGO, shortcuts }))
+      fs.writeFileSync(SMOKE, JSON.stringify({ url: engine.url, ...seen, userData: app.getPath('userData'), logo: LOGO, shortcuts, deviceName: engine.store.getConfig().deviceName }))
       await engine.close()
       app.exit(0)
     })

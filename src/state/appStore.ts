@@ -22,21 +22,31 @@ import type {
   ToolsStatusInfo,
 } from '../types'
 
-const TOKEN_STORAGE_KEY = 'sondra-ad:access-token'
+/** Hier lag der Zugangsschlüssel bis 1.1.4. Jetzt gibt es dafür ein Cookie, das kein Skript lesen kann. */
+const OLD_TOKEN_KEY = 'sondra-ad:access-token'
 
-function getStoredToken(): string {
-  try {
-    return localStorage.getItem(TOKEN_STORAGE_KEY) || ''
-  } catch {
-    return ''
-  }
+/** Tauscht den Zugangsschlüssel gegen ein Cookie, das der Browser von selbst mitschickt. */
+export async function signIn(key: string): Promise<void> {
+  const res = await fetch('./api/ad/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key }),
+  })
+  const data = (await res.json().catch(() => ({}))) as { error?: string }
+  if (!res.ok) throw new Error(data.error || `Anmeldung fehlgeschlagen (${res.status})`)
 }
 
-export function setStoredToken(token: string): void {
+/** Der Schlüssel aus dem Link des Servers (`#schluessel=…`) oder aus einer früheren Version. Danach steht er nirgends mehr. */
+async function useGivenKey(): Promise<void> {
+  const fromLink = /^#schluessel=(.+)$/.exec(window.location.hash)?.[1]
+  if (fromLink) window.history.replaceState(null, '', window.location.pathname + window.location.search)
+  let stored: string | null = null
   try {
-    if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token)
-    else localStorage.removeItem(TOKEN_STORAGE_KEY)
+    stored = localStorage.getItem(OLD_TOKEN_KEY)
+    localStorage.removeItem(OLD_TOKEN_KEY)
   } catch {}
+  const key = fromLink ? decodeURIComponent(fromLink) : stored
+  if (key) await signIn(key).catch(() => {})
 }
 
 const live = createLiveQueue()
@@ -50,14 +60,9 @@ export async function apiCall<T = Record<string, unknown>>(
   endpoint: string,
   options: { method?: 'GET' | 'POST'; body?: unknown } = {},
 ): Promise<T> {
-  const token = getStoredToken()
-  const headers: Record<string, string> = {}
-  if (token) headers.Authorization = `Bearer ${token}`
-  if (options.body !== undefined) headers['Content-Type'] = 'application/json'
-
   const res = await fetch(`./api/ad/${endpoint}`, {
     method: options.method || (options.body !== undefined ? 'POST' : 'GET'),
-    headers,
+    headers: options.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   })
   const data = (await res.json().catch(() => ({}))) as T & { ok?: boolean; error?: string }
@@ -283,10 +288,8 @@ const initState: StateCreator<AppState> = (set, get) => ({
   bootstrap: async () => {
     if (get().surfaceMode === 'website') return
     try {
-      const token = getStoredToken()
-      const headers: Record<string, string> = {}
-      if (token) headers.Authorization = `Bearer ${token}`
-      const res = await fetch('./api/ad/bootstrap', { headers })
+      await useGivenKey()
+      const res = await fetch('./api/ad/bootstrap')
       if (res.status === 401) {
         set({ surfaceMode: 'app', authRequired: true, errorBanner: null })
         return
@@ -437,6 +440,9 @@ const initState: StateCreator<AppState> = (set, get) => ({
       shutdownState?: ShutdownState
     }>('config', {
       body: patch,
+    }).catch((err: unknown) => {
+      if (prevCfg) set({ config: prevCfg })
+      throw err
     })
     set({
       config: res.config,
@@ -648,9 +654,7 @@ export function connectLiveEvents(): () => void {
 
   const openStream = () => {
     sseSource?.close()
-    const token = getStoredToken()
-    const url = token ? `./api/ad/events?token=${encodeURIComponent(token)}` : './api/ad/events'
-    const es = new EventSource(url)
+    const es = new EventSource('./api/ad/events')
     sseSource = es
 
     let wasOpen = false

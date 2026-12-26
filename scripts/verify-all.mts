@@ -12,6 +12,7 @@ import { computeNextShutdownAt, nameOfLink, normalizeInputUrl } from '../engine/
 import { createDownloaderWorker, getSeriesUsedBytes, isInsideTimeWindow, resolveEffectiveBandwidthKbps } from '../engine/downloaderWorker.mjs'
 import { resolveBindIpv4 } from '../engine/mediaTools.mjs'
 import { createStore } from '../engine/store.mjs'
+import { openVault } from '../engine/vault.mjs'
 import { downloadHlsSegmentsNative } from '../engine/transfer.mjs'
 import { verifyDesktop } from './verify-desktop.mts'
 import { verifyMerkliste } from './verify-merkliste.mts'
@@ -19,6 +20,7 @@ import { verifyMp4 } from './verify-mp4.mts'
 import { verifyReasons } from './verify-reasons.mts'
 import { verifyReleases } from './verify-releases.mts'
 import { verifyNames } from './verify-names.mts'
+import { verifySafety } from './verify-safety.mts'
 import { verifySpace } from './verify-space.mts'
 import { verifyTransfer } from './verify-transfer.mts'
 import { dispatchPushNotifications } from '../engine/pushNotify.mjs'
@@ -712,9 +714,9 @@ async function main() {
   assert.equal(pastedUrl('frieren https://x.de'), null)
 
   console.log('2. Prüfe verschlüsseltes Sondra-Kopplungspaket …')
-  const bundle = encryptPairingBundle({ auth: { refreshToken: 'rt-123' }, config: { language: 'ger_sub' } }, 'geheim123')
-  assert.ok(bundle.startsWith('SONDRA-AD-PAIR-1.'))
-  const opened = decryptPairingBundle(bundle, 'geheim123')
+  const bundle = encryptPairingBundle({ auth: { refreshToken: 'rt-123' }, config: { language: 'ger_sub' } }, 'geheim-123456')
+  assert.ok(bundle.startsWith('SONDRA-AD-PAIR-2.'))
+  const opened = decryptPairingBundle(bundle, 'geheim-123456')
   assert.equal(opened.auth.refreshToken, 'rt-123')
   assert.throws(() => decryptPairingBundle(bundle, 'falsch'))
 
@@ -1169,10 +1171,11 @@ async function main() {
     const migrateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sondra-kal-'))
     const fakeStore = {
       events: new EventEmitter(),
+      vault: openVault(migrateDir).vault,
       getConfig: () => ({ seriesOverrides: { alt: { airDay: 0 }, geschaetzt: {} } }),
       getMerkItems: () => [{ id: 'alt', title: 'Alt', status: 'watching' }],
     }
-    assert.deepEqual(createCalendarStore({ dataDir: migrateDir, store: fakeStore }).snapshot().airing, { alt: { weekday: 6 } })
+    assert.deepEqual(createCalendarStore({ store: fakeStore }).snapshot().airing, { alt: { weekday: 6 } })
     fs.rmSync(migrateDir, { recursive: true, force: true })
     assert.ok(getSeriesUsedBytes(engine.store, 'frieren-id') > 0)
 
@@ -2001,6 +2004,9 @@ async function main() {
 
     console.log('21. Prüfe Merkliste: was ungesehen ist, wie viel davon da ist & Filme in „Als Nächstes“ …')
     verifyMerkliste()
+
+    console.log('22. Prüfe Verschlüsselung samt Update alter Daten, fremde Webseiten, Zugangsschlüssel, Zertifikate & Kopplung …')
+    await verifySafety(workDir)
 
     console.log('Alle Prüfungen erfolgreich bestanden.')
   } finally {

@@ -1,0 +1,2 @@
+# Die Website braucht nur die Oberfläche. Ohne diese Zeile stellte Vercel den Ordner als Server-Funktionen ins Netz.
+/api

@@ -8,13 +8,16 @@ import fs from 'node:fs'
  * abspielen, deshalb wird vor dem Hochladen geprüft, was wirklich in der Datei steckt.
  *
  * Rückgabe: 'mp4' | 'ts' | 'matroska' | 'webm' | 'mp3' | 'aac' | 'flac' | 'ogg' | 'wav'
- *           | 'html' | 'playlist' | 'text' | 'empty' | 'unknown'
+ *           | 'html' | 'playlist' | 'text' | 'program' | 'empty' | 'unknown'
  */
 export function sniffMediaBuffer(input) {
   const buf = Buffer.isBuffer(input) ? input : Buffer.from(input ?? [])
   if (buf.length === 0) return 'empty'
 
   const ascii = (start, end) => buf.subarray(start, end).toString('latin1')
+
+  // Programme (Windows, Linux, macOS), Archive und Windows-Verknüpfungen.
+  if (/^(?:MZ|\x7fELF|PK\x03\x04|Rar!|7z\xbc\xaf|\xca\xfe\xba\xbe|[\xce\xcf]\xfa\xed\xfe|\xfe\xed\xfa[\xce\xcf]|L\0\0\0\x01\x14\x02\0)/.test(ascii(0, 8))) return 'program'
 
   if (buf.length >= 8) {
     const box = ascii(4, 8)
@@ -78,10 +81,15 @@ export function sniffMediaFile(filePath, bytes = 4096) {
   }
 }
 
-/** Inhalte, die sicher kein Video/Audio sind (Fehlerseite, Wiedergabeliste, leere Datei). */
+/** Inhalte, die sicher kein Video/Audio sind (Fehlerseite, Wiedergabeliste, Programm, leere Datei). */
 export function isNonMediaKind(kind) {
-  return kind === 'html' || kind === 'playlist' || kind === 'text' || kind === 'empty'
+  return kind === 'html' || kind === 'playlist' || kind === 'text' || kind === 'program' || kind === 'empty'
 }
+
+const MEDIA_EXT = /^(?:mp4|m4v|mkv|webm|ts|m2ts|mov|avi|flv|wmv|mpe?g|3gp|ogv|mp3|m4a|m4b|aac|flac|og[ga]|opus|wav|wma|aiff?|alac|ac3|eac3|mka|weba)$/i
+
+/** Nur Endungen von Video und Ton. Alles andere, was eine Seite nennt, wird zu `fallback`: Windows soll es nicht ausführen. */
+export const mediaExt = (ext, fallback = 'mp4') => (MEDIA_EXT.test(String(ext ?? '')) ? String(ext).toLowerCase() : fallback)
 
 /** Passende Dateiendung für ein erkanntes Format (null = Endung beibehalten). */
 export function extensionForKind(kind) {

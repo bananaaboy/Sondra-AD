@@ -1,13 +1,9 @@
 import crypto from "node:crypto";
 import net from "node:net";
-import vm from "node:vm";
+/** Ohne eigenen Wert gilt ein zufälliger, nur für diesen Lauf. Ein fester im Code wäre für alle lesbar. */
+const RUN_SECRET = crypto.randomBytes(32).toString("base64url");
 function getSecret() {
-    if (process.env.SONDRA_SECRET)
-        return process.env.SONDRA_SECRET;
-    if (process.env.NODE_ENV === "production" && !process.env.VERCEL_ENV) {
-        throw new Error("SONDRA_SECRET muss in production gesetzt sein.");
-    }
-    return "sondra-unconfigured";
+    return process.env.SONDRA_SECRET || RUN_SECRET;
 }
 const TTL_SECONDS = 60 * 60 * 4;
 const b64url = (value) => Buffer.from(value).toString("base64url");
@@ -20,14 +16,7 @@ function verify(token) {
     if (typeof token !== "string" || !token.includes("."))
         return null;
     const [payload, mac] = token.split(".");
-    let secret;
-    try {
-        secret = getSecret();
-    }
-    catch {
-        return null;
-    }
-    const expected = crypto.createHmac("sha256", secret).update(payload).digest("base64url");
+    const expected = crypto.createHmac("sha256", getSecret()).update(payload).digest("base64url");
     const a = Buffer.from(mac);
     const b = Buffer.from(expected);
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b))
@@ -142,6 +131,25 @@ function allowedTarget(raw) {
         return null;
     return url;
 }
+/**
+ * YouTubes Skript läuft in einer eigenen JavaScript-Maschine aus WebAssembly. Sie kennt weder Dateien noch Netz noch Node;
+ * `node:vm` wäre keine Grenze. Zurück kommt nur Text.
+ */
+let sandbox = null;
+async function runSandboxed(code) {
+    sandbox ??= Promise.all([import("quickjs-emscripten-core"), import("@jitl/quickjs-singlefile-cjs-release-sync")])
+        .then(async ([core, variant]) => ({ core, engine: await core.newQuickJSWASMModuleFromVariant(variant.default?.default ?? variant.default ?? variant) }))
+        .catch((error) => {
+            sandbox = null;
+            throw error;
+        });
+    const { core, engine } = await sandbox;
+    const answer = engine.evalCode(`JSON.stringify((function(){${code}\n})())`, {
+        shouldInterrupt: core.shouldInterruptAfterDeadline(Date.now() + 1e4),
+        memoryLimitBytes: 256 * 1024 * 1024
+    });
+    return typeof answer === "string" ? JSON.parse(answer) : null;
+}
 let innertube = null;
 async function youtube() {
     if (innertube)
@@ -149,9 +157,7 @@ async function youtube() {
     const { Innertube, Platform } = await import("youtubei.js");
     Platform.load({
         ...Platform.shim,
-        eval: (data) => new vm.Script(`(function(){${data.output}})()`).runInNewContext(Object.create(null), {
-            timeout: 1e4
-        })
+        eval: (data) => runSandboxed(data.output)
     });
     try {
         innertube = await Innertube.create({ retrieve_player: true, client_type: "MWEB" });
@@ -366,4 +372,4 @@ async function resolveViaProvider(target, signal) {
         streams
     };
 }
-export { allowedTarget, getSecret, hasProvider, isPrivateHost, isPrivateIp, resolveViaProvider, resolveYoutube, sign, verify, youtubeId, youtubeStreamUrl };
+export { allowedTarget, getSecret, hasProvider, isPrivateHost, isPrivateIp, resolveViaProvider, resolveYoutube, runSandboxed, sign, verify, youtubeId, youtubeStreamUrl };

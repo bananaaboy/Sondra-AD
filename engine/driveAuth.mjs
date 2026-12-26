@@ -1,9 +1,10 @@
 import crypto from 'node:crypto'
-import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { cleanPatch } from './store.mjs'
+import { windowsWrap, writeAtomic } from './vault.mjs'
 import { mergeAppState, mergeShared, readSharedMerkliste } from '../shared/merklisteMerge.mjs'
 
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file'
@@ -18,49 +19,6 @@ const SIGN_IN_TIMEOUT = 10 * 60_000
 
 function base64url(buffer) {
   return Buffer.from(buffer).toString('base64url')
-}
-
-function createLocalVault(dataDir, externalVault) {
-  if (externalVault && typeof externalVault.canEncrypt === 'function' && externalVault.canEncrypt()) {
-    return externalVault
-  }
-  const secretFile = path.join(dataDir, '.vault-key')
-  const getKey = () => {
-    try {
-      if (fs.existsSync(secretFile)) {
-        const raw = fs.readFileSync(secretFile)
-        if (raw.length === 32) return raw
-      }
-    } catch {}
-    const generated = crypto.randomBytes(32)
-    fs.mkdirSync(dataDir, { recursive: true })
-    fs.writeFileSync(secretFile, generated, { mode: 0o600 })
-    return generated
-  }
-  return {
-    canEncrypt: () => true,
-    encrypt: (plainText) => {
-      const key = getKey()
-      const iv = crypto.randomBytes(12)
-      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
-      const enc = Buffer.concat([cipher.update(String(plainText), 'utf8'), cipher.final()])
-      const tag = cipher.getAuthTag()
-      return Buffer.concat([Buffer.from('sad1'), iv, tag, enc])
-    },
-    decrypt: (buf) => {
-      const data = Buffer.from(buf)
-      if (data.subarray(0, 4).toString('utf8') !== 'sad1') {
-        throw new Error('Unbekanntes Schlüsselformat')
-      }
-      const key = getKey()
-      const iv = data.subarray(4, 16)
-      const tag = data.subarray(16, 32)
-      const enc = data.subarray(32)
-      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv)
-      decipher.setAuthTag(tag)
-      return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8')
-    },
-  }
 }
 
 export function candidateSondraDirs(customDir = '') {
@@ -83,49 +41,15 @@ export function candidateSondraDirs(customDir = '') {
   return [...new Set(dirs)]
 }
 
-function tryDecryptWindowsDpapiSondraToken(sondraDir) {
-  const keyFile = path.join(sondraDir, 'google-drive-schluessel.bin')
-  const localStateFile = path.join(sondraDir, 'Local State')
-  if (!fs.existsSync(keyFile)) return null
-  const rawBlob = fs.readFileSync(keyFile)
-
-  if (rawBlob.subarray(0, 4).toString('utf8') === 'plain:') {
-    return rawBlob.subarray(6).toString('utf8')
-  }
-
-  if (process.platform !== 'win32' || !fs.existsSync(localStateFile)) return null
+/** Die Google-Anmeldung der Sondra-App auf diesem PC. Windows öffnet sie nur im selben Konto. */
+function readSondraToken(sondraDir) {
   try {
-    const localState = JSON.parse(fs.readFileSync(localStateFile, 'utf8'))
-    const encKeyB64 = localState?.os_crypt?.encrypted_key
-    if (!encKeyB64) return null
-    const encKeyBytes = Buffer.from(encKeyB64, 'base64')
-    if (encKeyBytes.subarray(0, 5).toString('ascii') !== 'DPAPI') return null
-    const dpapiPayloadB64 = encKeyBytes.subarray(5).toString('base64')
-    const psCmd =
-      'Add-Type -AssemblyName System.Security; ' +
-      `$b = [Convert]::FromBase64String('${dpapiPayloadB64}'); ` +
-      '$u = [System.Security.Cryptography.ProtectedData]::Unprotect($b, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser); ' +
-      '[Convert]::ToBase64String($u)'
-    const out = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
-      encoding: 'utf8',
-      timeout: 6000,
-      windowsHide: true,
-    })
-    if (out.status !== 0 || !out.stdout?.trim()) return null
-    const masterKey = Buffer.from(out.stdout.trim(), 'base64')
-    if (masterKey.length !== 32) return null
-
-    const prefix = rawBlob.subarray(0, 3).toString('ascii')
-    if (prefix === 'v10' || prefix === 'v11') {
-      const iv = rawBlob.subarray(3, 15)
-      const tag = rawBlob.subarray(rawBlob.length - 16)
-      const ciphertext = rawBlob.subarray(15, rawBlob.length - 16)
-      const decipher = crypto.createDecipheriv('aes-256-gcm', masterKey, iv)
-      decipher.setAuthTag(tag)
-      return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8')
-    }
-  } catch {}
-  return null
+    const blob = fs.readFileSync(path.join(sondraDir, 'google-drive-schluessel.bin'))
+    if (blob.subarray(0, 6).toString('utf8') === 'plain:') return blob.subarray(6).toString('utf8')
+    return windowsWrap(sondraDir)?.decrypt(blob) ?? null
+  } catch {
+    return null
+  }
 }
 
 /** Die Datenbank der Sondra-App. Sie heißt `Sondra.sqlite`; der alte Name kommt aus früheren Fassungen und Exporten. */
@@ -172,39 +96,42 @@ export function detectLocalSondra(customDir = '') {
 }
 
 function answerHtml(ok, message) {
-  return `<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sondra AD · Google Drive</title><style>body{font:16px/1.55 system-ui,sans-serif;margin:0;box-sizing:border-box;border-top:3px solid #b45309;min-height:100vh;display:grid;place-items:center;background:#f8faf8;color:#0b4a22}p{max-width:34em;margin:24px}@media(prefers-color-scheme:dark){body{background:#0a110d;color:#a6ecb9;border-color:#f0b35e}}</style><p>${message || (ok ? 'Sondra AD ist mit Google Drive verbunden. Sie können dieses Fenster schließen.' : 'Die Anmeldung bei Google hat nicht geklappt.')}</p></html>`
+  const text = String(message ?? '').replace(/[&<>"']/g, (sign) => `&#${sign.charCodeAt(0)};`)
+  return `<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sondra AD · Google Drive</title><style>body{font:16px/1.55 system-ui,sans-serif;margin:0;box-sizing:border-box;border-top:3px solid #b45309;min-height:100vh;display:grid;place-items:center;background:#f8faf8;color:#0b4a22}p{max-width:34em;margin:24px}@media(prefers-color-scheme:dark){body{background:#0a110d;color:#a6ecb9;border-color:#f0b35e}}</style><p>${text || (ok ? 'Sondra AD ist mit Google Drive verbunden. Sie können dieses Fenster schließen.' : 'Die Anmeldung bei Google hat nicht geklappt.')}</p></html>`
 }
+
+/** So lang muss ein Kopplungscode sein. Wer das Paket hat, darf ihn nicht durchprobieren können. */
+export const PAIRING_MIN = 12
+const PAIRING_2 = 'SONDRA-AD-PAIR-2.'
+/** Pakete aus 1.1.4 und älter. Sie lassen sich noch einspielen, aber nicht mehr erstellen. */
+const PAIRING_1 = 'SONDRA-AD-PAIR-1.'
+/** scrypt braucht je Versuch 64 MB Speicher: Durchprobieren wird teuer. */
+const SCRYPT = { N: 2 ** 16, r: 8, p: 1, maxmem: 128 * 1024 * 1024 }
+
+const pairingKey = (secret, salt, version) =>
+  version === 2 ? crypto.scryptSync(secret, salt, 32, SCRYPT) : crypto.pbkdf2Sync(secret, salt, 120_000, 32, 'sha256')
 
 export function encryptPairingBundle(payloadObj, passphrase) {
   const secret = String(passphrase || '').trim()
-  if (secret.length < 4) throw new Error('Bitte einen Kopplungscode mit mindestens 4 Zeichen angeben.')
+  if (secret.length < PAIRING_MIN) throw new Error(`Bitte einen Kopplungscode mit mindestens ${PAIRING_MIN} Zeichen angeben.`)
   const salt = crypto.randomBytes(16)
   const iv = crypto.randomBytes(12)
-  const key = crypto.pbkdf2Sync(secret, salt, 120_000, 32, 'sha256')
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
+  const cipher = crypto.createCipheriv('aes-256-gcm', pairingKey(secret, salt, 2), iv)
   const enc = Buffer.concat([cipher.update(JSON.stringify(payloadObj), 'utf8'), cipher.final()])
-  const tag = cipher.getAuthTag()
-  return `SONDRA-AD-PAIR-1.${Buffer.concat([salt, iv, tag, enc]).toString('base64url')}`
+  return PAIRING_2 + Buffer.concat([salt, iv, cipher.getAuthTag(), enc]).toString('base64url')
 }
 
 export function decryptPairingBundle(bundleStr, passphrase) {
   const trimmed = String(bundleStr || '').trim()
-  if (!trimmed.startsWith('SONDRA-AD-PAIR-1.')) {
-    throw new Error('Ungültiges Kopplungspaket.')
-  }
+  const version = trimmed.startsWith(PAIRING_2) ? 2 : trimmed.startsWith(PAIRING_1) ? 1 : 0
+  if (!version) throw new Error('Ungültiges Kopplungspaket.')
   const secret = String(passphrase || '').trim()
-  const raw = Buffer.from(trimmed.slice('SONDRA-AD-PAIR-1.'.length), 'base64url')
+  const raw = Buffer.from(trimmed.slice(PAIRING_2.length), 'base64url')
   if (raw.length < 45) throw new Error('Kopplungspaket ist unvollständig.')
-  const salt = raw.subarray(0, 16)
-  const iv = raw.subarray(16, 28)
-  const tag = raw.subarray(28, 44)
-  const enc = raw.subarray(44)
-  const key = crypto.pbkdf2Sync(secret, salt, 120_000, 32, 'sha256')
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv)
-  decipher.setAuthTag(tag)
+  const decipher = crypto.createDecipheriv('aes-256-gcm', pairingKey(secret, raw.subarray(0, 16), version), raw.subarray(16, 28), { authTagLength: 16 })
+  decipher.setAuthTag(raw.subarray(28, 44))
   try {
-    const json = Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8')
-    return JSON.parse(json)
+    return JSON.parse(Buffer.concat([decipher.update(raw.subarray(44)), decipher.final()]).toString('utf8'))
   } catch {
     throw new Error('Falscher Kopplungscode oder beschädigtes Paket.')
   }
@@ -213,7 +140,6 @@ export function decryptPairingBundle(bundleStr, passphrase) {
 export function createDriveAuth({
   dataDir,
   store,
-  vault: externalVault,
   openExternal = null,
   onConnected = null,
   builtClientId = '',
@@ -221,7 +147,6 @@ export function createDriveAuth({
   endpoints = GOOGLE_ENDPOINTS,
   fetchImpl = fetch,
 }) {
-  const vault = createLocalVault(dataDir, externalVault)
   const tokenFile = path.join(dataDir, 'google-drive-auth.bin')
 
   let authData = null
@@ -230,23 +155,22 @@ export function createDriveAuth({
   const loadSaved = () => {
     try {
       if (fs.existsSync(tokenFile)) {
-        const plain = vault.decrypt(fs.readFileSync(tokenFile))
-        authData = JSON.parse(plain)
+        authData = JSON.parse(store.openAuth(fs.readFileSync(tokenFile)))
       }
     } catch {
       authData = null
     }
   }
-  loadSaved()
 
   const persistAuth = () => {
     if (!authData) {
       fs.rmSync(tokenFile, { force: true })
       return
     }
-    fs.mkdirSync(dataDir, { recursive: true })
-    fs.writeFileSync(tokenFile, vault.encrypt(JSON.stringify(authData)), { mode: 0o600 })
+    writeAtomic(tokenFile, store.sealer.seal('google-drive-auth.bin', JSON.stringify(authData)))
   }
+  loadSaved()
+  if (authData) persistAuth()
 
   const resolveCredentials = () => {
     const cfg = store.getConfig()
@@ -587,7 +511,7 @@ export function createDriveAuth({
     }
 
     if (detected.hasDriveKey) {
-      const decryptedRefresh = tryDecryptWindowsDpapiSondraToken(detected.dataDir)
+      const decryptedRefresh = readSondraToken(detected.dataDir)
       if (decryptedRefresh) {
         const creds = resolveCredentials()
         authData = {
@@ -673,10 +597,7 @@ export function createDriveAuth({
         googleClientId: cfg.googleClientId,
         googleClientSecret: cfg.googleClientSecret,
       },
-      cookiesTxt:
-        cfg.cookiesFile && fs.existsSync(cfg.cookiesFile)
-          ? fs.readFileSync(cfg.cookiesFile, 'utf8').slice(0, 200_000)
-          : '',
+      cookiesTxt: store.getCookies().slice(0, 200_000),
     }
     return encryptPairingBundle(payload, passphrase)
   }
@@ -684,13 +605,9 @@ export function createDriveAuth({
   async function importPairing(bundleStr, passphrase) {
     const payload = decryptPairingBundle(bundleStr, passphrase)
     if (payload.config && typeof payload.config === 'object') {
-      store.saveConfig(payload.config)
+      store.saveConfig(cleanPatch(payload.config))
     }
-    if (payload.cookiesTxt) {
-      const cookiesTarget = path.join(dataDir, 'cookies.txt')
-      fs.writeFileSync(cookiesTarget, String(payload.cookiesTxt), { mode: 0o600 })
-      store.saveConfig({ cookiesFile: cookiesTarget })
-    }
+    if (payload.cookiesTxt) store.setCookies(String(payload.cookiesTxt))
     if (payload.auth && (payload.auth.refreshToken || payload.auth.accessToken)) {
       authData = {
         ...payload.auth,
