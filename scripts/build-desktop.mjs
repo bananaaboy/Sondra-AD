@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { build } from 'esbuild'
 import { makeLogo } from './logo-ico.mjs'
@@ -23,6 +24,18 @@ if (!fs.existsSync('dist/index.html')) {
 if (!fs.existsSync(path.join(DESKTOP, 'node_modules/electron-builder'))) {
   console.error('Electron fehlt. Zuerst `npm ci --prefix desktop` ausführen.')
   process.exit(1)
+}
+
+/**
+ * Das NSIS-Paket für Arm startet `makensis` über eine `.cmd`-Datei. Seit cross-spawn 7.1 kommen Anführungszeichen dort
+ * verdoppelt an, und das versteht `makensis` nicht. Der Ordner darunter hat das Programm selbst; damit fällt der Umweg weg.
+ */
+async function nsisForArm() {
+  const { getMakeNsisPath } = createRequire(import.meta.url)(path.join(DESKTOP, 'node_modules/app-builder-lib/out/toolsets/windows.js'))
+  const bundle = path.dirname((await getMakeNsisPath('1.2.1')).path)
+  const dir = path.join(bundle, 'windows')
+  fs.copyFileSync(path.join(bundle, 'elevate.exe'), path.join(dir, 'elevate.exe'))
+  return dir
 }
 
 fs.rmSync(STAGE, { recursive: true, force: true })
@@ -167,7 +180,7 @@ if (forStore) {
         ...(arm ? ['-c.win.artifactName=Sondra-AD-Setup-arm64-${version}.${ext}', '-c.toolsets.nsis=1.2.1'] : []),
       ]
 
-  const env = arm ? { ...process.env, ELECTRON_BUILDER_7Z_FILTER: 'BCJ' } : process.env
+  const env = arm ? { ...process.env, ELECTRON_BUILDER_7Z_FILTER: 'BCJ', ...(onlyDir ? {} : { ELECTRON_BUILDER_NSIS_DIR: await nsisForArm() }) } : process.env
   execFileSync(process.execPath, [builder, ...args, '--publish', 'never'], {
     cwd: DESKTOP,
     stdio: 'inherit',
