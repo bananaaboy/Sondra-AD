@@ -409,7 +409,7 @@ jobs:
           $changes = ($entry.items | ForEach-Object { "- $_" }) -join "`n"
 
           $notes = @"
-          Sondra AD $version — Automatischer Hintergrund-Downloader für die Sondra-Merkliste (Windows & Server).
+          Sondra AD $version — Automatischer Hintergrund-Downloader für Ihre Serien aus Sondra (Windows & Server).
 
           **Neu in $version**
 

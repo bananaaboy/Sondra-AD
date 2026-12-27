@@ -4,7 +4,7 @@
   "version": "1.1.6",
   "license": "MIT",
   "type": "module",
-  "description": "Sondra AD — Automatischer Hintergrund-Downloader für die Sondra-Merkliste.",
+  "description": "Sondra AD — Automatischer Hintergrund-Downloader für Ihre Serien aus Sondra.",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b --noEmit && vite build",
