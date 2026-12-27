@@ -23,7 +23,7 @@ export const PANELS: PanelMeta[] = [
   },
   {
     id: 'merkliste',
-    label: 'Merkliste',
+    label: 'Serien',
     summary: 'Serien überwachen, Stand abgleichen und Einzelregeln festlegen',
     shapes: ['clover', 'cookie9', 'squircle'],
     glyph: <path d="M7 4.5h10a1 1 0 0 1 1 1V20l-6-3.6L6 20V5.5a1 1 0 0 1 1-1z" />,

@@ -36,7 +36,7 @@ export async function sharedRound(doc, io) {
     const mergedKey = JSON.stringify(merged)
     const received = remote !== null && mergedKey !== canonical(doc, local)
     if (received) doc.apply(merged)
-    const write = remote === null ? !doc.empty(merged) : mergedKey !== canonical(doc, remote)
+    const write = remote === null ? !doc.empty(merged) : mergedKey !== canonical(doc, remote) || ((await io.liesWrong?.(found.by)) ?? false)
     if (!write) return { received, wrote: false }
     // Hat ein anderes Gerät die Datei inzwischen geändert, beginnt die Runde von vorn.
     if (await io.write(doc.path, doc.file, mergedKey, found)) return { received, wrote: true }
@@ -129,7 +129,7 @@ export function createSharedFiles({ store, driveAuth, driveService, calendarStor
       allowed: () => store.getConfig().countInWrapped !== false && store.getDownloadActs().length > 0,
     },
   }
-  const io = { read: driveService.readSharedFile, write: driveService.writeSharedFile }
+  const io = { read: driveService.readSharedFile, write: driveService.writeSharedFile, liesWrong: driveService.accountLock?.liesWrong }
   const problems = {}
   const wanted = new Set()
   const timers = {}
@@ -147,7 +147,7 @@ export function createSharedFiles({ store, driveAuth, driveService, calendarStor
       } catch (err) {
         const text = String(err?.message ?? err)
         // Dieselbe Störung nur einmal melden, nicht alle fünf Minuten.
-        if (problems[id] !== text && err?.code !== 'offline') {
+        if (problems[id] !== text && err?.code !== 'offline' && err?.code !== 'sealed') {
           store.addLog({ category: 'sync', level: 'warn', title: `${title} nicht abgeglichen`, message: text })
         }
         problems[id] = text

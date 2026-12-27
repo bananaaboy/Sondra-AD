@@ -34,6 +34,8 @@ export const SEALED_FILES = [
   'device-identity.json',
   'drive-media-checks.json',
   'sprachen.json',
+  'konto-sperre.json',
+  'meldungen.json',
 ]
 /** Diese gehören zu den Zugangsdaten und werden mit `sealer` verschlossen. */
 const SECRET_FILES = ['cookies.txt', 'google-drive-auth.bin']

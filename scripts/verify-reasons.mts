@@ -354,7 +354,7 @@ export async function verifyReasons(workDir: string) {
     assert.deepEqual([blind.checkedSeries, blind.totalQueued, blind.unread.map((miss: any) => [miss.id, miss.reason])], [0, 0, [['orion', 'unreachable']]])
     assert.deepEqual([blind.merkMeta.lastCheckAt, blind.merkMeta.unread.orion.reason], [5, 'unreachable'])
     assert.ok(blind.merkMeta.nextCheckAt < Date.now() + 6 * MINUTE)
-    assert.deepEqual([logged('Merkliste geprüft'), logged('Prüfung nicht möglich')], [0, 1])
+    assert.deepEqual([logged('Serien geprüft'), logged('Prüfung nicht möglich')], [0, 1])
 
     // Von selbst fragt eine Runde nicht jede Serie einer stummen Seite, und ins Protokoll kommt nichts Neues.
     const list = store.getMerkItems()

@@ -428,7 +428,7 @@ export function WebsiteView({
                 title="Sondra AD für Windows"
                 line={
                   <>
-                    Der Helfer zu Sondra: läuft im Hintergrund, erkennt neue Folgen Ihrer Merkliste und lädt sie von selbst.
+                    Der Helfer zu Sondra: läuft im Hintergrund, erkennt neue Folgen Ihrer Serien und lädt sie von selbst.
                     Als App im System-Tray mit Windows-Autostart, für den Microsoft Store und direkt als{' '}
                     <span className="value text-ink">.exe</span>.
                   </>
@@ -448,7 +448,7 @@ export function WebsiteView({
                   action="Setup herunterladen"
                 >
                   Installiert Sondra AD mit Startmenü-Eintrag, startet auf Wunsch automatisch minimiert mit Windows und
-                  überwacht Ihre Sondra-Merkliste rund um die Uhr im Hintergrund.
+                  überwacht Ihre Serien aus Sondra rund um die Uhr im Hintergrund.
                 </MainWay>
 
                 {MICROSOFT_STORE ? (
@@ -561,8 +561,8 @@ export function WebsiteView({
                   <Card tone="mint" className="p-[20px]">
                     <p className="text-body font-semibold text-ink">Nahtlose Sondra-Verbindung</p>
                     <p className="mt-[6px] text-small text-prose">
-                      Übernimmt Anmeldung, Cookies und Merkliste auf Wunsch mit einem Klick aus Ihrer installierten
-                      Sondra-App und legt Episoden fertig sortiert unter{' '}
+                      Übernimmt Anmeldung und Cookies auf Wunsch mit einem Klick aus Ihrer installierten Sondra-App, hält
+                      Ihre Serien laufend gleich und legt Episoden fertig sortiert unter{' '}
                       <span className="value">Sondra/Serien/&lt;Titel&gt;/Staffel &lt;n&gt;</span> in Google Drive ab.
                     </p>
                   </Card>
@@ -570,7 +570,7 @@ export function WebsiteView({
                   <Card tone="mint" className="p-[20px]">
                     <p className="text-body font-semibold text-ink">Neue Folgen & Hoster-Fallback</p>
                     <p className="mt-[6px] text-small text-prose">
-                      Prüft Ihre Merkliste im eingestellten Takt und mit einem Release-Kalender genau zur
+                      Prüft Ihre Serien im eingestellten Takt und mit einem Release-Kalender genau zur
                       Erscheinungszeit, wartet auf Wunsch auf Ihre Sprache und wechselt bei Fehlern automatisch den
                       Hoster.
                     </p>
@@ -615,7 +615,7 @@ export function WebsiteView({
               <div className="flex flex-col gap-[18px] border-t border-line pt-[20px]">
                 <h3 className="display-sm">2. Lokale Datenhaltung in der App</h3>
                 <p className="text-body text-prose">
-                  In der Windows-App und im lokalen Server-Dienst werden Einstellungen, die synchronisierte SQLite-Merkliste,
+                  In der Windows-App und im lokalen Server-Dienst werden Einstellungen, die abgeglichenen Serien (SQLite),
                   die Download-Warteschlange sowie das Ereignisprotokoll (<span className="value">logs.jsonl</span>)
                   ausschließlich lokal auf Ihrem Rechner gespeichert (unter <span className="value">%APPDATA%\Sondra AD</span>{' '}
                   bzw. bei der portablen Fassung im Ordner <span className="value">Sondra-AD-Daten</span>).
@@ -633,8 +633,9 @@ export function WebsiteView({
                   Berechtigungsumfang <span className="value">https://www.googleapis.com/auth/drive.file</span> an.
                   Damit kann die Anwendung nur Dateien und Ordner sehen und verwalten, die von Sondra oder Sondra AD
                   selbst im Ordner <span className="value">Sondra</span> Ihres Google Drive angelegt wurden. Gelesen und
-                  geschrieben werden davon Merkliste, Kalender, Serien, Archiv, der Geräte-Eintrag und, solange Sie es nicht
-                  abschalten, die eigenen Downloads für den Jahresrückblick von Sondra. Auf Ihre übrigen privaten Dateien in Google Drive hat Sondra AD
+                  geschrieben werden davon die Liste Ihrer Serien, Kalender, geladene Folgen, Archiv, der Geräte-Eintrag und, solange Sie es nicht
+                  abschalten, die eigenen Downloads für den Jahresrückblick von Sondra. Gilt in Sondra eine Sperre für alle Geräte, liegen diese Listen dort verschlüsselt;
+                  Sondra AD behält dafür nur ihren Schlüssel, verschlüsselt auf Ihrem Rechner. Auf Ihre übrigen privaten Dateien in Google Drive hat Sondra AD
                   keinen Zugriff. Die Übertragung erfolgt direkt zwischen Ihrem Gerät und den Servern von Google.
                 </p>
               </div>
@@ -751,9 +752,9 @@ SOFTWARE.`}</pre>
                   </li>
                   <li>
                     Ist <strong className="font-semibold text-ink">Sondra</strong> auf demselben Windows-Rechner bereits
-                    eingerichtet, klicken Sie unter <em>Einstellungen → Verbindung → Aus Sondra übernehmen</em>: Google-Drive-Anmeldung,
-                    Merkliste und Cookie-Einstellungen werden sofort übernommen. Haben Sie in Sondra eine PIN gesetzt, ist die
-                    Merkliste verschlüsselt und kommt stattdessen über Google Drive.
+                    eingerichtet, klicken Sie unter <em>Einstellungen → Verbindung → Aus Sondra übernehmen</em>: Google-Drive-Anmeldung
+                    und Cookie-Einstellungen werden sofort übernommen, Ihre Serien kommen über Google Drive. Gilt in Sondra eine
+                    Sperre für alle Geräte, geben Sie sie in Sondra AD einmal ein.
                   </li>
                   <li>
                     Alternativ melden Sie sich direkt per Knopfdruck bei Google Drive an. Sondra AD liest danach

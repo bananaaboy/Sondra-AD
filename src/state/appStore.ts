@@ -710,7 +710,7 @@ export function connectLiveEvents(): () => void {
     es.addEventListener('change', (ev) => {
       try {
         const chg = JSON.parse((ev as MessageEvent).data) as { type?: string; id?: string; meta?: MerkMeta }
-        if (chg.type === 'merkliste' || chg.type === 'drive-auth' || chg.type === 'episodes' || chg.type === 'config') {
+        if (chg.type === 'merkliste' || chg.type === 'drive-auth' || chg.type === 'account-lock' || chg.type === 'episodes' || chg.type === 'config') {
           void useAppStore.getState().bootstrap()
         } else if (chg.type === 'calendar') {
           void useAppStore.getState().refreshCalendar()

@@ -298,7 +298,7 @@ export function StorageArchivePanel() {
           />
           <Toggle
             label="Bereits als „Gesehen“ markierte Episoden löschen (älteste zuerst)"
-            hint="Nutzt den Schau-Fortschritt aus Ihrer Sondra-Merkliste."
+            hint="Nutzt den Schau-Fortschritt aus Sondra."
             checked={config.deleteWatchedFirst}
             onChange={(val) => void updateConfig({ deleteWatchedFirst: val })}
           />

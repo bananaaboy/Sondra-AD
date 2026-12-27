@@ -27,7 +27,7 @@ export interface QuickGroup<T extends QuickEntry> {
 
 const LABELS: Record<QuickCategory, string> = {
   aktion: 'Aktionen',
-  serie: 'Merkliste',
+  serie: 'Serien',
   download: 'Warteschlange',
   kalender: 'Kalender',
   bereich: 'Bereiche',

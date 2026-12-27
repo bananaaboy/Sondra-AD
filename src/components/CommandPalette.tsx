@@ -153,7 +153,7 @@ function PaletteBody({
     add('aktion', {
       id: 'pruefen',
       title: 'Jetzt prüfen',
-      subtitle: 'Die ganze Merkliste auf neue Folgen durchsehen',
+      subtitle: 'Alle Serien auf neue Folgen durchsehen',
       words: 'suchen aktualisieren neu starten',
       glyph: GLYPH.pruefen,
       quick: true,
@@ -163,7 +163,7 @@ function PaletteBody({
       add('aktion', {
         id: 'abgleich',
         title: 'Mit Drive abgleichen',
-        subtitle: 'Merkliste und Kalender sofort mit Sondra austauschen',
+        subtitle: 'Serien und Kalender sofort mit Sondra austauschen',
         words: 'sync synchronisieren google',
         glyph: GLYPH.abgleich,
         quick: true,
@@ -182,7 +182,7 @@ function PaletteBody({
     add('aktion', {
       id: 'serie-neu',
       title: 'Serie hinzufügen',
-      subtitle: 'Eine Adresse auf die Merkliste setzen',
+      subtitle: 'Eine Adresse zu Ihren Serien nehmen',
       words: 'neu eintragen anlegen',
       glyph: GLYPH.plus,
       quick: true,
@@ -299,7 +299,7 @@ function PaletteBody({
     const known = entries.filter((entry) => entry.category === 'serie' && url.startsWith(entry.words ?? '\0'))
     return [
       { category: 'aktion' as const, label: 'Aktionen', items: [load] },
-      ...(known.length ? [{ category: 'serie' as const, label: 'Merkliste', items: known.slice(0, 5) }] : []),
+      ...(known.length ? [{ category: 'serie' as const, label: 'Serien', items: known.slice(0, 5) }] : []),
     ]
   }, [query, url, entries])
   const flat = groups.flatMap((group) => group.items)

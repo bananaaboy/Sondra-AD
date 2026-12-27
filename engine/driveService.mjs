@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
+import { createAccountLock, LOCK_FILE, LOCK_PATH } from './accountLock.mjs'
 import { inParents, walkDrive } from './driveWalk.mjs'
 import { isNonMediaKind, sniffMediaBuffer } from './mediaCheck.mjs'
 import {
@@ -21,6 +22,7 @@ import {
   hintProperties,
   mergeAppState,
   mergeShared,
+  normalizeMerkItem,
   readSharedMerkliste,
   seasonFolderName,
   seasonNumberFromFolderName,
@@ -38,6 +40,28 @@ const SIMPLE_LIMIT = 5 * 1024 * 1024
 const CHUNK_SIZE = 8 * 1024 * 1024
 const MERKLISTE_SQLITE = 'Sondra-Merkliste.sqlite'
 const MERKLISTE_LEGACY = 'Sondra-Merkliste.json'
+/** So lange darf eine Antwort dauern: eine Auskunft, eine kleine Datei, ein Stück eines großen Uploads. */
+const ANSWER_LIMIT = 45_000
+const FILE_LIMIT = 3 * 60_000
+const CHUNK_LIMIT = 10 * 60_000
+
+/** Bricht ab, wenn der Auftrag abbricht oder die Zeit um ist. */
+const within = (ms, signal) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms))
+
+/** Was an einer Serie bestimmt, welche Folgen dran sind. Ändert es sich, lohnt eine Prüfung; ein neues Titelbild nicht. */
+const watchKey = (item) =>
+  JSON.stringify([
+    item.url,
+    item.status,
+    item.language,
+    item.mode,
+    item.season,
+    item.episode,
+    item.archive ?? null,
+    [item.airing?.from, item.airing?.until, item.airing?.returnDate],
+    (item.seasons ?? []).map((season) => [season.number, season.episodes, season.watched]),
+    [item.onlineAvailable?.maxSeason, item.onlineAvailable?.maxEpisode],
+  ])
 
 function quote(value) {
   return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
@@ -147,7 +171,15 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
     return deviceKeys
   }
 
-  async function callDrive(url, init = {}) {
+  function offline(err) {
+    const slow = err?.name === 'TimeoutError' || err?.name === 'AbortError'
+    const error = new Error(`Google Drive nicht erreichbar: ${slow ? 'keine Antwort' : (err?.message ?? err)}`)
+    error.code = 'offline'
+    return error
+  }
+
+  /** `limit`: So viele Millisekunden darf ein Versuch dauern, 0 heißt ohne Grenze. `tries`: So oft versucht es das. */
+  async function callDrive(url, { limit = ANSWER_LIMIT, tries = 4, ...init } = {}) {
     let forceRefresh = false
     for (let attempt = 0; ; attempt += 1) {
       const token = await driveAuth.getAccessToken(forceRefresh)
@@ -155,6 +187,7 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
       try {
         res = await fetchImpl(url, {
           ...init,
+          signal: limit ? within(limit, init.signal) : init.signal,
           headers: {
             ...(init.headers || {}),
             Authorization: `Bearer ${token}`,
@@ -162,13 +195,11 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
         })
       } catch (err) {
         if (init.signal?.aborted) throw err
-        if (attempt < 3) {
+        if (attempt < tries - 1) {
           await new Promise((r) => setTimeout(r, backoff(attempt)))
           continue
         }
-        const netErr = new Error(`Google Drive nicht erreichbar: ${err?.message ?? err}`)
-        netErr.code = 'offline'
-        throw netErr
+        throw offline(err)
       }
       if (res.ok || res.status === 308) return res
       if (res.status === 401 && !forceRefresh) {
@@ -176,7 +207,7 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
         continue
       }
       const errText = await res.text().catch(() => '')
-      if (isRetryable(res.status, errText) && attempt < 4) {
+      if (isRetryable(res.status, errText) && attempt < tries) {
         await new Promise((r) => setTimeout(r, backoff(attempt)))
         continue
       }
@@ -195,7 +226,12 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
 
   async function callJson(url, init) {
     const res = await callDrive(url, init)
-    return res.json()
+    try {
+      return await res.json()
+    } catch (err) {
+      if (init?.signal?.aborted || err?.name === 'SyntaxError') throw err
+      throw offline(err)
+    }
   }
 
   // Ordner-Operationen laufen nacheinander, damit zwei gleichzeitig fertige Downloads
@@ -635,6 +671,7 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
           headers: { 'Content-Type': mime },
           body: bodyBuf,
           signal,
+          limit: FILE_LIMIT,
         },
       )
       return asFile(updated)
@@ -656,6 +693,7 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
       headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
       body: multipart,
       signal,
+      limit: FILE_LIMIT,
     })
     return asFile(created)
   }
@@ -733,7 +771,7 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
               'Content-Range': `bytes ${offset}-${end - 1}/${totalSize}`,
             },
             body: slice,
-            signal,
+            signal: within(CHUNK_LIMIT, signal),
           })
         } catch (err) {
           if (signal?.aborted) throw err
@@ -761,7 +799,7 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
         const statusCheck = await fetchImpl(sessionUrl, {
           method: 'PUT',
           headers: { 'Content-Length': '0', 'Content-Range': `bytes */${totalSize}` },
-          signal,
+          signal: within(ANSWER_LIMIT, signal),
         }).catch(() => null)
         if (statusCheck && (statusCheck.status === 200 || statusCheck.status === 201)) {
           onProgress?.(totalSize, totalSize)
@@ -779,14 +817,14 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
   }
 
   async function readFileBytes(fileId) {
-    const res = await callDrive(`${apiBase()}/files/${encodeURIComponent(fileId)}?alt=media`)
+    const res = await callDrive(`${apiBase()}/files/${encodeURIComponent(fileId)}?alt=media`, { limit: FILE_LIMIT })
     return new Uint8Array(await res.arrayBuffer())
   }
 
   /** Holt eine Datei ganz oder gar nicht: Wer sie auslagert, löscht sie danach in Drive endgültig. */
   async function downloadFileToLocal({ id, size }, destPath) {
     fs.mkdirSync(path.dirname(destPath), { recursive: true })
-    const res = await callDrive(`${apiBase()}/files/${encodeURIComponent(id)}?alt=media`)
+    const res = await callDrive(`${apiBase()}/files/${encodeURIComponent(id)}?alt=media`, { limit: 0 })
     if (!res.body) throw new Error('Leere Antwort von Google Drive.')
     const tmp = `${destPath}.part`
     try {
@@ -914,10 +952,8 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
     return { rootId, files, dirs }
   }
 
-  const sharedTexts = new Map()
-
-  /** Liest eine der kleinen gemeinsamen Dateien; null, wenn es sie noch nicht gibt. */
-  async function readSharedFile(segments, fileName) {
+  /** Sucht eine kleine gemeinsame Datei, ohne einen Ordner dafür anzulegen; null, wenn es sie nicht gibt. */
+  async function findShared(segments, fileName) {
     let folderId = await ensureFolderPath([])
     for (const name of segments) {
       const [folder] = await findSubfolders(folderId, [name])
@@ -925,20 +961,40 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
       folderId = folder.id
     }
     const file = await findFileInFolder(folderId, fileName)
+    return file && { ...file, folderId }
+  }
+
+  const accountLock = createAccountLock({
+    store,
+    readRecord: async () => {
+      const file = await findShared(LOCK_PATH, LOCK_FILE)
+      return file && new TextDecoder().decode(await readFileBytes(file.id))
+    },
+  })
+
+  const sharedTexts = new Map()
+
+  /** Liest eine der kleinen gemeinsamen Dateien; null, wenn es sie noch nicht gibt. */
+  async function readSharedFile(segments, fileName) {
+    const file = await findShared(segments, fileName)
     if (!file) return null
     // Unverändert seit dem letzten Lesen: Die Prüfsumme sagt es, ohne dass die Datei noch einmal geladen wird.
-    const had = sharedTexts.get(file.id)
-    const text = file.md5 && had?.md5 === file.md5 ? had.text : new TextDecoder().decode(await readFileBytes(file.id))
-    sharedTexts.set(file.id, { md5: file.md5, text })
-    return { ...file, folderId, text }
+    let had = sharedTexts.get(file.id)
+    if (!file.md5 || had?.md5 !== file.md5) {
+      const { plain, by } = await accountLock.open(await readFileBytes(file.id), fileName)
+      had = { md5: file.md5, text: new TextDecoder().decode(plain), by }
+      sharedTexts.set(file.id, had)
+    }
+    return { ...file, text: had.text, by: had.by }
   }
 
   /** Schreibt sie zurück – aber nur, wenn seit dem Lesen niemand anderes geschrieben hat. */
   async function writeSharedFile(segments, fileName, text, readBefore = null) {
+    const { bytes } = await accountLock.seal(Buffer.from(text, 'utf8'), readBefore?.by, fileName)
     const folderId = readBefore?.folderId ?? (await ensureFolderPath(segments))
     const now = await findFileInFolder(folderId, fileName)
     if ((now?.id ?? null) !== (readBefore?.id ?? null) || (now && now.modifiedTime !== readBefore.modifiedTime)) return false
-    await putBytes(segments, fileName, Buffer.from(text, 'utf8'), { mime: 'application/json', folderId })
+    await putBytes(segments, fileName, bytes, { mime: 'application/json', folderId })
     return true
   }
 
@@ -995,8 +1051,7 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const remoteFile = await findFileInFolder(merkFolderId, MERKLISTE_SQLITE)
       if (remoteFile?.md5 && settled?.id === remoteFile.id && settled.md5 === remoteFile.md5 && settled.key === ownKey()) {
-        store.updateMerkMeta({ lastSyncAt: Date.now() })
-        return last ?? { ok: true, items: store.getMerkItems(), added: 0, updated: 0, uploaded: false }
+        return last ?? { ok: true, items: store.getMerkItems(), added: 0, updated: 0, uploaded: false, news: [], changed: [] }
       }
       const legacyFile = remoteFile ? null : await findFileInFolder(merkFolderId, MERKLISTE_LEGACY)
       const source = remoteFile ?? legacyFile
@@ -1006,22 +1061,22 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
         const removed = store.getMerkRemoved()
         const uploaded = items.length > 0 || Object.keys(removed).length > 0
         if (uploaded) {
-          await putBytes(['Merkliste'], MERKLISTE_SQLITE, sharedSqliteBytes(items, removed, store.getMerkAppState()), {
-            mime,
-            folderId: merkFolderId,
-          })
+          const { bytes } = await accountLock.seal(sharedSqliteBytes(items, removed, store.getMerkAppState()), undefined, MERKLISTE_SQLITE)
+          await putBytes(['Merkliste'], MERKLISTE_SQLITE, bytes, { mime, folderId: merkFolderId })
         }
-        store.updateMerkMeta({ lastSyncAt: Date.now(), extrasMerged: EXTRAS_MERGED })
-        return { ok: true, items, added: 0, updated: 0, uploaded }
+        store.updateMerkMeta({ extrasMerged: EXTRAS_MERGED })
+        return { ok: true, items, added: 0, updated: 0, uploaded, news: [], changed: [] }
       }
 
-      const remote = readSharedMerkliste(await readFileBytes(source.id))
-      if (!remote) throw new Error('Merkliste in Google Drive konnte nicht gelesen werden.')
+      const { plain, by } = await accountLock.open(await readFileBytes(source.id), MERKLISTE_SQLITE)
+      const remote = readSharedMerkliste(plain)
+      if (!remote) throw Object.assign(new Error('Die Serien in Google Drive konnten nicht gelesen werden. Die Datei dort bleibt unberührt.'), { code: 'unreadable' })
 
       // Den eigenen Stand erst jetzt nehmen: Während des Lesens kann hier etwas geändert worden sein.
       const localItems = store.getMerkItems()
       const localRemoved = store.getMerkRemoved()
       const localAppState = store.getMerkAppState()
+      const had = new Map(localItems.map((item) => [item.id, watchKey(item)]))
       const merged = mergeShared(localItems, localRemoved, remote, { fillOlder: store.getMerkMeta().extrasMerged !== EXTRAS_MERGED })
       const appState = mergeAppState(localAppState, remote.appState)
       const nextKey = sharedKey(merged.items, merged.removed)
@@ -1039,10 +1094,13 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
         added: (last?.added ?? 0) + merged.added,
         updated: (last?.updated ?? 0) + merged.updated,
         uploaded: false,
+        /** Serien, die es hier noch nicht gab, und solche, bei denen jetzt andere Folgen dran sein können. */
+        news: [...(last?.news ?? []), ...merged.items.filter((item) => !had.has(item.id)).map((item) => item.id)],
+        changed: [...(last?.changed ?? []), ...merged.items.filter((item) => had.has(item.id) && had.get(item.id) !== watchKey(normalizeMerkItem(item))).map((item) => item.id)],
       }
 
-      if (legacyFile || nextKey !== remote.key || !sameState(remote.appState)) {
-        const bytes = sharedSqliteBytes(merged.items, merged.removed, appState, remote.otherTables)
+      if (legacyFile || nextKey !== remote.key || !sameState(remote.appState) || (await accountLock.liesWrong(by))) {
+        const { bytes } = await accountLock.seal(sharedSqliteBytes(merged.items, merged.removed, appState, remote.otherTables), by, MERKLISTE_SQLITE)
         const now = await findFileInFolder(merkFolderId, MERKLISTE_SQLITE)
         if ((now?.id ?? null) !== (remoteFile?.id ?? null) || (now && now.modifiedTime !== remoteFile.modifiedTime)) continue
         const written = await putBytes(['Merkliste'], MERKLISTE_SQLITE, bytes, { mime, folderId: merkFolderId })
@@ -1053,11 +1111,73 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
       }
       break
     }
-    store.updateMerkMeta({ lastSyncAt: Date.now(), extrasMerged: EXTRAS_MERGED })
+    if (store.getMerkMeta().extrasMerged !== EXTRAS_MERGED) store.updateMerkMeta({ extrasMerged: EXTRAS_MERGED })
     return last
   }
 
   const merklisteListeners = new Set()
+
+  /** Ein einzelner Aussetzer ist keine Störung: Erst nach so vielen hintereinander steht es da. */
+  const MISSES = 3
+  let misses = 0
+
+  /** Hält fest, ob der Abgleich geht. Klappt er nicht, steht der Grund bei den Serien und einmal im Protokoll. */
+  function noteSync(err) {
+    const meta = store.getMerkMeta()
+    if (!err) {
+      misses = 0
+      // Der Blick nach Drive kommt alle paar Sekunden, die Zeile dazu muss nicht so oft neu geschrieben werden.
+      const age = Date.now() - (meta.lastSyncAt ?? 0)
+      if (meta.syncProblem || age > 55_000 || age < 0) store.updateMerkMeta({ lastSyncAt: Date.now(), syncProblem: null })
+      return
+    }
+    misses += 1
+    const code = err?.code ?? 'failed'
+    const passing = code === 'offline' || code === 'failed'
+    const text = String(err?.message ?? err)
+    if ((passing && misses < MISSES) || meta.syncProblem?.code === code) return
+    store.updateMerkMeta({ syncProblem: { code, text, at: Date.now() } })
+    store.addLog({ category: 'sync', level: 'warn', title: 'Serien nicht mit Google Drive abgeglichen', message: text })
+  }
+
+  /**
+   * Der kurze Blick zwischendurch: Hat sich die Datei in Drive geändert, folgt gleich ein Abgleich. Sonst kostet er eine
+   * einzige kleine Anfrage.
+   */
+  async function lookAtMerkliste() {
+    if (!driveAuth.isConnected()) return { ok: false, reason: 'not-connected' }
+    if (settled?.md5 && settled.key === ownKey()) {
+      const fields = encodeURIComponent('md5Checksum,trashed')
+      try {
+        const now = await callJson(`${apiBase()}/files/${encodeURIComponent(settled.id)}?fields=${fields}`, { limit: 20_000, tries: 1 })
+        if (!now.trashed && now.md5Checksum === settled.md5) {
+          noteSync(null)
+          return { ok: true, same: true }
+        }
+      } catch (err) {
+        if (err?.code !== 'missing') {
+          noteSync(err)
+          throw err
+        }
+      }
+    }
+    return syncMerkliste({ tree: false })
+  }
+
+  /** Einmal die Sperre des Kontos eingeben; danach gleicht Sondra AD gleich ab. */
+  async function unlockAccount(secret) {
+    if (!driveAuth.isConnected()) throw new Error('Dafür muss Google Drive verbunden sein.')
+    const ok = await accountLock.unlock(secret)
+    if (ok) settled = null
+    return ok
+  }
+
+  function forgetAccount() {
+    settled = null
+    sharedTexts.clear()
+    accountLock.drop()
+    if (store.getMerkMeta().syncProblem) store.updateMerkMeta({ syncProblem: null })
+  }
 
   /**
    * @param tree `false` gleicht nur die Merkliste ab. Sonst wird zusätzlich gelesen, welche
@@ -1066,7 +1186,14 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
   async function syncMerkliste({ tree: withTree = true } = {}) {
     warnIfForeignProject()
     if (!driveAuth.isConnected()) return { ok: false, reason: 'not-connected' }
-    const result = await withMerkLock(merklisteRound)
+    let result
+    try {
+      result = await withMerkLock(merklisteRound)
+    } catch (err) {
+      noteSync(err)
+      throw err
+    }
+    noteSync(null)
     for (const listener of merklisteListeners) {
       try {
         listener(result)
@@ -1281,7 +1408,11 @@ export function createDriveService({ store, driveAuth, fetchImpl = fetch }) {
     onMerklisteSynced: (listener) => merklisteListeners.add(listener),
     listSondraTree,
     syncMerkliste,
+    lookAtMerkliste,
     pushMerkliste,
+    accountLock,
+    unlockAccount,
+    forgetAccount,
     heartbeatDeviceRecord,
     inspectStorage,
     seasonPath,

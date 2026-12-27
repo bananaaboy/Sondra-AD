@@ -1,7 +1,7 @@
 {
   "name": "sondra-ad",
   "private": true,
-  "version": "1.1.5",
+  "version": "1.1.6",
   "license": "MIT",
   "type": "module",
   "description": "Sondra AD — Automatischer Hintergrund-Downloader für die Sondra-Merkliste.",
@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@jitl/quickjs-singlefile-cjs-release-sync": "^0.32.0",
+    "@noble/ciphers": "2.4.0",
     "mediabunny": "^1.66.8",
     "qrcode-generator": "^2.0.4",
     "quickjs-emscripten-core": "^0.32.0",

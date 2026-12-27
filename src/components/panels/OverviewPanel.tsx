@@ -8,6 +8,7 @@ import { upcomingEpisodes } from '../../lib/upcoming'
 import { EpisodeMark } from '../calendar/EpisodeMark'
 import { Button, Notice, Progress, RowMark, SectionHead, Stat } from '../ui/primitives'
 import { PanelHead } from '../PageHead'
+import { SyncNotice } from '../SyncNotice'
 
 /** Ein Abschnitt der Übersicht: Überschrift und rechts die Wege weiter. */
 function Block({ title, links = [], children }: { title: string; links?: { label: string; onClick: () => void }[]; children: ReactNode }) {
@@ -137,7 +138,7 @@ export function OverviewPanel() {
         live
         title={
           checking
-            ? 'Merkliste wird auf neue Folgen geprüft'
+            ? 'Serien werden auf neue Folgen geprüft'
             : config.enabled
               ? 'Bereit im Dauerbetrieb'
               : 'Hintergrund-Überwachung ist pausiert'
@@ -146,10 +147,10 @@ export function OverviewPanel() {
           drive?.connected ? (
             `Verbunden mit Google Drive${drive.account?.email ? ` (${drive.account.email})` : ''}. Neue Folgen landen direkt unter Sondra/Serien.`
           ) : config.storageTarget === 'webdav_only' ? (
-            'Neue Folgen landen auf Ihrem WebDAV-Speicher. Mit Google Drive bleibt auch die Merkliste gleich wie in Sondra.'
+            'Neue Folgen landen auf Ihrem WebDAV-Speicher. Mit Google Drive bleiben auch die Serien gleich wie in Sondra.'
           ) : (
             <>
-              Verbinden Sie Google Drive oder übernehmen Sie Ihre Sondra-Anmeldung, damit Merkliste und Serien gleich bleiben.{' '}
+              Verbinden Sie Google Drive oder übernehmen Sie Ihre Sondra-Anmeldung, damit Ihre Serien in beiden Apps gleich bleiben.{' '}
               {config.storageTarget === 'local_only' ? 'Neue Folgen landen unter ' : 'Bis dahin landen neue Folgen unter '}
               <span className="value wrap-anywhere">{config.localDir}</span>.
             </>
@@ -175,6 +176,8 @@ export function OverviewPanel() {
           </>
         }
       />
+
+      <SyncNotice />
 
       {failedCount > 0 ? (
         <Notice tone="warn" title={formatAmount(failedCount, 'Download kommt so nicht weiter', 'Downloads kommen so nicht weiter')}>
@@ -229,7 +232,7 @@ export function OverviewPanel() {
         >
           {activeDownloads.length === 0 && retryDownloads.length === 0 ? (
             <p className="max-w-[34em] py-[8px] text-small text-muted">
-              Aktuell laufen keine Downloads. Neue Staffeln und Episoden Ihrer Merkliste werden beim nächsten Prüflauf automatisch eingereiht.
+              Aktuell laufen keine Downloads. Neue Staffeln und Episoden Ihrer Serien werden beim nächsten Prüflauf automatisch eingereiht.
             </p>
           ) : (
             <ul className="rise-list flex flex-col">
@@ -250,7 +253,7 @@ export function OverviewPanel() {
 
         <Block title="Kennzahlen">
           <div className="flex flex-col pt-[2px]">
-            <Stat label="Überwachte Serien" value={String(monitored.length)} note={`von ${merkItems.length} auf der Merkliste`} emphasis />
+            <Stat label="Überwachte Serien" value={String(monitored.length)} note={`von ${merkItems.length} insgesamt`} emphasis />
             <Stat label="Geladene Folgen" value={String(downloadedCount)} note="einsortiert für Sondra" />
             <Stat
               label="Archivierte Folgen"

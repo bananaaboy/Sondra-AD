@@ -287,7 +287,7 @@ async function runE2E() {
     assert.equal(headerStatusPills, 0)
 
     await page.click('[data-tab][data-panel="merkliste"]')
-    await page.waitForSelector('h2:has-text("Merkliste")')
+    await page.waitForSelector('h2:has-text("Serien")')
 
     await page.click('button:has-text("Serie hinzufügen")')
     await page.fill('dialog input[placeholder*="aniworld"]', `${mock.baseUrl}/anime/stream/dandadan`)
@@ -328,7 +328,7 @@ async function runE2E() {
     }
 
     await page.click('[data-tab][data-panel="merkliste"]')
-    await page.waitForSelector('h2:has-text("Merkliste")')
+    await page.waitForSelector('h2:has-text("Serien")')
 
     await page.click('button:has-text("Verlauf")')
     await page.waitForSelector('dialog:has-text("Zuletzt geschaut (Verlauf)")')
@@ -362,8 +362,8 @@ async function runE2E() {
     await page.click('[data-season="2"] label:has-text("Titel 2-2") input', { modifiers: ['Shift'] })
     await page.click('[data-season-chooser] button:has-text("Auswahl laden (2)")', { trial: true })
     // Auf die Merkliste: Das Formular ist ausgefüllt, und die Haken stehen danach noch da.
-    await page.click('[data-season-chooser] button:has-text("Auf die Merkliste")')
-    await page.waitForSelector('dialog[open]:has-text("Serie auf die Merkliste setzen")')
+    await page.click('[data-season-chooser] button:has-text("Zu meinen Serien")')
+    await page.waitForSelector('dialog[open]:has-text("Serie hinzufügen")')
     assert.equal(await page.inputValue('dialog[open] input[placeholder*="Frieren"]'), 'Orion')
     assert.equal(await page.inputValue('dialog[open] input[placeholder*="aniworld"]'), `${mock.baseUrl}/anime/stream/orion`)
     await page.keyboard.press('Escape')
@@ -456,12 +456,12 @@ async function runE2E() {
     await page.waitForSelector('button:has-text("Archiviert (0)")')
     assert.equal(engine.store.getMerkItems()[0].archive.state, 'out')
 
-    // Release-Kalender: einbinden, nur die Merkliste zeigen, dann alle; eine fremde Serie auf die Merkliste setzen.
+    // Release-Kalender: einbinden, nur die Merkliste zeigen, dann alle; eine fremde Serie hinzufügen.
     await page.click('[data-tab][data-panel="kalender"]')
     await page.click('[data-page-head] button:has-text("Release")')
     await page.fill('dialog input[placeholder*="animekalender"]', `${mock.baseUrl}/animekalender`)
     await page.click('dialog button:text-is("Laden")')
-    await page.waitForSelector('text=2 Einträge aus 2 Serien gefunden, 1 davon auf Ihrer Merkliste.')
+    await page.waitForSelector('text=2 Einträge aus 2 Serien gefunden, 1 davon bei Ihren Serien.')
     await page.click('dialog button:has-text("In den Kalender übernehmen")')
     await page.waitForSelector('[data-calendar-entry="release"]:has-text("S01E02")')
     assert.equal(await page.locator('[data-calendar-entry="release"]').count(), 1)
@@ -472,9 +472,9 @@ async function runE2E() {
     await page.click('dialog button[role="radio"]:text-is("Alle")')
     await page.click('dialog button:has-text("Änderungen speichern")')
     await page.click('[data-calendar-entry="release"]:has-text("Fremde Serie")')
-    await page.click('dialog button:has-text("Auf die Merkliste")')
+    await page.click('dialog button:has-text("Zu meinen Serien")')
     // Die Testadresse ist keine von AniWorld: Dann öffnet sich das Formular, der Name steht schon da.
-    await page.waitForSelector('dialog[open]:has-text("Serie auf die Merkliste setzen")')
+    await page.waitForSelector('dialog[open]:has-text("Serie hinzufügen")')
     assert.equal(await page.inputValue('dialog input[placeholder*="Frieren"]'), 'Fremde Serie')
     await page.selectOption('dialog label:has-text("Status") select', 'hiatus')
     await page.click('dialog button:has-text("Speichern & prüfen")')

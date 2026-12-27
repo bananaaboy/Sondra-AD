@@ -159,6 +159,8 @@ export interface DriveStatusInfo {
   expiresAt: number | null
   account: { name: string; email: string } | null
   pendingAuthUrl: string | null
+  /** Gilt in Sondra eine Sperre für alle Geräte und fehlt sie hier (`shut`), sind die Listen in Drive nicht zu lesen. */
+  accountLock?: { shut: boolean; method: 'pin' | 'password' | 'pattern' | null }
   localSondra: {
     found: boolean
     dataDir: string | null
@@ -236,6 +238,8 @@ export interface QueueJob {
   createdAt: number
   updatedAt: number
   completedAt?: number
+  /** Wann er zu laden anfing: Danach stehen die laufenden untereinander. */
+  startedAt?: number
 }
 
 /** Wann zuletzt und wann als Nächstes nachgesehen wird – und welche Serien dabei nicht zu lesen waren. */
@@ -244,6 +248,8 @@ export interface MerkMeta {
   lastCheckAt: number
   nextCheckAt: number
   unread?: Record<string, { reason: string; text: string; at: number }>
+  /** Warum der Abgleich mit Google Drive gerade nicht geht. */
+  syncProblem?: { code: string; text: string; at: number } | null
 }
 
 /** Was eine Prüfung ergab. `unread`: Serien, deren Seite nicht zu lesen war. */

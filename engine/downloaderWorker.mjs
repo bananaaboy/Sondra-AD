@@ -26,6 +26,7 @@ import {
   seasonFolderName,
   seasonNumberFromFolderName,
 } from '../shared/merklisteMerge.mjs'
+import { createBatchNotify } from './batchNotify.mjs'
 import { extensionForKind, isFragmentedMp4, isNonMediaKind, mediaExt, sniffMediaFile } from './mediaCheck.mjs'
 import { resolveBindIpv4 } from './mediaTools.mjs'
 import { dispatchPushNotifications } from './pushNotify.mjs'
@@ -419,6 +420,11 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     await dispatchPushNotifications(cfg, { title, body, level }).catch(() => {})
   }
 
+  const notices = createBatchNotify({ store, send: sendNotification, tagOf: formatEpisodeTag })
+  /** Zu einer Serie kommt eine Nachricht, wenn alles durch ist. Einzelne Links haben keine und melden sich gleich. */
+  const inBatch = (job) => Boolean(job.seriesTitle) && !isAniworldSeasonUrl(job.url)
+  const settleNotices = (options) => (stopping ? Promise.resolve() : notices.settle(options).catch(() => {}))
+
   /**
    * Ordnet einen Auftrag der passenden Serie aus der Merkliste zu, damit die Folge im
    * bestehenden Serienordner landet – auch wenn der Link manuell eingeworfen wurde und
@@ -579,7 +585,9 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       ...(tried.length > 0 ? { triedHosters: tried } : {}),
       ...(detail ? { detail } : {}),
     })
-    if (gone && settings.notifyOnFailure) await sendNotification(`Nicht gefunden: ${nameOf(job)}`, text, 'error')
+    if (!gone) return
+    if (inBatch(job)) notices.note(job, { kind: 'failed', gone: true, why: text })
+    else if (settings.notifyOnFailure) await sendNotification(`Nicht gefunden: ${nameOf(job)}`, text, 'error')
   }
 
   /** Wohin ein fertiger Download kommt. Ohne Verbindung zu Google bleibt er vorerst auf der Festplatte. */
@@ -1387,12 +1395,9 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         ...(triedHosters.length > 0 ? { triedHosters } : {}),
       })
 
-      if (settings.notifyOnComplete) {
-        const place = driveRelPath ? 'Google Drive' : 'den Zielordner'
-        await (job.seriesTitle
-          ? sendNotification(`Folge bereit: ${job.seriesTitle}`, `${formatEpisodeTag(job.season ?? 1, job.episode ?? 1)} wurde automatisch in ${place} geladen.`, 'info')
-          : sendNotification(`Fertig: ${path.parse(finalFileName).name}`, `Der Download wurde in ${place} geladen.`, 'info'))
-      }
+      const place = driveRelPath ? 'Google Drive' : webdavRelPath ? 'WebDAV' : 'den Zielordner'
+      if (inBatch(job)) notices.note(job, { kind: job.isUpgrade ? 'better' : 'done', bytes: fileSize, place })
+      else if (settings.notifyOnComplete) await sendNotification(`Fertig: ${path.parse(finalFileName).name}`, `Der Download wurde in ${place} geladen.`, 'info')
     } catch (error) {
       // Gemessen, solange der halbe Download noch daliegt; FFmpeg sagt nicht, dass ihm der Platz ausging.
       const outOfDisk = ((await lowestFree(diskOf(settings))) ?? Infinity) < 50 * 1024 * 1024
@@ -1473,7 +1478,8 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
           triedHosters,
           detail: ytdlpDetail(),
         })
-        if (settings.notifyOnFailure) await sendNotification(`Download fehlgeschlagen: ${nameOf(job)}`, givenUp, 'error')
+        if (inBatch(job)) notices.note(job, { kind: 'failed', why: givenUp })
+        else if (settings.notifyOnFailure) await sendNotification(`Download fehlgeschlagen: ${nameOf(job)}`, givenUp, 'error')
       }
     } finally {
       try {
@@ -1579,7 +1585,10 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
         for (const job of eligible.slice(0, concurrency - activeCount)) {
           void executeSingleJob(job)
             .catch(() => {})
-            .finally(() => void pumpQueue())
+            .finally(() => {
+              void pumpQueue()
+              void settleNotices()
+            })
         }
       } while (pumpAgain)
     } finally {
@@ -1752,6 +1761,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       store.patchQueueItem(jobId, CANCELLED, true)
     }
     activeControllers.get(jobId)?.abort()
+    void settleNotices()
     return true
   }
 
@@ -1771,6 +1781,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
       title: 'Alle Downloads abgebrochen',
       message: `${open.length} aktive oder wartende Aufträge wurden abgebrochen.`,
     })
+    void settleNotices()
     return open.length
   }
 
@@ -1855,6 +1866,7 @@ export function createDownloaderWorker({ store, driveAuth, driveService, mediaTo
     resume,
     stop,
     sendNotification,
+    settleNotices,
     setOnQueueIdle: (fn) => {
       onQueueIdle = typeof fn === 'function' ? fn : null
     },

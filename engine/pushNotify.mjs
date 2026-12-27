@@ -1,3 +1,6 @@
+/** Antwortet ein Dienst nicht, darf das nichts anderes aufhalten. */
+const ANSWER_LIMIT = 15_000
+
 export async function dispatchPushNotifications(cfg, { title, body, level = 'info' } = {}) {
   const results = []
   const textTitle = String(title || 'Sondra AD').slice(0, 200)
@@ -8,6 +11,7 @@ export async function dispatchPushNotifications(cfg, { title, body, level = 'inf
       const color = level === 'error' ? 0xdc2626 : level === 'warn' ? 0xd97706 : 0x16a34a
       const res = await fetch(String(cfg.discordWebhookUrl).trim(), {
         method: 'POST',
+        signal: AbortSignal.timeout(ANSWER_LIMIT),
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           username: 'Sondra AD',
@@ -26,6 +30,7 @@ export async function dispatchPushNotifications(cfg, { title, body, level = 'inf
       const url = `${base}/bot${encodeURIComponent(String(cfg.telegramBotToken).trim())}/sendMessage`
       const res = await fetch(url, {
         method: 'POST',
+        signal: AbortSignal.timeout(ANSWER_LIMIT),
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           chat_id: String(cfg.telegramChatId).trim(),
@@ -50,6 +55,7 @@ export async function dispatchPushNotifications(cfg, { title, body, level = 'inf
       }
       const res = await fetch(String(cfg.ntfyUrl).trim(), {
         method: 'POST',
+        signal: AbortSignal.timeout(ANSWER_LIMIT),
         headers,
         body: textBody,
       })
@@ -71,6 +77,7 @@ export async function dispatchPushNotifications(cfg, { title, body, level = 'inf
       })
       const res = await fetch(endpoint, {
         method: 'POST',
+        signal: AbortSignal.timeout(ANSWER_LIMIT),
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: params.toString(),
       })

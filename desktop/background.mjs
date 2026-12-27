@@ -128,7 +128,7 @@ export function createLeaving({ work, staysOpen, canHide, window, dialog, memory
      */
     async beforeUpdate(version, waiting = false) {
       const busy = work()
-      const kept = 'Einstellungen, Merkliste und Warteschlange bleiben erhalten.'
+      const kept = 'Einstellungen, Serien und Warteschlange bleiben erhalten.'
       const message = `Sondra AD startet neu und installiert ${version}.`
       if (waiting) {
         const answer = await ask({

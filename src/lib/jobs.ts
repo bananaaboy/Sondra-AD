@@ -21,16 +21,22 @@ export const placeOf = ({ drivePath, localPath, webdavPath }: Pick<QueueJob, 'dr
 export const canSwitchHoster = (job: QueueJob) =>
   (job.status === 'retrying' || job.status === 'failed') && job.triedHosters?.length > 0 && aniworldSeriesPath(job.url) !== null
 
-/** Wie die Warteschlange sie zeigt: was läuft, was als Nächstes drankommt, was wartet, was nicht ging, zuletzt der Verlauf. */
+/**
+ * Wie die Warteschlange sie zeigt: was läuft, was als Nächstes drankommt, was wartet, was nicht ging, zuletzt der Verlauf.
+ * Die Plätze hängen nur an festen Zeitpunkten, nie am letzten Fortschritt: Sonst tauschten sie bei jeder Meldung.
+ */
 export function orderJobs(queue: QueueJob[]): QueueJob[] {
   const rank = ({ status }: QueueJob) =>
     ({ downloading: 0, uploading: 0, queued: 1, retrying: 2, waiting_language: 2, failed: 3, completed: 4, cancelled: 4 })[status]
+  const ended = (job: QueueJob) => (job.status === 'completed' ? job.completedAt : null) ?? job.updatedAt
   return [...queue].sort((a, b) => {
     const at = rank(a)
     if (at !== rank(b)) return at - rank(b)
+    // Wer zuerst angefangen hat, bleibt oben, bis er fertig ist; ein neuer stellt sich darunter.
+    if (at === 0) return (a.startedAt ?? 0) - (b.startedAt ?? 0)
     // Eingereihte bleiben, wie sie stehen: In dieser Reihenfolge laden sie auch.
     if (at === 1) return 0
-    return at === 2 ? (a.nextRetryAt ?? 0) - (b.nextRetryAt ?? 0) : b.updatedAt - a.updatedAt
+    return at === 2 ? (a.nextRetryAt ?? 0) - (b.nextRetryAt ?? 0) : ended(b) - ended(a)
   })
 }
 

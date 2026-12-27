@@ -11,7 +11,7 @@ const CATEGORY_LABELS: Record<CategoryFilter, string> = {
   all: 'Alle',
   download: 'Downloads',
   retry: 'Wiederholungen & Hoster',
-  sync: 'Merkliste & Sync',
+  sync: 'Serien & Abgleich',
   storage: 'Speicherbereinigung',
   archive: 'Archiv',
   system: 'System',

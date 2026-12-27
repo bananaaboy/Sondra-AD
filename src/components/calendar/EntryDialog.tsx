@@ -186,7 +186,7 @@ export function EntryDialog({
             value={form.mode}
             options={[
               { value: 'event', label: 'Termin' },
-              { value: 'series', label: 'Serie, die jede Woche läuft', title: 'Eine Serie der Merkliste mit ihrem Sendetag' },
+              { value: 'series', label: 'Serie, die jede Woche läuft', title: 'Eine Ihrer Serien mit ihrem Sendetag' },
             ]}
             onChange={(mode) => {
               if (mode === form.mode) return
@@ -232,7 +232,7 @@ export function EntryDialog({
               <Field
                 label="Serie"
                 className="sm:col-span-2"
-                hint={series.length === 0 ? 'Die Merkliste hat noch keine Serie.' : 'Sie erscheint jede Woche an diesem Tag, solange sie aktiv ist.'}
+                hint={series.length === 0 ? 'Sie haben noch keine Serien.' : 'Sie erscheint jede Woche an diesem Tag, solange sie aktiv ist.'}
               >
                 <Select disabled={editing} value={form.id} onChange={(e) => setForm(seriesDraft(e.target.value, airing[e.target.value]))}>
                   {series.length === 0 ? <option value="">–</option> : null}

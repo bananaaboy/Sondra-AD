@@ -54,14 +54,31 @@ function readSondraToken(sondraDir) {
 
 /** Die Datenbank der Sondra-App. Sie heißt `Sondra.sqlite`; der alte Name kommt aus früheren Fassungen und Exporten. */
 const LOCAL_DATABASES = ['Sondra.sqlite', 'Sondra-Merkliste.sqlite']
-/** So beginnt die Datei, wenn in Sondra eine PIN eingerichtet ist. */
+/** So beginnt die Datei, wenn in Sondra eine Sperre eingerichtet ist … */
 const SEALED_MARK = Buffer.from('SondraSperre1\0\0\0', 'latin1')
+/** … und so ohne: Seit 1.3.13 verschlüsselt Sondra sie immer, dann mit dem Schlüssel des Geräts. */
+const DEVICE_MARK = Buffer.from('SondraGeraet1\0\0\0', 'latin1')
+const startsWith = (bytes, mark) => bytes.subarray(0, mark.length).equals(mark)
+/** So beginnen die Einstellungen der Sondra-App seit 1.3.13; danach folgt, was Windows verschlossen hat. */
+const SETTINGS_MARK = Buffer.from('SondraSafe1\n', 'latin1')
 
 const findLocalDatabase = (dir) =>
   LOCAL_DATABASES.map((name) => path.join(dir, name)).find((file) => fs.existsSync(file)) ?? null
 
-export const LOCKED_DATABASE_HINT =
-  'Ihre Merkliste ist in Sondra mit einer PIN verschlüsselt und lässt sich deshalb nicht direkt vom Rechner übernehmen. Verbinden Sie Sondra und Sondra AD mit demselben Google-Konto, dann kommt sie über Google Drive. Ohne Drive schalten Sie die PIN in Sondra kurz aus und wiederholen die Übernahme.'
+const OVER_DRIVE = 'Verbinden Sie Sondra und Sondra AD mit demselben Google-Konto, dann kommen sie über Google Drive.'
+export const LOCKED_DATABASE_HINT = `Ihre Serien sind in Sondra mit einer Sperre verschlüsselt und lassen sich deshalb nicht direkt vom Rechner übernehmen. ${OVER_DRIVE}`
+export const DEVICE_DATABASE_HINT = `Sondra legt Ihre Serien auf diesem Rechner verschlüsselt ab, nur Sondra selbst kann sie dort lesen. ${OVER_DRIVE}`
+
+/** Cookie-Quelle, Netzwerkadapter und Zielordner der Sondra-App; leer, wenn sie hier nicht zu öffnen sind. */
+function readSondraSettings(dir) {
+  try {
+    const blob = fs.readFileSync(path.join(dir, 'herunterladen.json'))
+    const text = startsWith(blob, SETTINGS_MARK) ? windowsWrap(dir)?.decrypt(blob.subarray(SETTINGS_MARK.length)) : blob.toString('utf8')
+    return JSON.parse(text) ?? {}
+  } catch {
+    return {}
+  }
+}
 
 export function detectLocalSondra(customDir = '') {
   for (const dir of candidateSondraDirs(customDir)) {
@@ -73,12 +90,7 @@ export function detectLocalSondra(customDir = '') {
     const hasDriveKey = fs.existsSync(keyFile)
     const hasYtdlp = fs.existsSync(ytdlpBin)
     if (hasDlSettings || hasDriveKey || hasYtdlp || findLocalDatabase(dir) || fs.existsSync(path.join(dir, 'sondra.log'))) {
-      let dlSettings = {}
-      if (hasDlSettings) {
-        try {
-          dlSettings = JSON.parse(fs.readFileSync(dlSettingsFile, 'utf8'))
-        } catch {}
-      }
+      const dlSettings = readSondraSettings(dir)
       return {
         found: true,
         dataDir: dir,
@@ -547,9 +559,11 @@ export function createDriveAuth({
     if (databaseFile) {
       try {
         const bytes = fs.readFileSync(databaseFile)
-        if (bytes.subarray(0, SEALED_MARK.length).equals(SEALED_MARK)) {
+        const locked = startsWith(bytes, SEALED_MARK)
+        if (locked || startsWith(bytes, DEVICE_MARK)) {
           imported.merklisteLocked = true
-          imported.merklisteHint = LOCKED_DATABASE_HINT
+          // Mit derselben Anmeldung holt der Abgleich gleich danach alles aus Google Drive.
+          if (!imported.driveTokenImported) imported.merklisteHint = locked ? LOCKED_DATABASE_HINT : DEVICE_DATABASE_HINT
         } else {
           const parsed = readSharedMerkliste(new Uint8Array(bytes))
           if (!parsed) throw new Error('Unbekanntes Format')
@@ -559,20 +573,20 @@ export function createDriveAuth({
           imported.merklisteCount = parsed.items.length
         }
       } catch (err) {
-        imported.merklisteHint = `Die Merkliste in ${databaseFile} konnte nicht gelesen werden (${String(err?.message ?? err)}).`
+        imported.merklisteHint = `Die Serien in ${databaseFile} konnten nicht gelesen werden (${String(err?.message ?? err)}).`
       }
     }
 
     store.addLog({
       category: 'system',
       title: 'Mit lokaler Sondra-Installation verbunden',
-      message: `Übernommen aus ${detected.dataDir}${imported.driveTokenImported ? ' (inkl. Google-Drive-Anmeldung)' : ''}${imported.merklisteImported ? `, ${imported.merklisteCount} Einträge der Merkliste` : ''}.`,
+      message: `Übernommen aus ${detected.dataDir}${imported.driveTokenImported ? ' (inkl. Google-Drive-Anmeldung)' : ''}${imported.merklisteImported ? `, ${imported.merklisteCount} Serien` : ''}.`,
     })
     if (imported.merklisteHint) {
       store.addLog({
         category: 'sync',
         level: 'warn',
-        title: imported.merklisteLocked ? 'Merkliste ist mit einer PIN geschützt' : 'Merkliste nicht übernommen',
+        title: imported.merklisteLocked ? 'Serien sind in Sondra verschlüsselt' : 'Serien nicht übernommen',
         message: imported.merklisteHint,
       })
     }

@@ -30,9 +30,9 @@ const FIELDS: { id: keyof FeedFields; label: string }[] = [
 ]
 const ALL_FIELDS: FeedFields = { time: true, episode: true, language: true, link: true }
 
-/** „Merkliste“, „Alle“ oder „3 gewählt“. */
+/** „Meine Serien“, „Alle“ oder „3 gewählt“. */
 export const feedModeLabel = (feed: Pick<ReleaseFeed, 'mode' | 'selectedSeries'>) =>
-  feed.mode === 'merkliste' ? 'Merkliste' : feed.mode === 'all' ? 'Alle' : `${feed.selectedSeries.length} gewählt`
+  feed.mode === 'merkliste' ? 'Meine Serien' : feed.mode === 'all' ? 'Alle' : `${feed.selectedSeries.length} gewählt`
 
 const toggled = <T,>(list: T[], value: T) => (list.includes(value) ? list.filter((entry) => entry !== value) : [...list, value])
 
@@ -48,7 +48,7 @@ function SeriesPicker({ series, selected, onChange }: { series: ReleasePreview['
           Alle
         </Button>
         <Button type="button" size="sm" variant="quiet" onClick={() => onChange(series.filter((entry) => entry.onMerkliste).map((entry) => entry.key))}>
-          Aus Merkliste
+          Nur meine Serien
         </Button>
         <Button type="button" size="sm" variant="ghost" onClick={() => onChange([])}>
           Keine
@@ -134,7 +134,7 @@ function FeedForm({ feed, onClose }: { feed: ReleaseFeed | null; onClose: () => 
   }
 
   const save = () => {
-    if (mode === 'selected' && selected.length === 0) return setProblem('Wählen Sie mindestens eine Serie aus oder wechseln Sie auf „Nur meine Merkliste“ oder „Alle“.')
+    if (mode === 'selected' && selected.length === 0) return setProblem('Wählen Sie mindestens eine Serie aus oder wechseln Sie auf „Nur meine Serien“ oder „Alle“.')
     const source = preview ?? feed
     if (!source) return
     void run(() =>
@@ -158,7 +158,7 @@ function FeedForm({ feed, onClose }: { feed: ReleaseFeed | null; onClose: () => 
       {!feed && !preview ? (
         <>
           <p className="m-0 max-w-[40em] text-small leading-[1.55] text-prose">
-            Der Sendeplan einer Seite erscheint in Ihrem Kalender und bleibt von selbst aktuell. Kommt eine Folge Ihrer Merkliste, sieht Sondra AD genau dann nach.
+            Der Sendeplan einer Seite erscheint in Ihrem Kalender und bleibt von selbst aktuell. Kommt eine Folge Ihrer Serien, sieht Sondra AD genau dann nach.
           </p>
           <div className="flex flex-col gap-[8px]">
             <span className="text-small text-prose">Direkt wählen:</span>
@@ -202,7 +202,7 @@ function FeedForm({ feed, onClose }: { feed: ReleaseFeed | null; onClose: () => 
             hint={
               preview ? (
                 <span aria-live="polite">
-                  {preview.count} Einträge aus {preview.series.length} Serien gefunden, {mine === 0 ? 'keine' : mine} davon auf Ihrer Merkliste.
+                  {preview.count} Einträge aus {preview.series.length} Serien gefunden, {mine === 0 ? 'keine' : mine} davon bei Ihren Serien.
                 </span>
               ) : busy ? (
                 'Liest den Kalender …'
@@ -216,7 +216,7 @@ function FeedForm({ feed, onClose }: { feed: ReleaseFeed | null; onClose: () => 
             label="Welche Serien sollen erscheinen?"
             value={mode}
             options={[
-              { value: 'merkliste', label: 'Nur meine Merkliste' },
+              { value: 'merkliste', label: 'Nur meine Serien' },
               { value: 'selected', label: 'Auswahl' },
               { value: 'all', label: 'Alle' },
             ]}
@@ -371,12 +371,12 @@ export function ReleaseEntryDialog({
                   openMerkliste({ query: item.title })
                 }}
               >
-                Zur Serie in der Merkliste
+                Zur Serie
               </Button>
             )
           ) : (
             <Button variant="quiet" disabled={busy} onClick={addToMerkliste}>
-              Auf die Merkliste
+              Zu meinen Serien
             </Button>
           )}
           {feed.fields.link && (entry.url || entry.seriesUrl) ? (

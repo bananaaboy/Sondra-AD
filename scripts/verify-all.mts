@@ -14,6 +14,7 @@ import { resolveBindIpv4 } from '../engine/mediaTools.mjs'
 import { createStore } from '../engine/store.mjs'
 import { openVault } from '../engine/vault.mjs'
 import { downloadHlsSegmentsNative } from '../engine/transfer.mjs'
+import { verifyAbgleich } from './verify-abgleich.mts'
 import { verifyDesktop } from './verify-desktop.mts'
 import { verifyMerkliste } from './verify-merkliste.mts'
 import { verifyMp4 } from './verify-mp4.mts'
@@ -1728,7 +1729,11 @@ async function main() {
     fs.writeFileSync(path.join(localDir, 'Sondra.sqlite'), Buffer.concat([Buffer.from('SondraSperre1\0\0\0', 'latin1'), Buffer.alloc(300, 7)]))
     const lockedImport = await post('sondra/import', { customDir: localDir })
     assert.equal(lockedImport.imported.merklisteLocked, true)
-    assert.match(lockedImport.imported.merklisteHint, /PIN/)
+    assert.match(lockedImport.imported.merklisteHint, /Sperre/)
+    // Seit Sondra 1.3.13 liegt sie auch ohne Sperre verschlüsselt da.
+    fs.writeFileSync(path.join(localDir, 'Sondra.sqlite'), Buffer.concat([Buffer.from('SondraGeraet1\0\0\0', 'latin1'), Buffer.alloc(300, 7)]))
+    const deviceImport = await post('sondra/import', { customDir: localDir })
+    assert.match(deviceImport.imported.merklisteHint, /verschlüsselt ab.*Google Drive/)
     fs.rmSync(localDir, { recursive: true, force: true })
 
     console.log('16. Prüfe Release-Kalender, Nachsehen zur Erscheinungszeit, Pausen, gesperrte Hoster & Abbrechen …')
@@ -2002,11 +2007,14 @@ async function main() {
     await verifySpace(workDir)
     await verifyNames(workDir)
 
-    console.log('21. Prüfe Merkliste: was ungesehen ist, wie viel davon da ist & Filme in „Als Nächstes“ …')
+    console.log('21. Prüfe Serien: was ungesehen ist, wie viel davon da ist & Filme in „Als Nächstes“ …')
     verifyMerkliste()
 
     console.log('22. Prüfe Verschlüsselung samt Update alter Daten, fremde Webseiten, Zugangsschlüssel, Zertifikate & Kopplung …')
     await verifySafety(workDir)
+
+    console.log('23. Prüfe laufenden Abgleich, Prüftakt, Sperre aus Sondra, eine Meldung je Serie & ruhige Warteschlange …')
+    await verifyAbgleich(workDir, startMockEcosystem)
 
     console.log('Alle Prüfungen erfolgreich bestanden.')
   } finally {

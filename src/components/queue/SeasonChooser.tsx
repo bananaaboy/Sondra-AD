@@ -152,7 +152,7 @@ export function SeasonChooser({ offer, onDone }: { offer: SeriesOffer; onDone: (
           </Button>
           {listed ? null : (
             <Button type="button" size="sm" variant="ghost" onClick={() => openMerkliste({ add: { title: offer.title, url: offer.url } })}>
-              Auf die Merkliste
+              Zu meinen Serien
             </Button>
           )}
         </div>

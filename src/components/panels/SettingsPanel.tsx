@@ -19,6 +19,7 @@ import { STATUSES } from '../../lib/series'
 import type { ThemeChoice } from '../../lib/theme'
 import { UpdateCheckButton } from '../AppUpdate'
 import { PanelHead } from '../PageHead'
+import { SyncNotice } from '../SyncNotice'
 import { LookPart } from '../settings/LookPart'
 import { Group, PartArt, PartMark, PARTS, partOf } from '../settings/parts'
 import { APP_VERSION, openWhatsNew } from '../WhatsNew'
@@ -204,7 +205,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
       if (res.imported.settingsImported) parts.push('Einstellungen & Cookies übernommen')
       if (res.imported.merklisteImported) {
         const count = res.imported.merklisteCount ?? 0
-        parts.push(count ? `Merkliste zusammengeführt (${count} ${count === 1 ? 'Eintrag' : 'Einträge'})` : 'Merkliste zusammengeführt')
+        parts.push(count ? `${count} ${count === 1 ? 'Serie' : 'Serien'} zusammengeführt` : 'Serien zusammengeführt')
       }
       setImportHint(res.imported.merklisteHint ?? null)
       setInfoMsg(parts.join(' · '))
@@ -384,6 +385,8 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
       >
       {section === 'verbindung' ? (
         <>
+          <SyncNotice />
+
           <div className="grid grid-cols-1 gap-[16px] lg:grid-cols-2">
             <Card tone="mint" className="flex flex-col justify-between gap-[14px] p-[20px]">
               <div className="flex flex-col gap-[6px]">
@@ -394,7 +397,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
                   {drive?.connected
                     ? `${drive.account?.email || 'Konto aktiv'} · teilt sich Ordner Sondra (${drive.lasting ? 'dauerhaft' : 'Sitzung'}).`
                     : drive?.configured
-                      ? 'Zugriff ausschließlich auf den Ordner Sondra (drive.file) für Merkliste, Serien und Geräte.'
+                      ? 'Zugriff ausschließlich auf den Ordner Sondra (drive.file) für Serien, Kalender und Geräte.'
                       : 'Bitte unten Client-ID und Client-Secret (Desktop-App) eintragen, um Google Drive zu verbinden.'}
                 </p>
               </div>
@@ -427,8 +430,8 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
                 <p className="text-body font-semibold text-ink">Lokale Sondra-App übernehmen</p>
                 <p className="text-small text-prose">
                   {drive?.localSondra?.found
-                    ? `Gefunden unter ${drive.localSondra.dataDir}. Übernimmt Anmeldung, Cookies und Merkliste mit einem Klick. Ist in Sondra eine PIN gesetzt, kommt die Merkliste nur über Google Drive.`
-                    : 'Liest Einstellungen und Merkliste direkt aus einer installierten Sondra-App auf diesem Rechner ein.'}
+                    ? `Gefunden unter ${drive.localSondra.dataDir}. Übernimmt Anmeldung und Cookies mit einem Klick. Die Serien verschlüsselt Sondra auf dem Rechner; sie kommen über Google Drive.`
+                    : 'Übernimmt Anmeldung und Einstellungen aus einer installierten Sondra-App auf diesem Rechner.'}
                 </p>
                 {!drive?.localSondra?.found ? (
                   <TextInput
@@ -452,7 +455,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
           </div>
 
           {importHint ? (
-            <Notice tone="warn" title="Merkliste nicht übernommen">
+            <Notice tone="warn" title="Serien nicht übernommen">
               {importHint}
             </Notice>
           ) : null}
@@ -660,7 +663,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
           <div className="grid grid-cols-1 gap-[20px] border-t border-rule/60 pt-[20px] first:border-t-0 first:pt-0 sm:grid-cols-2">
             <div className="flex flex-col gap-[8px]">
               <ManyChoice
-                label="Überwachte Merklisten-Status"
+                label="Überwachte Status"
                 options={STATUSES.filter(({ id }) => id !== 'dropped')}
                 on={(id) => config.watchStatuses.includes(id)}
                 onToggle={toggleWatchStatus}
@@ -684,7 +687,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
 
               <Field
                 label="Vorrats-Limit pro Serie (0 = unbegrenzt)"
-                hint="Einzelne Staffeln & Speicherbudgets lassen sich unter Merkliste → Regeln einstellen."
+                hint="Einzelne Staffeln & Speicherbudgets lassen sich unter Serien → Regeln einstellen."
               >
                 <TextInput
                   type="number"
@@ -830,7 +833,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
               </Select>
             </Field>
 
-            <Field label="Merklisten-Sync">
+            <Field label="Voller Abgleich mit Drive" hint="Mit Folgen und Kalender. Neue Serien aus Sondra kommen ohnehin in Sekunden an.">
               <Select
                 value={String(config.merkSyncIntervalMinutes)}
                 onChange={(e) => void updateConfig({ merkSyncIntervalMinutes: Number(e.target.value) })}
@@ -998,12 +1001,12 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
                 onChange={(val) => void updateConfig({ desktopNotifications: val })}
               />
               <Toggle
-                label="Bei fertigen Folgen"
+                label="Wenn alles geladen ist"
                 checked={config.notifyOnComplete}
                 onChange={(val) => void updateConfig({ notifyOnComplete: val })}
               />
               <Toggle
-                label="Bei Fehlern warnen"
+                label="Wenn etwas nicht ging"
                 checked={config.notifyOnFailure}
                 onChange={(val) => void updateConfig({ notifyOnFailure: val })}
               />
@@ -1013,6 +1016,9 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
                 onChange={(val) => void updateConfig({ notifyOnReminder: val })}
               />
             </div>
+            <p className="m-0 max-w-[60em] text-small leading-[1.5] text-muted">
+              Je Serie kommt eine einzige Meldung, sobald alle ihre Folgen durch sind: wie viele geladen sind, wie viele nicht gingen und was noch wartet.
+            </p>
 
             <div className="flex flex-wrap gap-[6px] pt-[2px]">
               {(
@@ -1289,7 +1295,7 @@ export function SettingsPanel({ themeChoice, onThemeChange }: { themeChoice: The
           </Group>
           <Group title="Wozu es Sondra AD gibt">
             <p className="text-small leading-[1.55] text-prose">
-              In Sondra führen Sie Ihre Merkliste und schauen. Sondra AD läuft daneben im Hintergrund, erkennt neue Folgen dieser Merkliste und legt sie fertig sortiert in Google Drive ab. Beide Apps teilen sich dafür denselben Ordner, dieselbe Merkliste und denselben Kalender.
+              In Sondra führen Sie Ihre Serien und schauen. Sondra AD läuft daneben im Hintergrund, erkennt neue Folgen dieser Serien und legt sie fertig sortiert in Google Drive ab. Beide Apps teilen sich dafür denselben Ordner, dieselben Serien und denselben Kalender.
             </p>
           </Group>
           <Group>

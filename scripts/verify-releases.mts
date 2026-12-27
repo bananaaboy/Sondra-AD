@@ -162,13 +162,16 @@ export async function verifyReleases(workDir: string) {
     worker.enqueueJob({ url: `${site.base}/anime/lyra/staffel-1/episode-1`, title: 'Lyra S01E01', seriesId: 'lyra', seriesTitle: 'Lyra', season: 1, episode: 1 })
     await until('dritte Folge neben der hängenden', () => store.hasEpisode('lyra', 1, 1))
     assert.equal(jobOf(1)?.status, 'downloading')
-    // Gesperrte Serien stehen in keiner Meldung mit Namen.
-    assert.ok(notes.length >= 2 && notes.every((line) => !/lyra/i.test(line)) && notes.some((line) => line.includes('Gesperrte Serie')))
+    // Solange noch eine Folge lädt, kommt keine Meldung.
+    assert.deepEqual(notes, [])
 
     // Von Hand abgebrochen heißt abgebrochen, auch bei der nächsten Runde. „Jetzt prüfen“ holt sie zurück.
     worker.cancelJob(jobOf(1)!.id)
     await until('Abbruch', () => worker.getActiveCount() === 0)
     assert.equal(jobOf(1)?.status, 'cancelled')
+    // Jetzt ist alles durch: eine Meldung für alle, und gesperrte Serien stehen darin nicht mit Namen.
+    await until('eine Meldung', () => notes.length === 1)
+    assert.match(notes[0], /^Gesperrte Serie: 2 Folgen bereit \| Geladen: 2 \(S01E01 · S02E02\), 1 MB in den Zielordner\nAbgebrochen: 1$/)
     site.asked.length = 0
     const second = await scheduler.runCheckCycle({ reason: 'scheduled' })
     // Nova macht Pause und kommt erst morgen wieder dran; von Lyra genügt die neueste Staffel.

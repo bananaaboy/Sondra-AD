@@ -1,6 +1,19 @@
 {
   "versions": [
     {
+      "version": "1.1.6",
+      "date": "2026-12-27",
+      "items": [
+        "Neue Serien sofort da: Fügen Sie in Sondra eine Serie hinzu, steht sie wenige Sekunden später auch hier und wird gleich geprüft, sogar mitten in einer laufenden Prüfung. Bisher konnte das eine halbe Stunde dauern.",
+        "Eine Meldung je Serie: Lädt eine ganze Staffel, kommt erst eine Nachricht, wenn alle Folgen durch sind. Darin steht, wie viele geladen sind, wie viele nicht gingen und warum, und was noch wartet.",
+        "Ruhige Warteschlange: Laden mehrere Folgen zugleich, behält jede ihren Platz. Bisher sprangen sie ständig umeinander.",
+        "Zuverlässigere Prüfung: Hängt eine Seite, Google Drive oder das Aufräumen, läuft alles andere weiter. Nach dem Standby und sobald das Internet zurück ist, sieht Sondra AD sofort nach. Klappt der Abgleich nicht, steht der Grund auf der Übersicht.",
+        "Sperre aus Sondra: Gilt dort eine PIN, ein Passwort oder ein Muster für alle Geräte, sind Ihre Listen in Google Drive verschlüsselt, und Sondra AD konnte sie nicht mehr lesen. Jetzt geben Sie die Sperre hier einmal ein. Gespeichert wird nur der Schlüssel für diese Listen, verschlüsselt auf Ihrem Rechner.",
+        "„Merkliste“ heißt jetzt „Serien“: überall in Sondra AD. Ihre Daten bleiben, wo sie sind.",
+        "Übernahme aus der Sondra-App: Die Einstellungen neuerer Sondra-Versionen werden wieder erkannt. Die Serien kommen über Google Drive."
+      ]
+    },
+    {
       "version": "1.1.5",
       "date": "2026-12-26",
       "items": [

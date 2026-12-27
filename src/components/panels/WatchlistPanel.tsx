@@ -15,6 +15,7 @@ import type {
   VideoFilePref,
 } from '../../types'
 import { PanelHead } from '../PageHead'
+import { SyncNotice } from '../SyncNotice'
 import { Button, Card, Dialog, Field, SectionHead, Select, TextInput, Toggle } from '../ui/primitives'
 import { BulkRulesDialog, PickBar } from '../watchlist/BulkRules'
 import { optionTags, RULE_BACKLOG, RULE_LANGUAGES, RULE_MODES, RULE_QUALITIES } from '../watchlist/ruleOptions'
@@ -234,7 +235,7 @@ export function WatchlistPanel() {
     <div className="flex flex-col gap-[24px]">
       <PanelHead
         panel="merkliste"
-        line="Dieselbe Merkliste wie in Sondra. Erscheint zu einer dieser Serien eine neue Folge, lädt Sondra AD sie von selbst."
+        line="Dieselben Serien wie in Sondra. Kommt dort eine dazu, steht sie kurz darauf auch hier, und neue Folgen lädt Sondra AD von selbst."
         facts={[
           { value: String(merkItems.length), label: merkItems.length === 1 ? 'Serie' : 'Serien' },
           { value: String(merkItems.filter((item) => isMonitored(item, config)).length), label: 'werden überwacht' },
@@ -264,6 +265,8 @@ export function WatchlistPanel() {
           </>
         }
       />
+
+      <SyncNotice />
 
       <div className="flex flex-col justify-between gap-[12px] sm:flex-row sm:items-center">
         <div className="flex flex-wrap gap-[6px]">
@@ -299,11 +302,11 @@ export function WatchlistPanel() {
       {filtered.length === 0 ? (
         <Card tone="mint" className="flex flex-col items-start gap-[12px] p-[24px]">
           <p className="text-body font-semibold text-ink">
-            {merkItems.length === 0 ? 'Ihre Merkliste ist noch leer' : 'Keine Serie passt zum gewählten Filter'}
+            {merkItems.length === 0 ? 'Noch keine Serien' : 'Keine Serie passt zum gewählten Filter'}
           </p>
           <p className="max-w-[34em] text-small text-prose">
             {merkItems.length === 0
-              ? 'Fügen Sie eine Serie per Adresse hinzu (z. B. AniWorld, SerienStream, RSS oder Playlist) oder verbinden Sie Google Drive, um Ihre bestehende Sondra-Merkliste automatisch zu laden.'
+              ? 'Fügen Sie eine Serie per Adresse hinzu (z. B. AniWorld, SerienStream, RSS oder Playlist) oder verbinden Sie Google Drive, um Ihre Serien aus Sondra automatisch zu laden.'
               : 'Passen Sie den Suchbegriff oder den Status-Filter oben an.'}
           </p>
           {merkItems.length === 0 ? (
@@ -377,7 +380,7 @@ export function WatchlistPanel() {
       <Dialog
         open={addOpen}
         onClose={() => setAddOpen(false)}
-        title={formItem.id ? 'Serie bearbeiten' : 'Serie auf die Merkliste setzen'}
+        title={formItem.id ? 'Serie bearbeiten' : 'Serie hinzufügen'}
         size="md"
       >
         <form onSubmit={(e) => void handleSaveSeries(e)} className="flex flex-col gap-[16px]">
@@ -459,7 +462,7 @@ export function WatchlistPanel() {
                   void removeSeries(id)
                 }}
               >
-                Von Merkliste entfernen
+                Serie entfernen
               </Button>
             ) : (
               <span />

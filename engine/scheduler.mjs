@@ -103,6 +103,36 @@ const amount = (count, one, many) => `${count} ${count === 1 ? one : many}`
 /** Abstand zwischen zwei Runden durch die Merkliste. */
 const checkEvery = (cfg) => Math.max(5, Number(cfg.checkIntervalMinutes) || 30) * 60_000
 
+/** Der Takt. Bei jedem fragt Sondra AD Google Drive kurz, ob sich an den Serien etwas geändert hat. */
+const TICK = 15_000
+/** Antwortet Drive nicht, wird der Blick dorthin seltener: höchstens so lange. */
+const LOOK_REST = 5 * 60_000
+/** Kein einzelner Schritt darf die Prüfung aufhalten: Danach geht es ohne ihn weiter. */
+const STEP_LIMIT = 3 * 60_000
+const SERIES_LIMIT = 5 * 60_000
+/** Welche Folgen schon in Drive liegen, muss vor einer Prüfung bekannt sein: Darauf wartet sie länger. */
+const TREE_LIMIT = 10 * 60_000
+
+/** Ist es wieder so weit? Auch, wenn `last` in der Zukunft liegt, weil jemand die Uhr zurückgestellt hat. */
+const elapsed = (now, last, every) => last > now || now - last >= every
+
+/** Wartet höchstens `ms` auf einen Schritt. */
+async function limited(step, ms) {
+  let timer = null
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error('Hat zu lange gedauert und wird später wiederholt.'), { code: 'timeout' })), ms)
+    timer.unref?.()
+  })
+  try {
+    return await Promise.race([step, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Woran eine Prüfung scheiterte, das bald vorbei sein kann. */
+const isPassing = (reason) => isSiteTrouble(reason) || reason === 'error'
+
 /** Was sich nicht prüfen ließ, in Sätzen; gleiche Gründe zusammengefasst. */
 function unreadLine(unread) {
   const groups = new Map()
@@ -156,12 +186,18 @@ export function createScheduler({
 }) {
   let checkRunning = false
   let pendingFullCheck = false
-  const pendingSeriesChecks = new Set()
-  let networkTickRunning = false
+  /** Serien, die sofort dran sind: neu aus Sondra, dort geändert, oder ihre Folge ist eben erschienen. */
+  const urgent = new Set()
+  /** Was gerade läuft. Jede Aufgabe hat ihre eigene Spur, damit eine langsame keine andere aufhält. */
+  const lanes = new Set()
+  /** Der Abgleich mit Drive, der gerade läuft. Wer ihn braucht, wartet auf ihn, statt einen zweiten zu beginnen. */
+  let treeSync = null
+  /** Kam eben eine Serie dazu, können Folgen von ihr schon in Drive liegen. */
+  let treeStale = false
+  let upgradeRunning = false
   let cleanupRunning = false
   let archiveRunning = false
   let tickTimer = null
-  let lastOnlineState = true
   /** So oft hintereinander antwortete in einer Runde eine Seite nicht. */
   let troubledRounds = 0
   /** Wann eine Serie hier zuletzt geprüft wurde, und wann zuletzt versucht (auch ohne Antwort). */
@@ -561,6 +597,8 @@ export function createScheduler({
 
   /** `only`: Nur diese Serien sind dran, weil ihre Seite in der letzten Runde nicht antwortete. */
   async function runCheckCycle({ reason = 'auto', seriesId = null, only = null } = {}) {
+    // Nur ein Teil der Serien: Die nächste große Runde bleibt, wo sie war.
+    const partial = Boolean(only) || reason === 'arrived'
     if (checkRunning) return { ok: false, busy: true }
     checkRunning = true
     store.events.emit('status', { checking: true })
@@ -568,16 +606,11 @@ export function createScheduler({
       const cfg = store.getConfig()
       const byHand = reason === 'manual'
       // Zur Erscheinungszeit geht es nur um diese eine Serie, und das bis zu sechsmal hintereinander.
-      if (driveAuth.isConnected() && reason !== 'release') {
-        await driveService.syncMerkliste().catch((err) => {
-          store.addLog({
-            category: 'sync',
-            level: 'warn',
-            title: 'Merklisten-Abgleich fehlgeschlagen',
-            message: String(err?.message ?? err),
-          })
-        })
-        await repairBrokenDriveMedia().catch(() => null)
+      if (driveAuth.isConnected() && reason !== 'release' && reason !== 'arrived') {
+        // Räumt eben jemand auf, zählte ein Blick in die Ordner mit, was gerade gelöscht wird. Klappt der Abgleich nicht,
+        // steht der Grund bei den Serien (`noteSync`), und geprüft wird mit dem Stand von hier.
+        await syncTree({ tree: !cleanupRunning && !archiveRunning })
+        await limited(repairBrokenDriveMedia(), STEP_LIMIT).catch(() => null)
       }
 
       if (byHand && seriesId) store.clearSkipped(seriesId)
@@ -588,9 +621,10 @@ export function createScheduler({
         ? items.filter((i) => i.id === seriesId && i.url && !isArchivedInSondra(i))
         : items.filter(
             (i) =>
+              reason !== 'arrived' &&
               shouldWatchSeries(i, cfg) &&
               (!only || only.has(i.id)) &&
-              (byHand || Date.now() - (checkedAt.get(i.id) ?? 0) >= restAfterCheck(i)),
+              (byHand || elapsed(Date.now(), checkedAt.get(i.id) ?? 0, restAfterCheck(i))),
           )
 
       let totalQueued = 0
@@ -600,9 +634,26 @@ export function createScheduler({
       /** Serien, deren Seite nicht zu lesen war: `{ id, title, reason, text }`. */
       const unread = []
 
-      for (const target of targets) {
-        const current = store.getMerkItems().find((i) => i.id === target.id)
-        if (!current) continue
+      const todo = targets.map((item) => item.id)
+      /** Eilige zuerst, auch wenn sie erst während der Runde dazukommen. */
+      const nextId = () => {
+        if (seriesId || urgent.size === 0) return todo.shift()
+        const [id] = urgent
+        urgent.delete(id)
+        if (todo.includes(id)) todo.splice(todo.indexOf(id), 1)
+        return id
+      }
+      // Was von einer neuen Serie schon in Drive liegt, soll nicht noch einmal laden.
+      const knowTree = async () => {
+        if (!treeStale || !driveAuth.isConnected() || cleanupRunning || archiveRunning) return
+        treeStale = false
+        await syncTree()
+      }
+
+      for (let id = nextId(); id; id = nextId()) {
+        const current = store.getMerkItems().find((i) => i.id === id)
+        if (!current?.url || isArchivedInSondra(current)) continue
+        await knowTree()
         const link = normalizeInputUrl(current.url)
         // Antwortet eine Seite gerade nicht, kostete jede weitere Serie dort nur Zeit.
         const resting = isAniworldUrl(link) ? worker.restingSite(link) : null
@@ -614,7 +665,7 @@ export function createScheduler({
         asked = true
         triedAt.set(current.id, Date.now())
         try {
-          const res = await checkSingleSeries(current, cfg, { full: byHand, retryFailed: Boolean(byHand && seriesId) })
+          const res = await limited(checkSingleSeries(current, cfg, { full: byHand, retryFailed: Boolean(byHand && seriesId) }), SERIES_LIMIT)
           if (res.checked) {
             checked.add(current.id)
             checkedAt.set(current.id, Date.now())
@@ -624,7 +675,8 @@ export function createScheduler({
           totalQueued += res.queued
           if (res.metadataChanged) merkChanged = true
         } catch (err) {
-          unread.push({ id: current.id, title: current.title, reason: 'error', text: String(err?.message ?? err) })
+          const slow = err?.code === 'timeout'
+          unread.push({ id: current.id, title: current.title, reason: slow ? 'unreachable' : 'error', text: slow ? missText('unreachable', link) : String(err?.message ?? err) })
         }
       }
       const checkedSeries = checked.size
@@ -632,7 +684,7 @@ export function createScheduler({
       noteUnread(checked, unread, { log: !byHand })
 
       if (merkChanged && driveAuth.isConnected()) {
-        await driveService.pushMerkliste().catch(() => {})
+        await limited(driveService.pushMerkliste(), STEP_LIMIT).catch(() => {})
       }
 
       if (!seriesId) {
@@ -642,15 +694,22 @@ export function createScheduler({
         // ersten Drive-Abgleich), keinen 30-Minuten-Sperrstempel setzen.
         if (hasMonitored || byHand) {
           const every = checkEvery(cfg)
-          const roundAt = only ? (store.getMerkMeta().lastRoundAt ?? now) : now
+          const meta = store.getMerkMeta()
+          const roundAt = partial ? (meta.lastRoundAt ?? now) : now
           // Lag es an einer Seite, kommt das Versäumte bald noch einmal dran: Nach dem Aufwachen ist das Netz oft erst
           // Sekunden später da, und bis zur nächsten Runde können es Stunden sein.
-          const trouble = unread.find((miss) => isSiteTrouble(miss.reason))
-          troubledRounds = trouble ? troubledRounds + 1 : 0
+          const trouble = unread.find((miss) => isPassing(miss.reason))
+          // Ging hier alles, wartet eine andere Serie aber noch auf ihren neuen Versuch, bleibt der stehen.
+          const othersWait = partial && !trouble && Object.values(meta.unread ?? {}).some((miss) => isPassing(miss.reason))
+          if (!othersWait) troubledRounds = trouble ? troubledRounds + 1 : 0
           store.updateMerkMeta({
             lastRoundAt: roundAt,
             ...(checkedSeries > 0 || !trouble ? { lastCheckAt: now } : {}),
-            nextCheckAt: trouble ? Math.min(roundAt + every, now + waitFor(trouble.reason, troubledRounds)) : roundAt + every,
+            nextCheckAt: trouble
+              ? Math.min(roundAt + every, now + waitFor(trouble.reason, troubledRounds))
+              : othersWait
+                ? Math.min(roundAt + every, meta.nextCheckAt || Infinity)
+                : roundAt + every,
           })
         }
       }
@@ -668,8 +727,8 @@ export function createScheduler({
                   ? 'Nichts zu prüfen'
                   : 'Prüfung nicht möglich'
                 : unread.length === 0
-                  ? 'Merkliste geprüft — alles aktuell'
-                  : `Merkliste geprüft — ${amount(unread.length, 'Serie', 'Serien')} nicht lesbar`,
+                  ? 'Serien geprüft — alles aktuell'
+                  : `Serien geprüft — ${amount(unread.length, 'Serie', 'Serien')} nicht lesbar`,
           message: [checkedSeries > 0 || unread.length === 0 ? `${amount(checkedSeries, 'Serie', 'Serien')} überprüft.` : '', missed].filter(Boolean).join(' '),
         })
       }
@@ -679,24 +738,64 @@ export function createScheduler({
     } finally {
       checkRunning = false
       store.events.emit('status', { checking: false })
-      if (pendingFullCheck || pendingSeriesChecks.size > 0) {
-        const runFull = pendingFullCheck
-        const nextSeries = !runFull ? pendingSeriesChecks.values().next().value : null
-        if (runFull) {
-          pendingFullCheck = false
-          pendingSeriesChecks.clear()
-        } else if (nextSeries) {
-          pendingSeriesChecks.delete(nextSeries)
-        }
-        setTimeout(() => {
-          if (runFull) {
-            void runCheckCycle({ reason: 'auto' }).catch(() => {})
-          } else if (nextSeries) {
-            void runCheckCycle({ reason: 'auto', seriesId: nextSeries }).catch(() => {})
-          }
-        }, 0).unref?.()
+      if (pendingFullCheck || urgent.size > 0) {
+        const reason = pendingFullCheck ? 'auto' : 'arrived'
+        pendingFullCheck = false
+        setTimeout(() => void runCheckCycle({ reason }).catch(() => {}), 0).unref?.()
       }
     }
+  }
+
+  /** Gleicht die Serien ab und sieht nach, welche Folgen in Drive liegen. Hängt es, geht es nach einer Weile ohne weiter. */
+  async function syncTree({ tree = true } = {}) {
+    treeSync ??= driveService
+      .syncMerkliste({ tree })
+      .then(() => {
+        if (tree) treeStale = false
+      })
+      .catch(() => {})
+      .finally(() => {
+        treeSync = null
+      })
+    await limited(treeSync, TREE_LIMIT).catch(() => {})
+  }
+
+  /** Diese Serien kommen gleich dran: in der laufenden Runde als Nächste, sonst in einer eigenen. */
+  function checkFirst(ids) {
+    for (const id of ids) {
+      checkedAt.delete(id)
+      urgent.add(id)
+    }
+    if (checkRunning || urgent.size === 0) return
+    const { lastRoundAt, lastCheckAt } = store.getMerkMeta()
+    // Gab es noch keine Runde, ist gleich alles dran.
+    void runCheckCycle({ reason: lastRoundAt ?? lastCheckAt ? 'arrived' : 'auto' }).catch(() => {})
+  }
+
+  /** Nach einem Abgleich: Was in Sondra dazukam oder dort andere Folgen dran sind, wird gleich geprüft. */
+  function seriesArrived({ news = [], changed = [] } = {}) {
+    if (news.length + changed.length === 0) return
+    const cfg = store.getConfig()
+    const items = new Map(store.getMerkItems().map((item) => [item.id, item]))
+    const fresh = news.map((id) => items.get(id)).filter(Boolean)
+    if (fresh.length > 0) {
+      treeStale = true
+      const [first] = fresh
+      store.addLog({
+        category: 'sync',
+        title: fresh.length === 1 ? `Neue Serie aus Sondra: ${first.title}` : `${fresh.length} neue Serien aus Sondra`,
+        message: !cfg.enabled
+          ? 'Die automatischen Downloads sind angehalten.'
+          : fresh.some((item) => shouldWatchSeries(item, cfg))
+            ? 'Sondra AD sieht gleich nach, welche Folgen es gibt.'
+            : fresh.length === 1
+              ? 'Mit ihrem Status wird sie nicht überwacht.'
+              : 'Mit ihrem Status werden sie nicht überwacht.',
+        ...(fresh.length === 1 ? { seriesId: first.id, seriesTitle: first.title } : {}),
+      })
+    }
+    if (!cfg.enabled || !tickTimer) return
+    checkFirst([...new Set([...news, ...changed])].filter((id) => items.has(id) && shouldWatchSeries(items.get(id), cfg)))
   }
 
   function requestCheck({ reason = 'auto', seriesId = null } = {}) {
@@ -706,7 +805,7 @@ export function createScheduler({
       checkedAt.clear()
     }
     if (checkRunning) {
-      if (seriesId) pendingSeriesChecks.add(seriesId)
+      if (seriesId) urgent.add(seriesId)
       else pendingFullCheck = true
       return Promise.resolve({ ok: true, deferred: true })
     }
@@ -717,9 +816,7 @@ export function createScheduler({
   function rulesChanged(seriesIds) {
     const cfg = store.getConfig()
     if (!cfg.enabled || !tickTimer) return
-    for (const item of store.getMerkItems()) {
-      if (seriesIds.includes(item.id) && shouldWatchSeries(item, cfg)) void requestCheck({ reason: 'auto', seriesId: item.id })
-    }
+    checkFirst(store.getMerkItems().filter((item) => seriesIds.includes(item.id) && shouldWatchSeries(item, cfg)).map((item) => item.id))
   }
 
   /** Die Serie der Merkliste, zu der eine Adresse gehört. */
@@ -1556,6 +1653,8 @@ export function createScheduler({
       return getShutdownState()
     }
     shutdownCountdownEndsAt = nowMs + delay
+    // Bevor der PC ausgeht: was noch gesammelt wird, jetzt schicken.
+    void worker.settleNotices?.({ all: true })
     const action = cfg.scheduledShutdownAction || 'shutdown'
     const label =
       action === 'sleep' ? 'Energiesparmodus' : action === 'hibernate' ? 'Ruhezustand' : 'Herunterfahren'
@@ -1632,8 +1731,16 @@ export function createScheduler({
    */
   async function runLanguageUpgradeCheck({ only = null } = {}) {
     const cfg = store.getConfig()
-    if (!cfg.autoUpgradeLanguage) return { upgraded: 0 }
+    if (!cfg.autoUpgradeLanguage || upgradeRunning) return { upgraded: 0 }
+    upgradeRunning = true
+    try {
+      return await askForBetterLanguages(cfg, only)
+    } finally {
+      upgradeRunning = false
+    }
+  }
 
+  async function askForBetterLanguages(cfg, only) {
     const itemsById = new Map(store.getMerkItems().map((m) => [m.id, m]))
     const localAddress = resolveBindIpv4(cfg.bindAddress)
     const now = Date.now()
@@ -1646,7 +1753,7 @@ export function createScheduler({
         if (!rec.driveFileId && !rec.webdavPath && !(rec.localPath && fs.existsSync(rec.localPath))) return false
         return languageOrderOf(item).indexOf(rec.language) > 0
       })
-      .filter((rec) => (only ? only.has(keyOf(rec)) : now - (askedUpgradeAt.get(keyOf(rec)) ?? 0) >= 24 * HOUR))
+      .filter((rec) => (only ? only.has(keyOf(rec)) : elapsed(now, askedUpgradeAt.get(keyOf(rec)) ?? 0, 24 * HOUR)))
       // Wer am längsten nicht gefragt wurde, ist zuerst dran: So kommt auch eine große Sammlung einmal ganz durch.
       .sort((a, b) => (askedUpgradeAt.get(keyOf(a)) ?? 0) - (askedUpgradeAt.get(keyOf(b)) ?? 0) || (b.at ?? 0) - (a.at ?? 0))
       .slice(0, UPGRADE_ASKS)
@@ -1658,7 +1765,7 @@ export function createScheduler({
       if (worker.restingSite(epUrl)) continue
       if (index > 0) await new Promise((r) => setTimeout(r, 800))
       const report = {}
-      const page = await extractDirectMedia(epUrl, { localAddress, languagesOnly: true, report }).catch(() => null)
+      const page = await limited(extractDirectMedia(epUrl, { localAddress, languagesOnly: true, report }), STEP_LIMIT).catch(() => null)
       const missed = page?.languagesOnly ? null : reasonOf(report)
       worker.noteSite(epUrl, missed)
       if (isSiteTrouble(missed)) continue
@@ -1708,7 +1815,7 @@ export function createScheduler({
    * selben Moment einen neuen Versuch.
    */
   async function runReleaseChecks(now = Date.now()) {
-    if (!releases || checkRunning) return []
+    if (!releases) return []
     const cfg = store.getConfig()
     const items = new Map(store.getMerkItems().map((item) => [item.id, item]))
     const { downloaded } = store.getEpisodeIndex()
@@ -1741,6 +1848,13 @@ export function createScheduler({
     }
     if (woken) void worker.pumpQueue()
     for (const [seriesId, since] of due) {
+      if (checkRunning) {
+        // Eine große Runde dauert Minuten: Darin kommt diese Serie als Nächste dran.
+        checkedAt.delete(seriesId)
+        triedAt.set(seriesId, since)
+        urgent.add(seriesId)
+        continue
+      }
       const { busy } = await runCheckCycle({ reason: 'release', seriesId })
       if (!busy) triedAt.set(seriesId, since)
     }
@@ -1777,79 +1891,119 @@ export function createScheduler({
 
   let bootTimer = null
 
+  let lastTickAt = 0
+  let nextLookAt = 0
+  let missedLooks = 0
+  /** Antwortete beim letzten Mal niemand? Dann kommt, was darauf wartet, beim ersten Lebenszeichen gleich dran. */
+  let offline = false
+
+  function backOnline() {
+    offline = false
+    if (!store.getConfig().autoRetryOnNetworkRestore) return
+    worker.retryWaiting()
+    if (Object.values(store.getMerkMeta().unread ?? {}).some((miss) => isPassing(miss.reason))) store.updateMerkMeta({ nextCheckAt: Date.now() })
+  }
+
+  /** Der kurze Blick nach Drive: Kam in Sondra eine Serie dazu, ist sie ein paar Sekunden später auch hier. */
+  async function look() {
+    try {
+      await driveService.lookAtMerkliste()
+      missedLooks = 0
+      nextLookAt = 0
+      if (offline) backOnline()
+    } catch (err) {
+      missedLooks += 1
+      if (err?.code === 'offline') offline = true
+      // Ist nur das Netz weg, bleibt es bei höchstens einer Minute: Sonst fiele nicht auf, dass es wieder da ist.
+      nextLookAt = Date.now() + Math.min(err?.code === 'offline' ? 60_000 : LOOK_REST, TICK * 2 ** Math.min(missedLooks, 6))
+    }
+  }
+
+  /** Der volle Abgleich: Serien, Folgen in Drive, Kalender und Tagebuch. */
+  async function fullSync(cfg) {
+    // Auch wenn das Laden pausiert ist: Der Kalender erinnert weiter und braucht den aktuellen
+    // Stand. Welche Folgen in Drive liegen, muss er dafür nicht wissen.
+    await syncTree({ tree: cfg.enabled })
+    await sharedFiles?.sync().catch(() => {})
+  }
+
+  async function cleanUp(cfg) {
+    if (cfg.cleanupEnabled) await runStorageCleanup({ dryRun: false }).catch(() => {})
+    if (cfg.inactivityEnabled) await runInactivityCheck({ dryRun: false }).catch(() => {})
+  }
+
+  async function checkRounds(cfg, now) {
+    const meta = store.getMerkMeta()
+    const roundAt = meta.lastRoundAt ?? meta.lastCheckAt
+    if (!roundAt || elapsed(now, roundAt, checkEvery(cfg))) {
+      await runCheckCycle({ reason: 'scheduled' })
+      await runLanguageUpgradeCheck()
+    } else if (now >= (meta.nextCheckAt || Infinity)) {
+      const missed = Object.entries(meta.unread ?? {}).filter(([, miss]) => isPassing(miss.reason)).map(([id]) => id)
+      if (missed.length > 0) await runCheckCycle({ reason: 'scheduled', only: new Set(missed) })
+      else store.updateMerkMeta({ nextCheckAt: roundAt + checkEvery(cfg) })
+    }
+  }
+
+  /** Eine Aufgabe auf ihrer Spur: Läuft sie noch vom letzten Mal, fällt sie jetzt aus; geht sie schief, bleibt der Rest heil. */
+  function lane(name, task) {
+    if (lanes.has(name)) return
+    lanes.add(name)
+    void Promise.resolve()
+      .then(task)
+      .catch(() => {})
+      .finally(() => lanes.delete(name))
+  }
+
   async function tick() {
     const cfg = store.getConfig()
     const now = Date.now()
+    const slept = lastTickAt > 0 && (now - lastTickAt > 2 * 60_000 || now < lastTickAt)
+    lastTickAt = now
 
     checkScheduledShutdown(now)
     try {
       remindFromCalendar(new Date(now))
     } catch {}
 
-    if (!shutdownWaitingForDownloads && !shutdownCountdownEndsAt) {
-      await worker.pumpQueue()
+    if (slept) {
+      // Der PC hat geschlafen, oder die Uhr sprang: gleich nachsehen, nicht erst, wenn die alten Fristen um sind.
+      nextLookAt = 0
+      lastSyncRun = 0
+      offline = true
+      if (!driveAuth.isConnected()) backOnline()
     }
 
     if (shutdownWaitingForDownloads || shutdownCountdownEndsAt) return
+    lane('queue', () => worker.pumpQueue())
+    void worker.settleNotices?.()
 
-    if (networkTickRunning) return
-    networkTickRunning = true
-    try {
-      const syncEveryMs = Math.max(1, Number(cfg.merkSyncIntervalMinutes) || 5) * 60_000
-      if (driveAuth.isConnected() && now - lastSyncRun >= syncEveryMs) {
-        lastSyncRun = now
-        // Auch wenn das Laden pausiert ist: Der Kalender erinnert weiter und braucht den aktuellen
-        // Stand. Welche Folgen in Drive liegen, muss er dafür nicht wissen.
-        await driveService.syncMerkliste({ tree: cfg.enabled }).catch(() => {})
-        await sharedFiles?.sync().catch(() => {})
+    // Der Kalender zeigt die Termine auch, wenn das Laden pausiert ist.
+    void releases?.refresh({ all: false, now })
+
+    if (driveAuth.isConnected()) {
+      if (now >= nextLookAt) lane('look', look)
+      if (elapsed(now, lastSyncRun, Math.max(1, Number(cfg.merkSyncIntervalMinutes) || 5) * 60_000)) {
+        lane('drive', () => {
+          lastSyncRun = now
+          return fullSync(cfg)
+        })
       }
-
-      // Der Kalender zeigt die Termine auch, wenn das Laden pausiert ist.
-      void releases?.refresh({ all: false, now })
-
-      if (!cfg.enabled) return
-
-      if (driveAuth.isConnected() && now - lastHeartbeatRun >= 2 * 60_000) {
+      if (cfg.enabled && elapsed(now, lastHeartbeatRun, 2 * 60_000)) {
         lastHeartbeatRun = now
-        await driveService.heartbeatDeviceRecord().catch(() => {})
+        lane('heartbeat', () => driveService.heartbeatDeviceRecord())
       }
+    }
 
-      await runReleaseChecks(now).catch(() => {})
-
-      const meta = store.getMerkMeta()
-      const roundAt = meta.lastRoundAt ?? meta.lastCheckAt
-      if (!roundAt || now - roundAt >= checkEvery(cfg)) {
-        await runCheckCycle({ reason: 'scheduled' }).catch(() => {})
-        await runLanguageUpgradeCheck().catch(() => {})
-      } else if (now >= (meta.nextCheckAt || Infinity)) {
-        const missed = Object.entries(meta.unread ?? {}).filter(([, miss]) => isSiteTrouble(miss.reason)).map(([id]) => id)
-        if (missed.length > 0) await runCheckCycle({ reason: 'scheduled', only: new Set(missed) }).catch(() => {})
-        else store.updateMerkMeta({ nextCheckAt: roundAt + checkEvery(cfg) })
-      }
-
-      if (now - lastCleanupRun >= 15 * 60_000) {
+    if (!cfg.enabled) return
+    lane('release', () => runReleaseChecks(now))
+    lane('rounds', () => checkRounds(cfg, now))
+    // Nicht neben einem Abgleich: Der zählte sonst mit, was hier eben gelöscht wird.
+    if (!treeSync && elapsed(now, lastCleanupRun, 15 * 60_000)) {
+      lane('drive', () => {
         lastCleanupRun = now
-        if (cfg.cleanupEnabled) {
-          await runStorageCleanup({ dryRun: false }).catch(() => {})
-        }
-        if (cfg.inactivityEnabled) {
-          await runInactivityCheck({ dryRun: false }).catch(() => {})
-        }
-      }
-
-      if (cfg.autoRetryOnNetworkRestore && driveAuth.isConnected()) {
-        const probeOk = await driveAuth
-          .getAccessToken(false)
-          .then(() => true)
-          .catch(() => false)
-        if (probeOk && !lastOnlineState) {
-          worker.retryWaiting()
-          if (troubledRounds > 0) store.updateMerkMeta({ nextCheckAt: now })
-        }
-        lastOnlineState = probeOk
-      }
-    } finally {
-      networkTickRunning = false
+        return cleanUp(cfg)
+      })
     }
   }
 
@@ -1870,7 +2024,7 @@ export function createScheduler({
 
     tickTimer = setInterval(() => {
       void tick()
-    }, 15_000)
+    }, TICK)
     tickTimer.unref?.()
   }
 
@@ -1889,6 +2043,7 @@ export function createScheduler({
   return {
     start,
     stop,
+    tick,
     isRunning: () => Boolean(tickTimer),
     isChecking: () => checkRunning,
     getShutdownState,
@@ -1902,6 +2057,7 @@ export function createScheduler({
     remindFromCalendar,
     runCheckCycle,
     requestCheck,
+    seriesArrived,
     rulesChanged,
     enqueueManualUrl,
     lookAtSeries,

@@ -112,8 +112,7 @@ export async function createEngineServer({
               store.getConfig().enabled &&
               scheduler?.isRunning() &&
               store.getMerkItems().length > 0 &&
-              !synced?.added &&
-              !synced?.updated
+              !synced?.news?.length && !synced?.changed?.length
             ) {
               void scheduler.requestCheck({ reason: 'auto' })
             }
@@ -150,14 +149,7 @@ export async function createEngineServer({
   driveService.onMerklisteSynced((result) => {
     worker.cancelArchivedJobs()
     if (calendarStore.moveAiringToSeries()) void driveService.pushMerkliste().catch(() => {})
-    if (
-      (result?.added > 0 || result?.updated > 0) &&
-      store.getConfig().enabled &&
-      scheduler?.isRunning() &&
-      !scheduler.isChecking()
-    ) {
-      void scheduler.requestCheck({ reason: 'auto' })
-    }
+    scheduler?.seriesArrived(result)
   })
   if (!driveAuth.isConnected()) calendarStore.moveAiringToSeries()
   scheduler = createScheduler({
@@ -172,6 +164,8 @@ export async function createEngineServer({
     onNotify,
     ...(onPowerAction ? { onPowerAction } : {}),
   })
+
+  const driveStatus = () => ({ ...driveAuth.getStatus(), accountLock: driveService.accountLock.status() })
 
   const sseClients = new Set()
   const broadcastSse = (event, data, id) => {
@@ -254,7 +248,7 @@ export async function createEngineServer({
             checking: scheduler.isChecking(),
             shutdownState: scheduler.getShutdownState(),
             config: config(),
-            drive: driveAuth.getStatus(),
+            drive: driveStatus(),
             tools,
             merkItems: store.getMerkItems(),
             merkMeta: store.getMerkMeta(),
@@ -341,7 +335,7 @@ export async function createEngineServer({
           return sendJson(res, 200, {
             ok: true,
             config: config(),
-            drive: driveAuth.getStatus(),
+            drive: driveStatus(),
             shutdownState,
           })
         }
@@ -645,7 +639,7 @@ export async function createEngineServer({
           const flow = await driveAuth.startAuthFlow({
             openBrowser: Boolean(body.openBrowser),
           })
-          return sendJson(res, 200, { ok: true, ...flow, drive: driveAuth.getStatus() })
+          return sendJson(res, 200, { ok: true, ...flow, drive: driveStatus() })
         }
 
         if (route === 'drive/callback' && req.method === 'POST') {
@@ -658,8 +652,7 @@ export async function createEngineServer({
                   store.getConfig().enabled &&
                   scheduler.isRunning() &&
                   store.getMerkItems().length > 0 &&
-                  !synced?.added &&
-                  !synced?.updated
+                  !synced?.news?.length && !synced?.changed?.length
                 ) {
                   void scheduler.requestCheck({ reason: 'auto' })
                 }
@@ -667,12 +660,23 @@ export async function createEngineServer({
               .catch(() => {})
             void driveService.heartbeatDeviceRecord().catch(() => {})
           }
-          return sendJson(res, 200, { ok: true, drive: status, merkItems: store.getMerkItems() })
+          return sendJson(res, 200, { ok: true, drive: driveStatus(), merkItems: store.getMerkItems() })
         }
 
         if (route === 'drive/disconnect' && req.method === 'POST') {
-          const status = await driveAuth.disconnect()
-          return sendJson(res, 200, { ok: true, drive: status })
+          await driveAuth.disconnect()
+          driveService.forgetAccount()
+          return sendJson(res, 200, { ok: true, drive: driveStatus() })
+        }
+
+        // Die Sperre, die in Sondra auf allen Geräten gilt. Die Eingabe wird weder gespeichert noch protokolliert.
+        if (route === 'drive/unlock' && req.method === 'POST') {
+          if (!(await driveService.unlockAccount(String(body.secret ?? '').slice(0, 200)))) {
+            return sendJson(res, 400, { ok: false, error: 'Das ist nicht die Sperre, die in Sondra gilt. Bitte noch einmal.' })
+          }
+          await driveService.syncMerkliste()
+          await sharedFiles.sync()
+          return sendJson(res, 200, { ok: true, drive: driveStatus(), merkItems: store.getMerkItems(), merkMeta: store.getMerkMeta() })
         }
 
         if (route === 'sondra/import' && req.method === 'POST') {
@@ -684,8 +688,7 @@ export async function createEngineServer({
               store.getConfig().enabled &&
               scheduler.isRunning() &&
               store.getMerkItems().length > 0 &&
-              !synced?.added &&
-              !synced?.updated
+              !synced?.news?.length && !synced?.changed?.length
             ) {
               void scheduler.requestCheck({ reason: 'auto' })
             }
@@ -694,7 +697,7 @@ export async function createEngineServer({
             ok: true,
             imported,
             config: config(),
-            drive: driveAuth.getStatus(),
+            drive: driveStatus(),
             merkItems: store.getMerkItems(),
           })
         }
@@ -713,15 +716,14 @@ export async function createEngineServer({
               store.getConfig().enabled &&
               scheduler.isRunning() &&
               store.getMerkItems().length > 0 &&
-              !synced?.added &&
-              !synced?.updated
+              !synced?.news?.length && !synced?.changed?.length
             ) {
               void scheduler.requestCheck({ reason: 'auto' })
             }
           }
           return sendJson(res, 200, {
             ok: true,
-            drive: status,
+            drive: driveStatus(),
             config: config(),
             merkItems: store.getMerkItems(),
           })

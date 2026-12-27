@@ -97,6 +97,7 @@ for (const [name, file] of [
   ['react.txt', 'node_modules/react/LICENSE'],
   ['zustand.txt', 'node_modules/zustand/LICENSE'],
   ['mediabunny.txt', 'node_modules/mediabunny/LICENSE'],
+  ['noble-ciphers.txt', 'node_modules/@noble/ciphers/LICENSE'],
 ]) {
   if (fs.existsSync(file)) fs.copyFileSync(file, path.join(licences, name))
 }

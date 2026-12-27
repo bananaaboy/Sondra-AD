@@ -236,7 +236,7 @@ store.setQueue(
 const logs = [
   ['sync', '2 neue Folgen eingereiht', '7 Serien überprüft.'],
   ['download', 'Folge bereit: The Eminence in Shadow', 'The Eminence in Shadow - S01E13.mp4 liegt in Sondra/Serien/The Eminence in Shadow/Staffel 1.'],
-  ['sync', 'Mit Google Drive abgeglichen', 'Sondra-Merkliste.sqlite ist auf allen Geräten aktuell.'],
+  ['sync', 'Mit Google Drive abgeglichen', 'Ihre Serien sind auf allen Geräten aktuell.'],
   ['download', "Folge bereit: JoJo's Bizarre Adventure", "JoJo's Bizarre Adventure - S01E12.mp4 liegt in Sondra/Serien/JoJo's Bizarre Adventure/Staffel 1."],
 ]
 for (const [category, title, message] of logs.reverse()) store.addLog({ category, title, message })
